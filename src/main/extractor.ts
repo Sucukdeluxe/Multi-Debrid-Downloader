@@ -10,7 +10,7 @@ import { removeDownloadLinkArtifacts, removeSampleArtifacts } from "./cleanup";
 import { isExtractionStagingDirectoryName, isVerifiedExtractionOutput, withStagedExtraction } from "./extraction-output";
 import { recordArchivePasswordAttempt } from "./archive-password-diagnostics";
 import { planRarVolumeAliases, withRarVolumeAliases } from "./archive-volume-names";
-import { hasRarRecoveryRecord, repairRarWithPasswords, withRecoveredRar } from "./rar-recovery";
+import { hasRarRecoveryRecord, repairRarWithPasswords, selectRarRepairPasswords, withRecoveredRar } from "./rar-recovery";
 import { checkRarVolumeCrc } from "./rar-volume-integrity";
 
 import crypto from "node:crypto";
@@ -2488,8 +2488,8 @@ async function runExternalExtract(
   diagnosticContext?: PasswordDiagnosticContext,
   onActivity?: (activity: ExtractProgressUpdate["activity"]) => void
 ): Promise<string> {
-  const extract = (source: string): Promise<string> => runExternalExtractUnrepaired(
-    source, targetDir, conflictMode, passwordCandidates, onArchiveProgress, signal,
+  const extract = (source: string, activeSignal = signal): Promise<string> => runExternalExtractUnrepaired(
+    source, targetDir, conflictMode, passwordCandidates, onArchiveProgress, activeSignal,
     hybridMode, onPasswordAttempt, forceFlatMode, flatModeResult, onLog, prepareTarget, diagnosticContext, onActivity
   );
   try {
@@ -2507,20 +2507,17 @@ async function runExternalExtract(
     onActivity?.("repairing");
     onLog?.("INFO", `RAR-Wiederherstellung auf Arbeitskopie: archive=${path.basename(archivePath)}, volumes=${volumes.length}`);
     try {
-      return await withRecoveredRar(archivePath, volumes, async (source, destination) => {
-        const repairPasswords: string[] = [];
-        if (await hasRarRecoveryRecord(source)) repairPasswords.push(...passwordCandidates);
-        else for (const password of passwordCandidates) {
-          if (await hasRarRecoveryRecord(source, [password], signal)) repairPasswords.push(password);
-        }
+      return await withRecoveredRar(archivePath, volumes, async (source, destination, recoverySignal) => {
+        const repairPasswords = await selectRarRepairPasswords(source, passwordCandidates, recoverySignal);
         if (!repairPasswords.length) throw new Error("RAR-Wiederherstellung: kein gültiger Header-Schlüssel");
         await repairRarWithPasswords(source, destination, repairPasswords, async (file, attempt, password) => {
-          const result = await runExtractCommand(command, ["r", "-y", password ? `-p${password}` : "-p-", "-idq", file, `${attempt}${path.sep}`], undefined, signal, await computeExtractTimeoutMs(file));
-          if (result.aborted || signal?.aborted) throw new Error("aborted:extract");
+          const attemptTimeoutMs = Math.min(60_000, await computeExtractTimeoutMs(file));
+          const result = await runExtractCommand(command, ["r", "-y", password ? `-p${password}` : "-p-", "-idq", file, `${attempt}${path.sep}`], undefined, recoverySignal, attemptTimeoutMs);
+          if (result.aborted || recoverySignal?.aborted) throw new Error("aborted:extract");
           return result.ok;
-        }, signal, true);
-      }, async source => {
-        const password = await extract(source);
+        }, recoverySignal, true);
+      }, async (source, recoverySignal) => {
+        const password = await extract(source, recoverySignal);
         onLog?.("INFO", `RAR-Wiederherstellung erfolgreich geprüft: archive=${path.basename(archivePath)}`);
         return password;
       }, signal, passwordCandidates);
