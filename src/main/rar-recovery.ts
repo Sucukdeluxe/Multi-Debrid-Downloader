@@ -109,39 +109,77 @@ export async function repairRarWithPasswords(
   throw new Error("RAR-Wiederherstellung mit den vorhandenen Passwort-Kandidaten fehlgeschlagen");
 }
 
+export const RAR_RECOVERY_TOTAL_TIMEOUT_MS = 180_000;
+
+export async function selectRarRepairPasswords(
+  source: string,
+  passwordCandidates: string[],
+  signal?: AbortSignal
+): Promise<string[]> {
+  if (await hasRarRecoveryRecord(source, [], signal)) {
+    return [""];
+  }
+  const matches: string[] = [];
+  for (const password of new Set(passwordCandidates)) {
+    if (await hasRarRecoveryRecord(source, [password], signal)) {
+      matches.push(password);
+    }
+  }
+  return matches;
+}
+
 export async function withRecoveredRar<T>(
   archivePath: string,
   volumes: string[],
-  repair: (source: string, destination: string) => Promise<void>,
-  verifyAndExtract: (archive: string) => Promise<T>,
+  repair: (source: string, destination: string, recoverySignal?: AbortSignal) => Promise<void>,
+  verifyAndExtract: (archive: string, recoverySignal?: AbortSignal) => Promise<T>,
   signal?: AbortSignal,
-  passwords: string[] = []
+  passwords: string[] = [],
+  totalTimeoutMs = RAR_RECOVERY_TOTAL_TIMEOUT_MS
 ): Promise<T> {
-  const recoverable = new Set<string>();
-  for (const volume of volumes) if (await hasRarRecoveryRecord(volume, passwords, signal)) recoverable.add(volume);
-  if (recoverable.size === 0) throw new Error("RAR recovery record unavailable");
-  const sizes = await Promise.all(volumes.map(async volume => (await fs.stat(volume)).size));
-  const space = await fs.statfs(os.tmpdir());
-  if (Number(space.bavail) * Number(space.bsize) < sizes.reduce((total, size) => total + size, 0) * 2) {
-    throw new Error("Insufficient temporary disk space for RAR recovery");
+  const recoveryAbort = new AbortController();
+  let timedOut = false;
+  const onParentAbort = (): void => {
+    recoveryAbort.abort();
+  };
+  if (signal?.aborted) {
+    throw new Error("aborted:extract");
   }
-  const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "mdd-rar-recovery-"));
+  signal?.addEventListener("abort", onParentAbort, { once: true });
+  const timeoutHandle = totalTimeoutMs > 0
+    ? setTimeout(() => {
+      timedOut = true;
+      recoveryAbort.abort();
+    }, totalTimeoutMs)
+    : undefined;
+  timeoutHandle?.unref?.();
+  const recoverySignal = recoveryAbort.signal;
+  let temporary = "";
   try {
+    const recoverable = new Set<string>();
+    for (const volume of volumes) if (await hasRarRecoveryRecord(volume, passwords, recoverySignal)) recoverable.add(volume);
+    if (recoverable.size === 0) throw new Error("RAR recovery record unavailable");
+    const sizes = await Promise.all(volumes.map(async volume => (await fs.stat(volume)).size));
+    const space = await fs.statfs(os.tmpdir());
+    if (Number(space.bavail) * Number(space.bsize) < sizes.reduce((total, size) => total + size, 0) * 2) {
+      throw new Error("Insufficient temporary disk space for RAR recovery");
+    }
+    temporary = await fs.mkdtemp(path.join(os.tmpdir(), "mdd-rar-recovery-"));
     const working = path.join(temporary, "volumes");
     const repaired = path.join(temporary, "repaired");
     await fs.mkdir(working);
     await fs.mkdir(repaired);
     const names = new Set<string>();
     for (const volume of volumes) {
-      if (signal?.aborted) throw new Error("aborted:extract");
+      if (recoverySignal.aborted) throw new Error(timedOut && !signal?.aborted ? "RAR recovery timed out" : "aborted:extract");
       const name = path.basename(volume);
       if (names.has(name.toLowerCase())) throw new Error("Ambiguous RAR recovery volumes");
       names.add(name.toLowerCase());
       if (!(await fs.lstat(volume)).isFile()) throw new Error("RAR recovery source is not a regular file");
       const destination = path.join(working, name);
       if (recoverable.has(volume)) {
-        await repair(volume, repaired);
-        if (signal?.aborted) throw new Error("aborted:extract");
+        await repair(volume, repaired, recoverySignal);
+        if (recoverySignal.aborted) throw new Error(timedOut && !signal?.aborted ? "RAR recovery timed out" : "aborted:extract");
         const fixed = path.join(repaired, `fixed.${name}`);
         if (!(await fs.lstat(fixed)).isFile()) throw new Error("RAR recovery did not produce a repaired file");
         await fs.rename(fixed, destination);
@@ -153,9 +191,18 @@ export async function withRecoveredRar<T>(
         }
       }
     }
-    if (signal?.aborted) throw new Error("aborted:extract");
-    return await verifyAndExtract(path.join(working, path.basename(archivePath)));
+    if (recoverySignal.aborted) throw new Error(timedOut && !signal?.aborted ? "RAR recovery timed out" : "aborted:extract");
+    return await verifyAndExtract(path.join(working, path.basename(archivePath)), recoverySignal);
+  } catch (error) {
+    if (timedOut && !signal?.aborted) {
+      throw new Error("RAR recovery timed out");
+    }
+    throw error;
   } finally {
-    await fs.rm(temporary, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    if (timeoutHandle) clearTimeout(timeoutHandle);
+    signal?.removeEventListener("abort", onParentAbort);
+    if (temporary) {
+      await fs.rm(temporary, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    }
   }
 }
