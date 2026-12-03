@@ -76,6 +76,7 @@ import { planRarVolumeAliases } from "./archive-volume-names";
 import { filesHaveEqualContent, validateFileAgainstManifest } from "./integrity";
 import { forgetVerifiedExtractionOutput, isExtractionStagingDirectoryName, isVerifiedExtractionOutput, moveVerifiedExtractionOutput, recordVerifiedExtractionOutput } from "./extraction-output";
 import { classifyDiskError } from "./fs-error";
+import { ExtractionLimiter } from "./extraction-limiter";
 import { processVideoFile, resolveVideoTooling, stripDualLangMarker, hasDualLangMarker, isRemuxableVideoFile, type GermanAudioMode, type VideoProcessResult } from "./video-processor";
 import { logger } from "./logger";
 import { getRecentRotationEvents, runWithRotationItemSink, setRotationEventListener } from "./account-rotation-log";
@@ -2192,6 +2193,12 @@ export class DownloadManager extends EventEmitter {
   private readonly backgroundAvailabilityChecksEnabled: boolean;
 
   private packageDiskRetryAfterByPackage = new Map<string, number>();
+
+  private lastDiskWaitPackageCheckAt = 0;
+
+  private deferredAudioStripLimiter = new ExtractionLimiter("aborted:deferred", 2);
+
+  private remuxDiskRetryDelayMs = 15_000;
 
   private diskWaitEvents: NonNullable<UiSnapshot["diskWaitEvents"]> = [];
 
@@ -4956,6 +4963,7 @@ export class DownloadManager extends EventEmitter {
         if (removed > 0) {
           logger.info(`Archive nach dem Entpacken entfernt: pkg=${pkg.name}, entfernt=${removed}`);
           this.logPackageForPackage(pkg, "INFO", "Archive nach dem Entpacken entfernt", { removed });
+          this.retryDiskWaitingPackages(nowMs(), true);
         }
       })
       .catch((error) => {
@@ -5798,22 +5806,46 @@ export class DownloadManager extends EventEmitter {
       let result: VideoProcessResult | null = null;
       let remuxLease: DiskReservationLease | null = null;
       try {
-        try {
-          const sourceBytes = (await fs.promises.stat(sourcePath)).size;
-          remuxLease = await this.diskReservations.reserve({
-            phase: "remux",
-            ownerId: pkg?.id || sourcePath,
-            targetPath: sourcePath,
-            requiredBytes: sourceBytes
-          });
-        } catch (error) {
-          if (error instanceof DiskCapacityError) {
-            this.diskWaitEvents = [{
-              ...error.event,
-              ...(pkg ? { packageId: pkg.id } : {})
-            }];
-            result = { action: "skipped-no-space", reason: "zu wenig freier Speicher fuer Remux" };
-          } else {
+        const sourceBytes = (await fs.promises.stat(sourcePath)).size;
+        const canWaitForDisk = this.session.running || this.hasAnyDeferredPostProcessPending();
+        const maxDiskAttempts = canWaitForDisk ? 4 : 1;
+        for (let diskAttempt = 1; diskAttempt <= maxDiskAttempts; diskAttempt += 1) {
+          if (shouldAbort?.() || signal?.aborted) {
+            result = { action: "aborted", reason: "aborted" };
+            break;
+          }
+          try {
+            remuxLease = await this.diskReservations.reserve({
+              phase: "remux",
+              ownerId: pkg?.id || sourcePath,
+              targetPath: sourcePath,
+              requiredBytes: sourceBytes
+            });
+            break;
+          } catch (error) {
+            if (error instanceof DiskCapacityError) {
+              this.diskWaitEvents = [{
+                ...error.event,
+                ...(pkg ? { packageId: pkg.id } : {})
+              }];
+              if (diskAttempt >= maxDiskAttempts) {
+                result = { action: "skipped-no-space", reason: "zu wenig freier Speicher fuer Remux" };
+                break;
+              }
+              const waitMs = Math.max(10, Math.min(this.remuxDiskRetryDelayMs, Math.max(10, error.event.retryAt - nowMs())));
+              const waitUntil = nowMs() + waitMs;
+              while (nowMs() < waitUntil) {
+                if (shouldAbort?.() || signal?.aborted) {
+                  result = { action: "aborted", reason: "aborted" };
+                  break;
+                }
+                await sleep(Math.min(250, Math.max(5, waitUntil - nowMs())));
+              }
+              if (result) {
+                break;
+              }
+              continue;
+            }
             throw error;
           }
         }
@@ -9723,6 +9755,49 @@ export class DownloadManager extends EventEmitter {
     }
   }
 
+  private retryDiskWaitingPackages(now = nowMs(), immediate = false): void {
+    if (!this.settings.autoExtract || this.packageDiskRetryAfterByPackage.size === 0) {
+      return;
+    }
+    let changed = false;
+    for (const [packageId, retryAt] of [...this.packageDiskRetryAfterByPackage.entries()]) {
+      if (!immediate && now < retryAt) {
+        continue;
+      }
+      this.packageDiskRetryAfterByPackage.delete(packageId);
+      const pkg = this.session.packages[packageId];
+      if (!pkg || pkg.cancelled || !pkg.enabled) {
+        continue;
+      }
+      if (this.packagePostProcessTasks.has(packageId)) {
+        continue;
+      }
+      const items = pkg.itemIds.map((id) => this.session.items[id]).filter(Boolean) as DownloadItem[];
+      const completedWaiting = items.filter((item) => item.status === "completed" && shouldAutoRetryExtraction(item.fullStatus));
+      if (completedWaiting.length === 0) {
+        continue;
+      }
+      for (const item of completedWaiting) {
+        if (item.fullStatus === "Warte auf Festplatte") {
+          item.fullStatus = "Entpacken - Ausstehend";
+          item.lastError = "";
+          item.updatedAt = now;
+        }
+      }
+      pkg.updatedAt = now;
+      changed = true;
+      logger.info(`Entpacken nach Festplatten-Wartezeit erneut gestartet: pkg=${pkg.name}`);
+      this.trackPackagePostProcessResult(packageId);
+      void this.runPackagePostProcessing(packageId).catch((err) =>
+        logger.warn(`runPackagePostProcessing Fehler (diskRetry): ${compactErrorText(err)}`)
+      );
+    }
+    if (changed) {
+      this.persistSoon();
+      this.emitState();
+    }
+  }
+
   private triggerPendingExtractions(): void {
     if (!this.settings.autoExtract) {
       return;
@@ -10636,6 +10711,10 @@ export class DownloadManager extends EventEmitter {
           this.lastStaleResetAt = now;
           this.resetStaleRetryState();
         }
+        if (now - this.lastDiskWaitPackageCheckAt >= 2000) {
+          this.lastDiskWaitPackageCheckAt = now;
+          this.retryDiskWaitingPackages(now);
+        }
 
         if (this.session.paused) {
           await sleep(120);
@@ -10669,7 +10748,9 @@ export class DownloadManager extends EventEmitter {
 
         const queuePresence = this.activeTasks.size === 0 ? this.getQueuePresence(now) : { hasImmediate: true, hasDelayed: false };
         const downloadsComplete = this.activeTasks.size === 0 && !queuePresence.hasImmediate && !queuePresence.hasDelayed;
-        const postProcessComplete = this.packagePostProcessTasks.size === 0 && !this.hasAnyDeferredPostProcessPending();
+        const postProcessComplete = this.packagePostProcessTasks.size === 0
+          && !this.hasAnyDeferredPostProcessPending()
+          && this.packageDiskRetryAfterByPackage.size === 0;
         if (downloadsComplete && postProcessComplete) {
           this.finishRun();
           break;
@@ -11229,6 +11310,36 @@ export class DownloadManager extends EventEmitter {
           this.emitState();
           return;
         }
+        if (this.settings.downloadDiskReserveGb > 0) {
+          try {
+            const precheckBytes = item.totalBytes != null && item.totalBytes > 0
+              ? Math.max(1, item.totalBytes - Math.max(0, item.downloadedBytes || 0))
+              : 1;
+            const preLease = await this.diskReservations.reserve({
+              phase: "download",
+              ownerId: item.id,
+              targetPath: pkg.outputDir || this.settings.outputDir,
+              requiredBytes: precheckBytes,
+              alreadyPresentBytes: 0,
+              headroomBytes: this.settings.downloadDiskReserveGb * 1024 * 1024 * 1024
+            });
+            this.diskLeasesByOwner.get(item.id)?.release();
+            this.diskLeasesByOwner.set(item.id, preLease);
+          } catch (error) {
+            if (error instanceof DiskCapacityError) {
+              this.diskWaitEvents = [{
+                ...error.event,
+                itemId: item.id,
+                packageId: pkg.id
+              }];
+              this.queueRetry(item, active, Math.max(1000, error.event.retryAt - nowMs()), "Warte auf Festplatte");
+              this.persistSoon();
+              this.emitState();
+              return;
+            }
+            throw error;
+          }
+        }
         const unrestrictTimeoutMs = resolveUnrestrictTimeoutBudgetMs(
           getUnrestrictTimeoutMs(),
           preferredLeadProvider,
@@ -11322,6 +11433,8 @@ export class DownloadManager extends EventEmitter {
         item.targetPath = await this.claimTargetPathAsync(item.id, preferredTargetPath, Boolean(canReuseExistingTarget));
         item.totalBytes = mergeKnownTotalBytes(item.totalBytes, unrestricted.fileSize);
         try {
+          this.diskLeasesByOwner.get(item.id)?.release();
+          this.diskLeasesByOwner.delete(item.id);
           const diskLease = await this.diskReservations.reserve({
             phase: "download",
             ownerId: item.id,
@@ -15640,6 +15753,41 @@ export class DownloadManager extends EventEmitter {
         }
       }
 
+      let freedOuterSpace = false;
+      if ((extractedCount > 0 || alreadyMarkedExtracted) && failed === 0 && this.settings.cleanupMode !== "none") {
+        pkg.postProcessLabel = "Aufräumen";
+        this.emitState();
+        throwIfAborted();
+        if (hasBlockingExtractError) {
+          logger.info(`Deferred Archive-Cleanup uebersprungen: pkg=${pkg.name}, reason=extract_error`);
+        } else {
+          const sourceAndTargetEqual = path.resolve(pkg.outputDir).toLowerCase() === path.resolve(pkg.extractDir).toLowerCase();
+          if (!sourceAndTargetEqual) {
+            const candidates = await runCleanup(() => findArchiveCandidates(pkg.outputDir));
+            if (candidates.length > 0) {
+              const removed = await runCleanup(() => cleanupArchives(candidates, this.settings.cleanupMode, { shouldAbort }));
+              if (removed > 0) {
+                freedOuterSpace = true;
+                logger.info(`Deferred Archive-Cleanup: pkg=${pkg.name}, entfernt=${removed}`);
+              }
+            }
+          }
+        }
+      }
+
+      if (this.settings.autoExtract && alreadyMarkedExtracted && failed === 0 && success > 0 && this.settings.cleanupMode !== "none" && !hasBlockingExtractError) {
+        throwIfAborted();
+        const removedArchives = await runCleanup(() => this.cleanupRemainingArchiveArtifacts(pkg.outputDir, shouldAbort));
+        if (removedArchives > 0) {
+          freedOuterSpace = true;
+          logger.info(`Hybrid-Post-Cleanup entfernte Archive: pkg=${pkg.name}, entfernt=${removedArchives}`);
+        }
+      }
+
+      if (freedOuterSpace) {
+        this.retryDiskWaitingPackages(nowMs(), true);
+      }
+
       if (extractedCount > 0 || alreadyMarkedExtracted) {
         pkg.postProcessLabel = "Dateien umbenennen";
         this.emitState();
@@ -15652,38 +15800,16 @@ export class DownloadManager extends EventEmitter {
           pkg.postProcessLabel = "Tonspur-Bereinigung";
           this.emitState();
           throwIfAborted();
-          await this.keepGermanAudioOnly(pkg.extractDir, pkg, shouldAbort, deferredController.signal, (current, total) => {
-            pkg.postProcessLabel = `Tonspur-Bereinigung ${current}/${total}`;
-            this.emitState();
-          });
-        }
-      }
-
-      if ((extractedCount > 0 || alreadyMarkedExtracted) && failed === 0 && this.settings.cleanupMode !== "none") {
-        pkg.postProcessLabel = "Aufräumen";
-        this.emitState();
-        throwIfAborted();
-        if (hasBlockingExtractError) {
-          logger.info(`Deferred Archive-Cleanup uebersprungen: pkg=${pkg.name}, reason=extract_error`);
-        } else {
-          const sourceAndTargetEqual = path.resolve(pkg.outputDir).toLowerCase() === path.resolve(pkg.extractDir).toLowerCase();
-          if (!sourceAndTargetEqual) {
-              const candidates = await runCleanup(() => findArchiveCandidates(pkg.outputDir));
-              if (candidates.length > 0) {
-                const removed = await runCleanup(() => cleanupArchives(candidates, this.settings.cleanupMode, { shouldAbort }));
-              if (removed > 0) {
-                logger.info(`Deferred Archive-Cleanup: pkg=${pkg.name}, entfernt=${removed}`);
-              }
-            }
+          const releaseAudioSlot = await this.deferredAudioStripLimiter.acquire(2, deferredController.signal);
+          try {
+            throwIfAborted();
+            await this.keepGermanAudioOnly(pkg.extractDir, pkg, shouldAbort, deferredController.signal, (current, total) => {
+              pkg.postProcessLabel = `Tonspur-Bereinigung ${current}/${total}`;
+              this.emitState();
+            });
+          } finally {
+            releaseAudioSlot();
           }
-        }
-      }
-
-      if (this.settings.autoExtract && alreadyMarkedExtracted && failed === 0 && success > 0 && this.settings.cleanupMode !== "none" && !hasBlockingExtractError) {
-        throwIfAborted();
-        const removedArchives = await runCleanup(() => this.cleanupRemainingArchiveArtifacts(pkg.outputDir, shouldAbort));
-        if (removedArchives > 0) {
-          logger.info(`Hybrid-Post-Cleanup entfernte Archive: pkg=${pkg.name}, entfernt=${removedArchives}`);
         }
       }
 
