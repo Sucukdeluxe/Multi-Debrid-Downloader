@@ -51,6 +51,7 @@ import { REQUEST_RETRIES, SAMPLE_VIDEO_EXTENSIONS, SPEED_WINDOW_SECONDS, WRITE_B
 import { parseCollectorInput } from "./link-parser";
 import { choosePackageCandidate } from "./package-spread";
 import { RealDebridDownloadBackoffError, RealDebridRepresentationChangedError, getRealDebridDownloadRetryDelay, shouldRelinkAfterRepresentationChange } from "./download-server-backoff";
+import { getProcessingBudget } from "./processing-budget";
 
 let tlsSkipRefCount = 0;
 function acquireTlsSkip(): void {
@@ -2196,7 +2197,7 @@ export class DownloadManager extends EventEmitter {
 
   private lastDiskWaitPackageCheckAt = 0;
 
-  private deferredAudioStripLimiter = new ExtractionLimiter("aborted:deferred", 2);
+  private deferredAudioStripLimiter = new ExtractionLimiter("aborted:deferred", 4);
 
   private remuxDiskRetryDelayMs = 15_000;
 
@@ -4858,7 +4859,36 @@ export class DownloadManager extends EventEmitter {
     for (const dir of [this.settings.extractDir, ...packages.map((pkg) => pkg.extractDir ? path.dirname(pkg.extractDir) : "")]) {
       if (dir) extractRoots.add(path.resolve(dir));
     }
+    const knownExtractDirs = new Set(packages.map((pkg) => pkg.extractDir ? pathKey(pkg.extractDir) : "").filter(Boolean));
     let stagingRemoved = 0;
+    let remuxTempsRemoved = 0;
+    let recoveryDirsRemoved = 0;
+    const staleRemuxTempRe = /^~rd[a-z0-9]+\.(mkv|mp4)$/i;
+    const removeStaleRemuxTemps = async (dirPath: string, depth: number): Promise<void> => {
+      if (depth > 3) return;
+      let children: fs.Dirent[];
+      try {
+        children = await fs.promises.readdir(dirPath, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const child of children) {
+        const full = path.join(dirPath, child.name);
+        if (child.isDirectory()) {
+          if (isExtractionStagingDirectoryName(child.name)) continue;
+          await removeStaleRemuxTemps(full, depth + 1);
+          continue;
+        }
+        if (!child.isFile() || !staleRemuxTempRe.test(child.name)) continue;
+        try {
+          const stat = await fs.promises.stat(full);
+          if (stat.mtimeMs >= startedAt) continue;
+          await fs.promises.rm(full, { force: true });
+          remuxTempsRemoved += 1;
+        } catch {
+        }
+      }
+    };
     for (const extractRoot of extractRoots) {
       let entries: fs.Dirent[];
       try {
@@ -4867,21 +4897,58 @@ export class DownloadManager extends EventEmitter {
         continue;
       }
       for (const entry of entries) {
-        if (!entry.isDirectory() || !isExtractionStagingDirectoryName(entry.name)) {
+        const entryPath = path.join(extractRoot, entry.name);
+        if (entry.isDirectory() && isExtractionStagingDirectoryName(entry.name)) {
+          try {
+            const stat = await fs.promises.stat(entryPath);
+            const createdAt = stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.mtimeMs;
+            if (createdAt >= startedAt) {
+              continue;
+            }
+            await fs.promises.rm(entryPath, { recursive: true, force: true });
+            stagingRemoved += 1;
+          } catch {
+          }
           continue;
         }
-        const stagingDir = path.join(extractRoot, entry.name);
-        try {
-          const stat = await fs.promises.stat(stagingDir);
-          const createdAt = stat.birthtimeMs > 0 ? stat.birthtimeMs : stat.mtimeMs;
-          if (createdAt >= startedAt) {
-            continue;
+        if (entry.isDirectory()) {
+          await removeStaleRemuxTemps(entryPath, 1);
+          if (!knownExtractDirs.has(pathKey(entryPath))) {
+            try {
+              const remaining = await fs.promises.readdir(entryPath);
+              if (remaining.length === 0 || (remaining.length === 1 && remaining[0] === ".rd_verified_extraction.json")) {
+                await fs.promises.rm(entryPath, { recursive: true, force: true });
+              }
+            } catch {
+            }
           }
-          await fs.promises.rm(stagingDir, { recursive: true, force: true });
-          stagingRemoved += 1;
+        } else if (entry.isFile() && staleRemuxTempRe.test(entry.name)) {
+          try {
+            const stat = await fs.promises.stat(entryPath);
+            if (stat.mtimeMs < startedAt) {
+              await fs.promises.rm(entryPath, { force: true });
+              remuxTempsRemoved += 1;
+            }
+          } catch {
+          }
+        }
+      }
+    }
+    try {
+      const tmpRoot = os.tmpdir();
+      const tmpEntries = await fs.promises.readdir(tmpRoot, { withFileTypes: true });
+      for (const tmpEntry of tmpEntries) {
+        if (!tmpEntry.isDirectory() || !tmpEntry.name.startsWith("mdd-rar-recovery-")) continue;
+        const recoveryDir = path.join(tmpRoot, tmpEntry.name);
+        try {
+          const stat = await fs.promises.stat(recoveryDir);
+          if (stat.mtimeMs >= startedAt) continue;
+          await fs.promises.rm(recoveryDir, { recursive: true, force: true });
+          recoveryDirsRemoved += 1;
         } catch {
         }
       }
+    } catch {
     }
     let markersRemoved = 0;
     let foldersRemoved = 0;
@@ -4930,8 +4997,8 @@ export class DownloadManager extends EventEmitter {
         }
       }
     }
-    if (stagingRemoved > 0 || markersRemoved > 0 || foldersRemoved > 0) {
-      logger.info(`Reste früherer Läufe entfernt: Entpack-Zwischenordner=${stagingRemoved}, Fortschrittsdateien=${markersRemoved}, leere Ordner=${foldersRemoved}`);
+    if (stagingRemoved > 0 || markersRemoved > 0 || foldersRemoved > 0 || remuxTempsRemoved > 0 || recoveryDirsRemoved > 0) {
+      logger.info(`Reste früherer Läufe entfernt: Entpack-Zwischenordner=${stagingRemoved}, Remux-Tempdateien=${remuxTempsRemoved}, RAR-Recovery-Ordner=${recoveryDirsRemoved}, Fortschrittsdateien=${markersRemoved}, leere Ordner=${foldersRemoved}`);
     }
   }
 
@@ -9623,6 +9690,48 @@ export class DownloadManager extends EventEmitter {
     return task;
   }
 
+  private hasPendingExtractedMediaSync(pkg: PackageEntry): boolean {
+    if (pkg.status !== "completed" || !pkg.extractDir) {
+      return false;
+    }
+    const mkvDir = String(this.settings.mkvLibraryDir || "").trim();
+    const shouldMoveToLibrary = Boolean(
+      this.settings.collectMkvToLibrary
+      && mkvDir
+      && pathKey(pkg.extractDir) !== pathKey(mkvDir)
+    );
+    const shouldStripAudio = Boolean(this.settings.keepGermanAudioOnly);
+    if (!shouldMoveToLibrary && !shouldStripAudio) {
+      return false;
+    }
+    const sampleTokenRe = /(^|[._\-\s])sample([._\-\s]|$)/i;
+    const tempRemuxRe = /^~rd[a-z0-9]+\.(mkv|mp4)$/i;
+    const scan = (dirPath: string, depth: number): boolean => {
+      if (depth > 4) return false;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dirPath, { withFileTypes: true });
+      } catch {
+        return false;
+      }
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          if (isExtractionStagingDirectoryName(entry.name)) continue;
+          if (["sample", "samples"].includes(entry.name.toLowerCase())) continue;
+          if (scan(path.join(dirPath, entry.name), depth + 1)) return true;
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        if (tempRemuxRe.test(entry.name) || sampleTokenRe.test(entry.name)) continue;
+        if (!isRemuxableVideoFile(entry.name)) continue;
+        if (shouldMoveToLibrary) return true;
+        if (shouldStripAudio && hasDualLangMarker(entry.name)) return true;
+      }
+      return false;
+    };
+    return scan(pkg.extractDir, 0);
+  }
+
   private shouldRecoverDeferredPostProcessingOnStartup(pkg: PackageEntry, items: DownloadItem[]): boolean {
     if (!this.settings.autoExtract) {
       return false;
@@ -9668,8 +9777,10 @@ export class DownloadManager extends EventEmitter {
       const failed = items.filter((item) => item.status === "failed").length;
       const cancelled = items.filter((item) => item.status === "cancelled").length;
       const allDone = this.areAllPackageItemRefsFinished(pkg);
+      const hasPendingMedia = allDone && pkg.status === "completed" && this.hasPendingExtractedMediaSync(pkg);
       if (allDone && (pkg.terminalAt || 0) > 0 && (pkg.postProcessCompletedAt || 0) > 0
         && (pkg.status === "completed" || pkg.status === "failed")
+        && !hasPendingMedia
         && !items.some((item) => item.status === "completed" && shouldAutoRetryExtraction(item.fullStatus))) {
         continue;
       }
@@ -15604,6 +15715,8 @@ export class DownloadManager extends EventEmitter {
     extractedCount: number
   ): Promise<void> {
     this.trackPackagePostProcessResult(packageId);
+    pkg.postProcessCompletedAt = undefined;
+    pkg.terminalAt = undefined;
     pkg.postProcessLabel = "Nachbearbeitung";
     this.emitState();
     const task = this.executeDeferredPostExtraction(packageId, pkg, success, failed, alreadyMarkedExtracted, extractedCount)
@@ -15797,12 +15910,15 @@ export class DownloadManager extends EventEmitter {
         throwIfAborted();
         await this.autoRenameExtractedVideoFiles(pkg.extractDir, pkg, shouldAbort, true);
         if (this.settings.keepGermanAudioOnly) {
-          pkg.postProcessLabel = "Tonspur-Bereinigung";
+          const remuxLimit = Math.max(1, getProcessingBudget().remux.limit);
+          pkg.postProcessLabel = "Tonspur-Bereinigung (Warteschlange)";
           this.emitState();
           throwIfAborted();
-          const releaseAudioSlot = await this.deferredAudioStripLimiter.acquire(2, deferredController.signal);
+          const releaseAudioSlot = await this.deferredAudioStripLimiter.acquire(remuxLimit, deferredController.signal);
           try {
             throwIfAborted();
+            pkg.postProcessLabel = "Tonspur-Bereinigung";
+            this.emitState();
             await this.keepGermanAudioOnly(pkg.extractDir, pkg, shouldAbort, deferredController.signal, (current, total) => {
               pkg.postProcessLabel = `Tonspur-Bereinigung ${current}/${total}`;
               this.emitState();
