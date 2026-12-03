@@ -2678,6 +2678,7 @@ export class DownloadManager extends EventEmitter {
 
     if (!opts?.settingsOnlyImport) {
       this.resolveExistingQueuedOpaqueFilenames();
+      this.drainPostProcessWaiters();
       void this.cleanupExistingExtractedArchives().catch((err) => logger.warn(`cleanupExistingExtractedArchives Fehler (setSettings): ${compactErrorText(err)}`));
       if (!opts?.suppressRetroactiveCleanup && next.completedCleanupPolicy !== "never") {
         this.applyRetroactiveCleanupPolicy();
@@ -9545,8 +9546,37 @@ export class DownloadManager extends EventEmitter {
     }
   }
 
+  private effectivePostProcessConcurrency(): number {
+    const configured = Math.max(1, Math.min(8, this.settings.maxParallelExtract || 1));
+    if (this.settings.keepGermanAudioOnly && this.deferredAudioStripLimiter.snapshot().waiting >= 6) {
+      return 0;
+    }
+    return configured;
+  }
+
+  private drainPostProcessWaiters(): void {
+    const maxConcurrent = this.effectivePostProcessConcurrency();
+    while (this.packagePostProcessActive < maxConcurrent && this.packagePostProcessWaiters.length > 0) {
+      const order = this.session.packageOrder;
+      let bestIdx = 0;
+      let bestOrder = order.indexOf(this.packagePostProcessWaiters[0].packageId);
+      if (bestOrder === -1) bestOrder = Infinity;
+      for (let i = 1; i < this.packagePostProcessWaiters.length; i++) {
+        let pos = order.indexOf(this.packagePostProcessWaiters[i].packageId);
+        if (pos === -1) pos = Infinity;
+        if (pos < bestOrder) {
+          bestOrder = pos;
+          bestIdx = i;
+        }
+      }
+      const [next] = this.packagePostProcessWaiters.splice(bestIdx, 1);
+      this.packagePostProcessActive += 1;
+      next.resolve();
+    }
+  }
+
   private async acquirePostProcessSlot(packageId: string): Promise<void> {
-    const maxConcurrent = Math.max(1, Math.min(8, this.settings.maxParallelExtract || 1));
+    const maxConcurrent = this.effectivePostProcessConcurrency();
     if (this.packagePostProcessActive < maxConcurrent) {
       this.packagePostProcessActive += 1;
       return;
@@ -9554,32 +9584,13 @@ export class DownloadManager extends EventEmitter {
     await new Promise<void>((resolve) => {
       this.packagePostProcessWaiters.push({ packageId, resolve });
     });
-    if (this.packagePostProcessActive < maxConcurrent) {
-      this.packagePostProcessActive += 1;
-    }
   }
 
   private releasePostProcessSlot(): void {
-    if (this.packagePostProcessActive <= 0) {
-      this.packagePostProcessActive = 0;
-      return;
+    if (this.packagePostProcessActive > 0) {
+      this.packagePostProcessActive -= 1;
     }
-    this.packagePostProcessActive -= 1;
-    if (this.packagePostProcessWaiters.length === 0) return;
-    const order = this.session.packageOrder;
-    let bestIdx = 0;
-    let bestOrder = order.indexOf(this.packagePostProcessWaiters[0].packageId);
-    if (bestOrder === -1) bestOrder = Infinity;
-    for (let i = 1; i < this.packagePostProcessWaiters.length; i++) {
-      let pos = order.indexOf(this.packagePostProcessWaiters[i].packageId);
-      if (pos === -1) pos = Infinity;
-      if (pos < bestOrder) {
-        bestOrder = pos;
-        bestIdx = i;
-      }
-    }
-    const [next] = this.packagePostProcessWaiters.splice(bestIdx, 1);
-    next.resolve();
+    this.drainPostProcessWaiters();
   }
 
   private runPackagePostProcessing(packageId: string): Promise<void> {
@@ -15925,6 +15936,7 @@ export class DownloadManager extends EventEmitter {
             });
           } finally {
             releaseAudioSlot();
+            this.drainPostProcessWaiters();
           }
         }
       }
