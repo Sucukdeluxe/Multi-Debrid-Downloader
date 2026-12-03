@@ -435,6 +435,40 @@ export async function renameWithRetry(from: string, to: string): Promise<void> {
 // Short, unique, same-directory sidecar name (never longer than the original file
 // name) so concurrent packages / retries never collide on a fixed temp name and a
 // long scene filename + suffix cannot push the path past Windows MAX_PATH.
+const WARMUP_MIN_BYTES = 64 * 1024 * 1024;
+const WARMUP_MAX_BYTES = 6 * 1024 * 1024 * 1024;
+const WARMUP_CHUNK_BYTES = 4 * 1024 * 1024;
+
+export async function warmFilePageCache(
+  filePath: string,
+  fileBytes: number,
+  opts: { signal?: AbortSignal; minBytes?: number; maxBytes?: number; chunkBytes?: number } = {}
+): Promise<boolean> {
+  const minBytes = opts.minBytes ?? WARMUP_MIN_BYTES;
+  const maxBytes = opts.maxBytes ?? WARMUP_MAX_BYTES;
+  const chunkBytes = opts.chunkBytes ?? WARMUP_CHUNK_BYTES;
+  if (opts.signal?.aborted) return false;
+  if (!Number.isFinite(fileBytes) || fileBytes < minBytes || fileBytes > maxBytes) return false;
+  if (os.freemem() <= fileBytes * 1.5) return false;
+  let handle: fs.promises.FileHandle | undefined;
+  try {
+    handle = await fs.promises.open(filePath, "r");
+    const buffer = Buffer.allocUnsafe(Math.min(chunkBytes, Math.max(65536, fileBytes)));
+    let position = 0;
+    while (position < fileBytes) {
+      if (opts.signal?.aborted) return false;
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
+      if (bytesRead <= 0) break;
+      position += bytesRead;
+    }
+    return !opts.signal?.aborted;
+  } catch {
+    return false;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
 function uniqueTempPath(filePath: string): string {
   const ext = path.extname(filePath);
   const token = `${process.pid.toString(36)}${crypto.randomBytes(3).toString("hex")}`;
@@ -498,6 +532,11 @@ async function processVideoFileWithSlot(filePath: string, opts: ProcessVideoOpti
 
   const tempPath = uniqueTempPath(filePath);
   await fs.promises.rm(tempPath, { force: true }).catch(() => {});
+
+  await warmFilePageCache(filePath, originalStat.size, { signal: opts.signal });
+  if (opts.signal?.aborted) {
+    return { action: "aborted", reason: "aborted" };
+  }
 
   const remux = await run(
     tooling.ffmpeg,
