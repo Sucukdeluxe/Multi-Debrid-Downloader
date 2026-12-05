@@ -20,6 +20,7 @@ import {
   DuplicatePolicy,
   HistoryEntry,
   ArchiveOperationMetric,
+  RemuxOperationMetric,
   PackageEntry,
   PackagePriority,
   PackageResult,
@@ -5971,7 +5972,7 @@ export class DownloadManager extends EventEmitter {
       if (result.action === "aborted") {
         if (pkg) {
           const completedAt = nowMs();
-          pkg.remuxOperations = [...(pkg.remuxOperations || []), {
+          this.upsertRemuxOperation(pkg, {
             id: uuidv4(),
             fileName: sourceName,
             startedAt: remuxStartedAt,
@@ -5979,7 +5980,7 @@ export class DownloadManager extends EventEmitter {
             durationMs: Math.max(0, completedAt - remuxStartedAt),
             status: "cancelled",
             errorCategory: "aborted"
-          }];
+          });
         }
         return processed;
       }
@@ -6035,7 +6036,7 @@ export class DownloadManager extends EventEmitter {
           : failedOperation
             ? projectPackageFailureCategory("remux", result.error || result.reason)
             : "";
-        pkg.remuxOperations = [...(pkg.remuxOperations || []), {
+        this.upsertRemuxOperation(pkg, {
           id: uuidv4(),
           fileName: result.action === "remuxed" || result.action === "kept-single" ? stripDualLangMarker(sourceName) : sourceName,
           startedAt: remuxStartedAt,
@@ -6043,7 +6044,7 @@ export class DownloadManager extends EventEmitter {
           durationMs: Math.max(0, completedAt - remuxStartedAt),
           status: failedOperation ? "failed" : "completed",
           errorCategory
-        }];
+        });
       }
     }
     writeSummary();
@@ -6277,6 +6278,15 @@ export class DownloadManager extends EventEmitter {
         }
         logger.info(`Auto-Rename: kein Zielname für ${sourceName} (folders=${folderCandidates.join(", ")})`);
         continue;
+      }
+
+      if (
+        this.settings.keepGermanAudioOnly
+        && !hasDualLangMarker(sourceName)
+        && hasDualLangMarker(targetBaseName)
+        && stripDualLangMarker(targetBaseName).toLowerCase() === sourceBaseName.toLowerCase()
+      ) {
+        targetBaseName = stripDualLangMarker(targetBaseName);
       }
 
       let targetPath = this.buildSafeAutoRenameTargetPath(sourcePath, targetBaseName, sourceExt);
@@ -7088,6 +7098,18 @@ export class DownloadManager extends EventEmitter {
 
     if ((sourceArtifactsChanged || sourceCleanupRelevant || (!deferFreshFiles && cleanupDirIsSeparate)) && cleanupDir && await this.existsAsync(cleanupDir)) {
       await runCleanupDirMaintenance(!deferFreshFiles && cleanupDirIsSeparate);
+    }
+    if (sourceArtifactsChanged && pkg.outputDir && (!cleanupDir || pathKey(pkg.outputDir) !== pathKey(cleanupDir))) {
+      const protectedRoots = new Set([this.settings.outputDir, this.settings.extractDir, this.settings.mkvLibraryDir]
+        .map((dir) => String(dir || "").trim())
+        .filter(Boolean)
+        .map((dir) => path.resolve(dir).toLowerCase()));
+      if (!protectedRoots.has(path.resolve(pkg.outputDir).toLowerCase()) && await this.existsAsync(pkg.outputDir) && !await this.directoryHasAnyFiles(pkg.outputDir)) {
+        const removedOutputDirs = await this.removeEmptyDirectoryTree(pkg.outputDir);
+        if (removedOutputDirs > 0) {
+          logger.info(`MKV-Sammelordner entfernte leeren Download-Ordner: pkg=${pkg.name}, dir=${pkg.outputDir}, entfernt=${removedOutputDirs}`);
+        }
+      }
     }
 
     logger.info(`MKV-Sammelordner: pkg=${pkg.name}, packageId=${packageId}, moved=${moved}, skipped=${skipped}, failed=${failed}, target=${targetDir}`);
@@ -14752,6 +14774,31 @@ export class DownloadManager extends EventEmitter {
     pkg.archiveOperations = operations;
   }
 
+  private upsertRemuxOperation(pkg: PackageEntry, operation: RemuxOperationMetric): void {
+    const key = stripDualLangMarker(operation.fileName || "").toLowerCase();
+    const existing = pkg.remuxOperations || [];
+    if (!key) {
+      pkg.remuxOperations = [...existing, operation];
+      return;
+    }
+    const next: RemuxOperationMetric[] = [];
+    let replaced = false;
+    for (const entry of existing) {
+      if (stripDualLangMarker(entry.fileName || "").toLowerCase() === key) {
+        if (!replaced) {
+          next.push(operation);
+          replaced = true;
+        }
+        continue;
+      }
+      next.push(entry);
+    }
+    if (!replaced) {
+      next.push(operation);
+    }
+    pkg.remuxOperations = next;
+  }
+
   private finalizeActiveArchiveOperations(pkg: PackageEntry): void {
     const completedAt = nowMs();
     for (const [id, active] of this.activeArchiveOperations) {
@@ -15887,6 +15934,11 @@ export class DownloadManager extends EventEmitter {
       return Boolean(item && item.status === "completed" && isExtractErrorLabel(item.fullStatus || ""));
     });
     let hasOutputIntegrityBlocker = false;
+    const hasAnyExtractedItems = pkg.itemIds.some((itemId) => {
+      const item = this.session.items[itemId];
+      return Boolean(item && item.status === "completed" && isExtractedLabel(item.fullStatus || ""));
+    });
+    const hasExtractedWork = extractedCount > 0 || alreadyMarkedExtracted || hasAnyExtractedItems;
     const isExpectedAbort = (error: unknown): boolean => {
       const reason = compactErrorText(error);
       return reason.includes("aborted:deferred")
@@ -15913,7 +15965,7 @@ export class DownloadManager extends EventEmitter {
 
     try {
       throwIfAborted();
-      if ((extractedCount > 0 || alreadyMarkedExtracted) && failed === 0 && this.settings.autoExtract) {
+      if (hasExtractedWork && this.settings.autoExtract) {
         const nestedCandidates = await findNestedArchiveCandidates(pkg.extractDir);
         if (nestedCandidates.length > 0) {
           pkg.postProcessLabel = "Verschachtelte Archive entpacken";
@@ -16053,7 +16105,7 @@ export class DownloadManager extends EventEmitter {
       }
 
       let freedOuterSpace = false;
-      if ((extractedCount > 0 || alreadyMarkedExtracted) && this.settings.cleanupMode !== "none") {
+      if (hasExtractedWork && this.settings.cleanupMode !== "none") {
         pkg.postProcessLabel = "Aufräumen";
         this.emitState();
         throwIfAborted();
@@ -16094,7 +16146,7 @@ export class DownloadManager extends EventEmitter {
         this.retryDiskWaitingPackages(nowMs(), true);
       }
 
-      if (extractedCount > 0 || alreadyMarkedExtracted) {
+      if (hasExtractedWork) {
         pkg.postProcessLabel = "Dateien umbenennen";
         this.emitState();
         this.logPackageForPackage(pkg, "INFO", "Deferred Auto-Rename gestartet", {
@@ -16123,7 +16175,7 @@ export class DownloadManager extends EventEmitter {
         }
       }
 
-      if (extractedCount > 0 || alreadyMarkedExtracted) {
+      if (hasExtractedWork) {
         throwIfAborted();
         if (this.settings.removeLinkFilesAfterExtract) {
           const removedLinks = await runCleanup(() => removeDownloadLinkArtifacts(pkg.extractDir, { shouldAbort }));
@@ -16139,16 +16191,20 @@ export class DownloadManager extends EventEmitter {
         }
       }
 
-      if ((extractedCount > 0 || alreadyMarkedExtracted) && failed === 0 && !hasBlockingExtractError) {
+      if (hasExtractedWork && failed === 0 && !hasBlockingExtractError) {
         throwIfAborted();
         await runCleanup(() => clearExtractResumeState(pkg.outputDir, packageId));
         await runCleanup(() => clearExtractResumeState(pkg.outputDir));
       }
 
-      if ((extractedCount > 0 || alreadyMarkedExtracted) && failed === 0 && this.settings.cleanupMode === "delete") {
+      if (hasExtractedWork && failed === 0 && !hasBlockingExtractError && this.settings.cleanupMode === "delete") {
         throwIfAborted();
-        if (!(await runCleanup(() => hasAnyFilesRecursive(pkg.outputDir)))) {
-          const removedDirs = await runCleanup(() => removeEmptyDirectoryTree(pkg.outputDir));
+        const protectedRoots = new Set([this.settings.outputDir, this.settings.extractDir, this.settings.mkvLibraryDir]
+          .map((dir) => String(dir || "").trim())
+          .filter(Boolean)
+          .map((dir) => path.resolve(dir).toLowerCase()));
+        if (pkg.outputDir && !protectedRoots.has(path.resolve(pkg.outputDir).toLowerCase()) && !(await runCleanup(() => this.directoryHasAnyFiles(pkg.outputDir)))) {
+          const removedDirs = await runCleanup(() => this.removeEmptyDirectoryTree(pkg.outputDir));
           if (removedDirs > 0) {
             logger.info(`Deferred leere Download-Ordner entfernt: pkg=${pkg.name}, dirs=${removedDirs}`);
           }
