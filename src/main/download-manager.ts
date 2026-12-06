@@ -10008,7 +10008,85 @@ export class DownloadManager extends EventEmitter {
     }
   }
 
+  private downloadDiskBlockedUntil = 0;
+  private downloadDiskTightUntil = 0;
+  private lastDiskReserveProbeAt = 0;
+  private lastDiskReserveTight = false;
+  private diskReserveProbeInFlight = false;
+
+  private isDownloadDiskPressureActive(now = nowMs()): boolean {
+    return this.lastDiskReserveTight || now < this.downloadDiskTightUntil || now < this.downloadDiskBlockedUntil;
+  }
+
+  private packageHasUnfinishedDiskWork(pkg: PackageEntry): boolean {
+    for (const itemId of pkg.itemIds) {
+      if (this.activeTasks.has(itemId)) {
+        return true;
+      }
+      const item = this.session.items[itemId];
+      if (!item) {
+        continue;
+      }
+      if (item.status === "completed" && !isListCleanupDoneLabel(item.fullStatus || "")) {
+        return true;
+      }
+      if ((item.status === "queued" || item.status === "reconnect_wait") && (item.downloadedBytes || 0) > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private probeDownloadDiskHeadroom(now = nowMs()): void {
+    const reserveGb = Number(this.settings.downloadDiskReserveGb || 0);
+    if (!(reserveGb > 0) || !this.settings.outputDir) {
+      this.lastDiskReserveTight = false;
+      return;
+    }
+    if (this.diskReserveProbeInFlight || now - this.lastDiskReserveProbeAt < 5000) {
+      return;
+    }
+    this.lastDiskReserveProbeAt = now;
+    this.diskReserveProbeInFlight = true;
+    const reserveBytes = reserveGb * 1024 * 1024 * 1024;
+    const tightThresholdBytes = reserveBytes + 25 * 1024 * 1024 * 1024;
+    const resumeThresholdBytes = reserveBytes + 2 * 1024 * 1024 * 1024;
+    void fs.promises.statfs(this.settings.outputDir)
+      .then((info) => {
+        const freeBytes = Number(info.bavail) * Number(info.bsize);
+        if (!Number.isFinite(freeBytes)) {
+          return;
+        }
+        this.lastDiskReserveTight = freeBytes <= tightThresholdBytes;
+        if (freeBytes >= resumeThresholdBytes && this.downloadDiskBlockedUntil > nowMs()) {
+          this.downloadDiskBlockedUntil = 0;
+        }
+      })
+      .catch(() => {
+      })
+      .finally(() => {
+        this.diskReserveProbeInFlight = false;
+      });
+  }
+
+  private registerDownloadDiskCapacityBlock(error: DiskCapacityError, item: DownloadItem, pkg: PackageEntry, active: ActiveTask): void {
+    const now = nowMs();
+    const blockUntil = Math.min(error.event.retryAt, now + 10_000);
+    this.downloadDiskBlockedUntil = Math.max(this.downloadDiskBlockedUntil, blockUntil);
+    this.downloadDiskTightUntil = Math.max(this.downloadDiskTightUntil, now + 5 * 60_000);
+    this.diskWaitEvents = [{
+      ...error.event,
+      retryAt: blockUntil,
+      itemId: item.id,
+      packageId: pkg.id
+    }];
+    this.queueRetry(item, active, Math.max(1000, blockUntil - now), "Warte auf Festplatte");
+  }
+
   private retryDiskWaitingPackages(now = nowMs(), immediate = false): void {
+    if (immediate) {
+      this.downloadDiskBlockedUntil = 0;
+    }
     if (!this.settings.autoExtract || this.packageDiskRetryAfterByPackage.size === 0) {
       return;
     }
@@ -10968,6 +11046,7 @@ export class DownloadManager extends EventEmitter {
           this.lastDiskWaitPackageCheckAt = now;
           this.retryDiskWaitingPackages(now);
         }
+        this.probeDownloadDiskHeadroom(now);
 
         if (this.session.paused) {
           await sleep(120);
@@ -11046,7 +11125,7 @@ export class DownloadManager extends EventEmitter {
       return;
     }
 
-    if (!this.session.running || this.session.paused || this.reconnectActive()) {
+    if (!this.session.running || this.session.paused || this.reconnectActive() || now < this.downloadDiskBlockedUntil) {
       this.lastGlobalProgressBytes = this.session.totalDownloadedBytes;
       this.lastGlobalProgressAt = now;
       return;
@@ -11176,6 +11255,59 @@ export class DownloadManager extends EventEmitter {
 
   private findNextQueuedItem(): { packageId: string; itemId: string } | null {
     const now = nowMs();
+    if (now < this.downloadDiskBlockedUntil) {
+      return null;
+    }
+    const diskPressure = this.isDownloadDiskPressureActive(now);
+    if (diskPressure) {
+      let hasAnyStartedPackage = false;
+      let startedHigh: { packageId: string; itemId: string } | null = null;
+      let startedNormal: { packageId: string; itemId: string } | null = null;
+      let startedLow: { packageId: string; itemId: string } | null = null;
+      let freshHigh: { packageId: string; itemId: string } | null = null;
+      let freshNormal: { packageId: string; itemId: string } | null = null;
+      let freshLow: { packageId: string; itemId: string } | null = null;
+      for (const packageId of this.session.packageOrder) {
+        const pkg = this.session.packages[packageId];
+        if (!pkg || pkg.cancelled || !pkg.enabled) continue;
+        if (this.runPackageIds.size > 0 && !this.runPackageIds.has(packageId)) continue;
+        const pkgPrio = pkg.priority || "normal";
+        const started = this.packageHasUnfinishedDiskWork(pkg);
+        if (started) {
+          hasAnyStartedPackage = true;
+        }
+        for (const itemId of pkg.itemIds) {
+          const item = this.session.items[itemId];
+          if (!item) continue;
+          const retryAfter = this.retryAfterByItem.get(itemId) || 0;
+          if (retryAfter > now) continue;
+          if (item.status !== "queued" && item.status !== "reconnect_wait") continue;
+          if (this.activeTasks.has(itemId)) continue;
+          if (this.delayPacedStartForItem(item, now)) continue;
+          if (this.shouldDelayStartForItem(item)) continue;
+          const candidate = { packageId, itemId };
+          if (started) {
+            if (pkgPrio === "high" && !startedHigh) startedHigh = candidate;
+            else if (pkgPrio === "normal" && !startedNormal) startedNormal = candidate;
+            else if (!startedLow) startedLow = candidate;
+          } else {
+            if (pkgPrio === "high" && !freshHigh) freshHigh = candidate;
+            else if (pkgPrio === "normal" && !freshNormal) freshNormal = candidate;
+            else if (!freshLow) freshLow = candidate;
+          }
+          break;
+        }
+      }
+      const chosen = hasAnyStartedPackage
+        ? (startedHigh || startedNormal || startedLow)
+        : (freshHigh || freshNormal || freshLow);
+      if (chosen) {
+        const retryAfter = this.retryAfterByItem.get(chosen.itemId) || 0;
+        if (retryAfter > 0) this.retryAfterByItem.delete(chosen.itemId);
+      }
+      return chosen;
+    }
+
     const spread = this.settings.spreadDownloadsAcrossPackages;
     const activeByPackage = new Map<string, number>();
     if (spread) {
@@ -11580,12 +11712,7 @@ export class DownloadManager extends EventEmitter {
             this.diskLeasesByOwner.set(item.id, preLease);
           } catch (error) {
             if (error instanceof DiskCapacityError) {
-              this.diskWaitEvents = [{
-                ...error.event,
-                itemId: item.id,
-                packageId: pkg.id
-              }];
-              this.queueRetry(item, active, Math.max(1000, error.event.retryAt - nowMs()), "Warte auf Festplatte");
+              this.registerDownloadDiskCapacityBlock(error, item, pkg, active);
               this.persistSoon();
               this.emitState();
               return;
@@ -11700,13 +11827,8 @@ export class DownloadManager extends EventEmitter {
           this.diskLeasesByOwner.set(item.id, diskLease);
         } catch (error) {
           if (error instanceof DiskCapacityError) {
-            this.diskWaitEvents = [{
-              ...error.event,
-              itemId: item.id,
-              packageId: pkg.id
-            }];
             this.releaseTargetPath(item.id);
-            this.queueRetry(item, active, Math.max(1000, error.event.retryAt - nowMs()), "Warte auf Festplatte");
+            this.registerDownloadDiskCapacityBlock(error, item, pkg, active);
             this.persistSoon();
             this.emitState();
             return;
