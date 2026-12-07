@@ -686,7 +686,7 @@ function isLargeBinaryLikePath(filePath: string): boolean {
   return isArchiveLikePath(lower) || LARGE_BINARY_FILE_RE.test(lower);
 }
 
-function shouldRejectSuspiciousSmallDownload(
+export function shouldRejectSuspiciousSmallDownload(
   filePath: string,
   fileName: string,
   fileSizeOnDisk: number,
@@ -715,6 +715,9 @@ function shouldRejectSuspiciousSmallDownload(
   }
   if (expected >= MINI_DOWNLOAD_RETRY_THRESHOLD_BYTES) {
     return true;
+  }
+  if (expected > 0 && size >= expected && binaryLike) {
+    return false;
   }
   return binaryLike;
 }
@@ -4993,6 +4996,14 @@ export class DownloadManager extends EventEmitter {
     } catch {
     }
     let markersRemoved = 0;
+    let proxyPartsRemoved = 0;
+    const staleProxyPartRe = /\.proxy-(\d+)-[a-f0-9-]+\.part$/i;
+    const protectedOutputFolders = new Set(
+      [this.settings.extractDir, this.settings.mkvLibraryDir]
+        .map((dir) => String(dir || "").trim())
+        .filter(Boolean)
+        .map((dir) => pathKey(path.resolve(dir)))
+    );
     const outputRoot = this.settings.outputDir ? path.resolve(this.settings.outputDir) : "";
     let outputEntries: fs.Dirent[] = [];
     if (outputRoot) {
@@ -5007,10 +5018,33 @@ export class DownloadManager extends EventEmitter {
         continue;
       }
       const folder = path.join(outputRoot, entry.name);
-      if (knownOutputDirs.has(pathKey(folder))) {
+      if (protectedOutputFolders.has(pathKey(folder))) {
         continue;
       }
       let files: fs.Dirent[];
+      try {
+        files = await fs.promises.readdir(folder, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      let removedProxyInFolder = 0;
+      for (const file of files) {
+        if (!file.isFile()) continue;
+        const proxyMatch = staleProxyPartRe.exec(file.name);
+        if (!proxyMatch || Number(proxyMatch[1]) === process.pid) continue;
+        const full = path.join(folder, file.name);
+        try {
+          const stat = await fs.promises.stat(full);
+          if (stat.mtimeMs >= startedAt) continue;
+          await fs.promises.rm(full, { force: true });
+          proxyPartsRemoved += 1;
+          removedProxyInFolder += 1;
+        } catch {
+        }
+      }
+      if (knownOutputDirs.has(pathKey(folder))) {
+        continue;
+      }
       try {
         files = await fs.promises.readdir(folder, { withFileTypes: true });
       } catch {
@@ -5021,6 +5055,13 @@ export class DownloadManager extends EventEmitter {
         return Boolean(match && !knownPackageIds.has(match[1]));
       });
       if (staleMarkers.length === 0) {
+        if (removedProxyInFolder > 0 && files.length === 0) {
+          try {
+            await fs.promises.rmdir(folder);
+            foldersRemoved += 1;
+          } catch {
+          }
+        }
         continue;
       }
       for (const marker of staleMarkers) {
@@ -5038,8 +5079,8 @@ export class DownloadManager extends EventEmitter {
         }
       }
     }
-    if (stagingRemoved > 0 || markersRemoved > 0 || foldersRemoved > 0 || remuxTempsRemoved > 0 || recoveryDirsRemoved > 0) {
-      logger.info(`Reste früherer Läufe entfernt: Entpack-Zwischenordner=${stagingRemoved}, Remux-Tempdateien=${remuxTempsRemoved}, RAR-Recovery-Ordner=${recoveryDirsRemoved}, Fortschrittsdateien=${markersRemoved}, leere Ordner=${foldersRemoved}`);
+    if (stagingRemoved > 0 || markersRemoved > 0 || foldersRemoved > 0 || remuxTempsRemoved > 0 || recoveryDirsRemoved > 0 || proxyPartsRemoved > 0) {
+      logger.info(`Reste früherer Läufe entfernt: Entpack-Zwischenordner=${stagingRemoved}, Remux-Tempdateien=${remuxTempsRemoved}, RAR-Recovery-Ordner=${recoveryDirsRemoved}, Proxy-Partdateien=${proxyPartsRemoved}, Fortschrittsdateien=${markersRemoved}, leere Ordner=${foldersRemoved}`);
     }
   }
 
@@ -6884,9 +6925,11 @@ export class DownloadManager extends EventEmitter {
       if (removedResidual > 0) {
         logger.info(`MKV-Sammelordner entfernte Restdateien: pkg=${pkg.name}, dir=${cleanupDir}, entfernt=${removedResidual}`);
       }
-      const removedDirs = await this.removeEmptyDirectoryTree(cleanupDir);
-      if (removedDirs > 0) {
-        logger.info(`MKV-Sammelordner entfernte leere Ordner: pkg=${pkg.name}, dir=${cleanupDir}, entfernt=${removedDirs}`);
+      if (!deferFreshFiles) {
+        const removedDirs = await this.removeEmptyDirectoryTree(cleanupDir);
+        if (removedDirs > 0) {
+          logger.info(`MKV-Sammelordner entfernte leere Ordner: pkg=${pkg.name}, dir=${cleanupDir}, entfernt=${removedDirs}`);
+        }
       }
     };
 
@@ -16087,6 +16130,14 @@ export class DownloadManager extends EventEmitter {
 
     try {
       throwIfAborted();
+      while (true) {
+        const pendingHybridTasks = Array.from(this.packageHybridPostProcessTasks.get(packageId) || []);
+        if (pendingHybridTasks.length === 0) {
+          break;
+        }
+        await Promise.allSettled(pendingHybridTasks);
+        throwIfAborted();
+      }
       if (hasExtractedWork && this.settings.autoExtract) {
         const nestedCandidates = await findNestedArchiveCandidates(pkg.extractDir);
         if (nestedCandidates.length > 0) {
@@ -16217,13 +16268,15 @@ export class DownloadManager extends EventEmitter {
       }
 
       if (this.settings.autoExtract && pkg.extractDir) {
-        for (const filePath of await this.collectVideoFiles(pkg.extractDir)) {
-          throwIfAborted();
-          if (!await this.canPostProcessMediaFile(pkg, filePath)) {
-            hasBlockingExtractError = true;
-            hasOutputIntegrityBlocker = true;
+        await this.chainPackageFileOp(packageId, async () => {
+          for (const filePath of await this.collectVideoFiles(pkg.extractDir)) {
+            throwIfAborted();
+            if (!await this.canPostProcessMediaFile(pkg, filePath)) {
+              hasBlockingExtractError = true;
+              hasOutputIntegrityBlocker = true;
+            }
           }
-        }
+        });
       }
 
       let freedOuterSpace = false;
