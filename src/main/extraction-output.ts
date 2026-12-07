@@ -74,11 +74,37 @@ async function updateRegistry(root: string, update: (files: OutputRegistry) => P
 
 export async function isVerifiedExtractionOutput(root: string, filePath: string): Promise<boolean> {
   try {
-    const expected = (await readRegistry(root))[outputKey(root, filePath)];
-    if (!expected) return false;
+    const key = outputKey(root, filePath);
+    const resolvedRoot = await fs.realpath(root);
+    const files = await readRegistry(resolvedRoot);
     const actual = await outputIdentity(filePath);
-    return actual.size === expected.size && actual.mtimeMs === expected.mtimeMs
-      && actual.ctimeMs === expected.ctimeMs && actual.ino === expected.ino;
+    const expected = files[key];
+    if (expected) {
+      return actual.size === expected.size && actual.mtimeMs === expected.mtimeMs
+        && actual.ctimeMs === expected.ctimeMs && actual.ino === expected.ino;
+    }
+    if (actual.ino > 0) {
+      const targetDir = path.dirname(key);
+      for (const [oldKey, candidate] of Object.entries(files)) {
+        if (path.dirname(oldKey) !== targetDir) continue;
+        if (candidate.ino !== actual.ino || candidate.size !== actual.size
+          || candidate.mtimeMs !== actual.mtimeMs || actual.ctimeMs < candidate.ctimeMs) {
+          continue;
+        }
+        const oldPath = path.join(resolvedRoot, oldKey);
+        if (await statIfExists(oldPath) !== null) continue;
+        await updateRegistry(resolvedRoot, async current => {
+          const currentCandidate = current[oldKey];
+          if (currentCandidate && currentCandidate.ino === actual.ino && currentCandidate.size === actual.size
+            && currentCandidate.mtimeMs === actual.mtimeMs && actual.ctimeMs >= currentCandidate.ctimeMs) {
+            delete current[oldKey];
+            current[key] = actual;
+          }
+        });
+        return true;
+      }
+    }
+    return false;
   } catch {
     return false;
   }
