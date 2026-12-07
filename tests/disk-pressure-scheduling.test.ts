@@ -183,4 +183,26 @@ describe("disk pressure download scheduling", () => {
     internal.activeTasks.set("a1", { itemId: "a1", packageId: "pkgA", abortController: new AbortController() });
     expect(internal.findNextQueuedItem()).toEqual({ packageId: "pkgB", itemId: "b1" });
   });
+
+  it("does not stall the queue when a failed extraction package waits for cleanup under disk pressure", () => {
+    const { internal, session } = setup([
+      { id: "pkgFailedCrc", items: [{ id: "f1", status: "completed", fullStatus: "Entpack-Fehler [f1.rar]: Checksum/CRC-Fehler im Archiv" }] },
+      { id: "pkgNext", items: [{ id: "n1", status: "queued" }] }
+    ]);
+    session.packages.pkgFailedCrc.status = "failed";
+    internal.lastDiskReserveTight = true;
+
+    expect(internal.findNextQueuedItem()).toEqual({ packageId: "pkgNext", itemId: "n1" });
+  });
+
+  it("falls back to next runnable package when a started package has all queued items delayed and no active work", () => {
+    const { internal } = setup([
+      { id: "pkgParked", items: [{ id: "p1", status: "completed", fullStatus: "Fertig" }, { id: "p2", status: "queued" }] },
+      { id: "pkgOther", items: [{ id: "o1", status: "queued" }] }
+    ]);
+    internal.lastDiskReserveTight = true;
+    internal.retryAfterByItem.set("p2", Date.now() + 60_000);
+
+    expect(internal.findNextQueuedItem()).toEqual({ packageId: "pkgOther", itemId: "o1" });
+  });
 });

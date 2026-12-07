@@ -11303,7 +11303,7 @@ export class DownloadManager extends EventEmitter {
     }
     const diskPressure = this.isDownloadDiskPressureActive(now);
     if (diskPressure) {
-      let hasAnyStartedPackage = false;
+      let hasActiveStartedWork = false;
       let startedHigh: { packageId: string; itemId: string } | null = null;
       let startedNormal: { packageId: string; itemId: string } | null = null;
       let startedLow: { packageId: string; itemId: string } | null = null;
@@ -11315,9 +11315,17 @@ export class DownloadManager extends EventEmitter {
         if (!pkg || pkg.cancelled || !pkg.enabled) continue;
         if (this.runPackageIds.size > 0 && !this.runPackageIds.has(packageId)) continue;
         const pkgPrio = pkg.priority || "normal";
+        const hasPendingOrActiveItem = pkg.itemIds.some((id) => {
+          if (this.activeTasks.has(id)) return true;
+          const entry = this.session.items[id];
+          return Boolean(entry && (entry.status === "queued" || entry.status === "reconnect_wait" || entry.status === "downloading"));
+        });
+        if (!hasPendingOrActiveItem) {
+          continue;
+        }
         const started = this.packageHasUnfinishedDiskWork(pkg);
-        if (started) {
-          hasAnyStartedPackage = true;
+        if (started && (pkg.itemIds.some((id) => this.activeTasks.has(id)) || this.packagePostProcessTasks.has(packageId))) {
+          hasActiveStartedWork = true;
         }
         for (const itemId of pkg.itemIds) {
           const item = this.session.items[itemId];
@@ -11341,9 +11349,8 @@ export class DownloadManager extends EventEmitter {
           break;
         }
       }
-      const chosen = hasAnyStartedPackage
-        ? (startedHigh || startedNormal || startedLow)
-        : (freshHigh || freshNormal || freshLow);
+      const chosen = (startedHigh || startedNormal || startedLow)
+        || (hasActiveStartedWork ? null : (freshHigh || freshNormal || freshLow));
       if (chosen) {
         const retryAfter = this.retryAfterByItem.get(chosen.itemId) || 0;
         if (retryAfter > 0) this.retryAfterByItem.delete(chosen.itemId);
