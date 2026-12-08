@@ -45,6 +45,23 @@ function createTestManager(root: string, downloadsRoot: string, extractRoot: str
     logRenameProcess: () => void;
     collectMkvFilesToLibrary: (pkgId: string, pkg: PackageEntry, shouldAbort?: () => boolean, deferFreshFiles?: boolean) => Promise<void>;
     cleanupStaleWorkingFiles: (startedAt: number) => Promise<void>;
+    recordArchiveOperation: (
+      pkg: PackageEntry,
+      progress: {
+        current: number;
+        total: number;
+        percent: number;
+        archiveName: string;
+        archivePath?: string;
+        phase: "extracting" | "done" | "preparing";
+        archiveDone?: boolean;
+        archiveSuccess?: boolean;
+      },
+      items: unknown[],
+      errorCategory?: string,
+      validatedPartCount?: number
+    ) => void;
+    finalizeActiveArchiveOperations: (pkg: PackageEntry) => void;
   };
   vi.spyOn(internals, "emitState").mockImplementation(() => undefined);
   vi.spyOn(internals, "logPackageForPackage").mockImplementation(() => undefined);
@@ -61,7 +78,7 @@ afterEach(async () => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) {
-      await fs.rm(dir, { recursive: true, force: true });
+      await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   }
 });
@@ -164,5 +181,38 @@ describe("postprocess race, interrupted rename provenance, small archives, and s
     await internals.cleanupStaleWorkingFiles(Date.now());
     expect(await fs.stat(deadPart).then(() => true, () => false)).toBe(false);
     expect(await fs.stat(currentPart).then(() => true, () => false)).toBe(true);
+  });
+
+  it("ignores preparing phase progress callbacks so nested extraction never creates cancelled placeholder archive operations", async () => {
+    const root = await makeTempDir("mdd-nested-prep-");
+    const downloadsRoot = path.join(root, "Downloads");
+    const extractRoot = path.join(root, "_entpackt");
+    const libraryDir = path.join(root, "_mkv");
+    const session = emptySession();
+    const pkg: PackageEntry = {
+      id: "pkg-nested-prep-1",
+      name: "Example.Show.S03",
+      status: "downloading",
+      outputDir: path.join(downloadsRoot, "Example.Show.S03"),
+      extractDir: path.join(extractRoot, "Example.Show.S03"),
+      itemIds: [],
+      cancelled: false,
+      enabled: true,
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    };
+    session.packageOrder = [pkg.id];
+    session.packages[pkg.id] = pkg;
+    const { internals } = createTestManager(root, downloadsRoot, extractRoot, libraryDir, session);
+
+    internals.recordArchiveOperation(pkg, { current: 0, total: 0, percent: 0, archiveName: "Archive scannen...", phase: "preparing" }, [], "", 1);
+    internals.recordArchiveOperation(pkg, { current: 0, total: 1, percent: 0, archiveName: "Speicherplatz prüfen...", phase: "preparing" }, [], "", 1);
+    internals.recordArchiveOperation(pkg, { current: 0, total: 1, percent: 10, archiveName: "nested-ep01.rar", archivePath: path.join(pkg.extractDir, "nested-ep01.rar"), phase: "extracting" }, [], "", 1);
+    internals.recordArchiveOperation(pkg, { current: 1, total: 1, percent: 100, archiveName: "nested-ep01.rar", archivePath: path.join(pkg.extractDir, "nested-ep01.rar"), phase: "extracting", archiveDone: true, archiveSuccess: true }, [], "", 1);
+    internals.finalizeActiveArchiveOperations(pkg);
+
+    expect(pkg.archiveOperations?.length).toBe(1);
+    expect(pkg.archiveOperations?.[0].name).toBe("nested-ep01.rar");
+    expect(pkg.archiveOperations?.[0].status).toBe("completed");
   });
 });
