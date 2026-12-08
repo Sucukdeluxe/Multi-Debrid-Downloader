@@ -14871,7 +14871,7 @@ export class DownloadManager extends EventEmitter {
     errorCategory = "",
     validatedPartCount?: number
   ): void {
-    if (!progress.archiveName) {
+    if (!progress.archiveName || progress.phase === "preparing") {
       return;
     }
     const observedAt = nowMs();
@@ -16200,6 +16200,9 @@ export class DownloadManager extends EventEmitter {
                 failedNestedNames.add(key);
               },
               onProgress: (progress) => {
+                if (progress.phase === "preparing") {
+                  return;
+                }
                 this.recordArchiveOperation(
                   pkg,
                   progress,
