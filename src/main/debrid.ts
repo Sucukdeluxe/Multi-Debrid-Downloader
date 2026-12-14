@@ -2034,6 +2034,65 @@ export interface RapidgatorCheckResult {
 
 const RG_FILE_ID_RE = /\/file\/([a-z0-9]{32}|\d+)/i;
 const RG_FILE_NOT_FOUND_RE = />\s*404\s*File not found/i;
+const RG_OFFLINE_HTML_RE = /<title[^>]*>[^<]*\b404\b[^<]*(?:not\s+found|error)|<(?:h[1-6]|div|p|span|strong|b)[^>]*>\s*(?:Error\s*404\b|404\s*[-:]?\s*File\s+not\s+found|File\s+not\s+found|File\s+(?:was|has\s+been)\s+(?:deleted|removed)|The\s+file\s+(?:you\s+(?:are\s+looking\s+for|requested)\s+)?(?:does\s+not\s+exist|could\s+not\s+be\s+found|was\s+deleted|has\s+been\s+removed))\b/i;
+const RG_INTERSTITIAL_HTML_RE = /<title[^>]*>\s*(?:Just a moment|Attention Required|Access denied|Error\s*5\d\d|Service Unavailable|Too Many Requests|Maintenance)\b|\b(?:cf-browser-verification|challenge-platform|cdn-cgi\/challenge-platform)\b/i;
+const RG_NOT_FOUND_URL_PATH_RE = /(?:^|\/)(?:404|error\/404|not[_-]?found|file[_-]?not[_-]?found)(?:\/|\.html?)?$/i;
+
+function isRapidgatorNotFoundUrl(urlText: string): boolean {
+  if (!isRapidgatorLink(urlText)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(urlText);
+    return RG_NOT_FOUND_URL_PATH_RE.test(parsed.pathname) || parsed.searchParams.get("error") === "404";
+  } catch {
+    return false;
+  }
+}
+
+function isRapidgatorNotFoundHtml(html: string): boolean {
+  return RG_FILE_NOT_FOUND_RE.test(html) || RG_OFFLINE_HTML_RE.test(html);
+}
+
+async function evaluateRapidgatorOnlineResponse(
+  response: Response,
+  link: string,
+  fileId: string,
+  signal?: AbortSignal
+): Promise<RapidgatorCheckResult | null> {
+  const finalUrl = response.url || link;
+  const hasSameFileId = finalUrl.toLowerCase().includes(fileId.toLowerCase());
+  const contentType = String(response.headers.get("content-type") || "").toLowerCase();
+  if (contentType
+    && !contentType.includes("text/html")
+    && !contentType.includes("application/xhtml")
+    && !contentType.includes("text/plain")
+    && !contentType.includes("text/xml")
+    && !contentType.includes("application/xml")) {
+    try { await response.body?.cancel(); } catch { }
+    return !hasSameFileId && isRapidgatorNotFoundUrl(finalUrl)
+      ? { online: false, fileName: "", fileSizeBytes: null }
+      : null;
+  }
+
+  const html = await readResponseTextLimited(response, RAPIDGATOR_SCAN_MAX_BYTES, signal);
+  if (isRapidgatorNotFoundHtml(html) || (!hasSameFileId && isRapidgatorNotFoundUrl(finalUrl))) {
+    return { online: false, fileName: "", fileSizeBytes: null };
+  }
+  if (!hasSameFileId) {
+    return null;
+  }
+
+  const htmlFileName = extractRapidgatorFilenameFromHtml(html);
+  const sizeMatch = html.match(RG_FILESIZE_RE);
+  const fileSizeBytes = parseRapidgatorFileSize(sizeMatch?.[1]);
+  if (!htmlFileName && fileSizeBytes === null && RG_INTERSTITIAL_HTML_RE.test(html)) {
+    return null;
+  }
+
+  const fileName = htmlFileName || filenameFromRapidgatorUrlPath(link);
+  return { online: true, fileName, fileSizeBytes };
+}
 const RG_FILESIZE_RE = /File\s*size:\s*<strong>([^<>"]+)<\/strong>/i;
 
 export function parseRapidgatorFileSize(value: string | null | undefined): number | null {
@@ -2076,7 +2135,7 @@ export async function checkRapidgatorOnline(
         signal: withTimeoutSignal(signal, API_TIMEOUT_MS)
       });
 
-      if (response.status === 404) {
+      if (response.status === 404 || response.status === 410) {
         try { await response.body?.cancel(); } catch {  }
         return { online: false, fileName: "", fileSizeBytes: null };
       }
@@ -2090,23 +2149,7 @@ export async function checkRapidgatorOnline(
         return null;
       }
 
-      const finalUrl = response.url || link;
-      if (!finalUrl.includes(fileId)) {
-        try { await response.body?.cancel(); } catch {  }
-        return { online: false, fileName: "", fileSizeBytes: null };
-      }
-
-      const html = await readResponseTextLimited(response, RAPIDGATOR_SCAN_MAX_BYTES, signal);
-
-      if (RG_FILE_NOT_FOUND_RE.test(html)) {
-        return { online: false, fileName: "", fileSizeBytes: null };
-      }
-
-      const fileName = extractRapidgatorFilenameFromHtml(html) || filenameFromRapidgatorUrlPath(link);
-      const sizeMatch = html.match(RG_FILESIZE_RE);
-      const fileSizeBytes = parseRapidgatorFileSize(sizeMatch?.[1]);
-
-      return { online: true, fileName, fileSizeBytes };
+      return await evaluateRapidgatorOnlineResponse(response, link, fileId, signal);
     } catch (error) {
       const errorText = compactErrorText(error);
       if (signal?.aborted || (/aborted/i.test(errorText) && !/timeout/i.test(errorText))) throw error;
