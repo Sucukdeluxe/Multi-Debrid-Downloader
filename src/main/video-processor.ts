@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawnHosted } from "./process-host";
+import { rmWithRetry } from "./fs-retry";
 
 // Removes only-German audio handling for "Dual Language" (.DL.) scene releases.
 // Mirrors the user's ffmpeg script but adds: language-tag detection (with safe
@@ -531,7 +532,7 @@ async function processVideoFileWithSlot(filePath: string, opts: ProcessVideoOpti
   }
 
   const tempPath = uniqueTempPath(filePath);
-  await fs.promises.rm(tempPath, { force: true }).catch(() => {});
+  await rmWithRetry(tempPath, { force: true }).catch(() => {});
 
   await warmFilePageCache(filePath, originalStat.size, { signal: opts.signal });
   if (opts.signal?.aborted) {
@@ -544,33 +545,26 @@ async function processVideoFileWithSlot(filePath: string, opts: ProcessVideoOpti
     { signal: opts.signal, timeoutMs: computeRemuxTimeoutMs(originalStat.size), cpuPriority: opts.cpuPriority }
   );
   if (remux.aborted) {
-    await fs.promises.rm(tempPath, { force: true }).catch(() => {});
+    await rmWithRetry(tempPath, { force: true }).catch(() => {});
     return { action: "aborted", reason: "aborted" };
   }
   if (!remux.ok) {
-    await fs.promises.rm(tempPath, { force: true }).catch(() => {});
+    await rmWithRetry(tempPath, { force: true }).catch(() => {});
     return { action: "error", reason: "ffmpeg remux fehlgeschlagen", error: remux.stderr || `exit ${String(remux.exitCode)}`, totalAudioTracks: streams.length, audioLanguages, keptTrackIndex: decision.audioRelIndex };
   }
 
   const tempStat = await fs.promises.stat(tempPath).catch(() => null);
   if (!tempStat || tempStat.size <= 0) {
-    await fs.promises.rm(tempPath, { force: true }).catch(() => {});
+    await rmWithRetry(tempPath, { force: true }).catch(() => {});
     return { action: "error", reason: "Remux ergab leere Datei", totalAudioTracks: streams.length, audioLanguages };
   }
 
   const renameOp = deps.rename || renameWithRetry;
   try {
-    // Atomic replace-over: libuv maps fs.rename to MoveFileEx(REPLACE_EXISTING) on
-    // Windows and rename(2) on POSIX, both atomic on the same volume, so filePath
-    // holds either the full original or the full remux at every instant. Retried
-    // for transient locks. We must NEVER rm the original first (the old fallback
-    // did): an rm-then-failed-rename left zero copies of the file on disk.
     await renameOp(tempPath, filePath);
-    // Preserve original mtime so freshness gates (hybrid collect) don't skip it.
     await fs.promises.utimes(filePath, originalStat.atime, originalStat.mtime).catch(() => {});
   } catch (error) {
-    // Replace failed -> the original is untouched at filePath. Drop the temp only.
-    await fs.promises.rm(tempPath, { force: true }).catch(() => {});
+    await rmWithRetry(tempPath, { force: true }).catch(() => {});
     return { action: "error", reason: "Ersetzen der Datei fehlgeschlagen", error: String(error), totalAudioTracks: streams.length, audioLanguages };
   }
 
