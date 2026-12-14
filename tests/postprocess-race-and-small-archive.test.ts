@@ -40,6 +40,7 @@ function createTestManager(root: string, downloadsRoot: string, extractRoot: str
   manager.skipShutdownPersist = true;
   const internals = manager as unknown as {
     fileStabilizeMinAgeMs: number;
+    packagePostProcessTasks: Map<string, Promise<void>>;
     emitState: () => void;
     logPackageForPackage: () => void;
     logRenameProcess: () => void;
@@ -127,11 +128,12 @@ describe("postprocess race, interrupted rename provenance, small archives, and s
     const libraryDir = path.join(root, "_mkv");
     const outputDir = path.join(downloadsRoot, "Example.Show.S01");
     const extractDir = path.join(extractRoot, "Example.Show.S01");
+    const episodeDir = path.join(extractDir, "Example.Show.S01E01");
     await fs.mkdir(outputDir, { recursive: true });
-    await fs.mkdir(extractDir, { recursive: true });
+    await fs.mkdir(episodeDir, { recursive: true });
     await fs.mkdir(libraryDir, { recursive: true });
 
-    const mkvPath = path.join(extractDir, "Example.Show.S01E01.mkv");
+    const mkvPath = path.join(episodeDir, "Example.Show.S01E01.mkv");
     await fs.writeFile(mkvPath, "episode one");
     await recordVerifiedExtractionOutput(extractDir, mkvPath);
 
@@ -151,11 +153,14 @@ describe("postprocess race, interrupted rename provenance, small archives, and s
     session.packageOrder = [pkg.id];
     session.packages[pkg.id] = pkg;
     const { internals } = createTestManager(root, downloadsRoot, extractRoot, libraryDir, session);
+    internals.packagePostProcessTasks.set(pkg.id, new Promise(() => undefined));
 
     await internals.collectMkvFilesToLibrary(pkg.id, pkg, undefined, true);
     expect(await fs.stat(extractDir).then(() => true, () => false)).toBe(true);
+    expect(await fs.stat(episodeDir).then(() => true, () => false)).toBe(false);
     expect(await fs.stat(path.join(libraryDir, "Example.Show.S01E01.mkv")).then(() => true, () => false)).toBe(true);
 
+    internals.packagePostProcessTasks.delete(pkg.id);
     await internals.collectMkvFilesToLibrary(pkg.id, pkg, undefined, false);
     expect(await fs.stat(extractDir).then(() => true, () => false)).toBe(false);
   });
