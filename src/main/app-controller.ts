@@ -249,6 +249,7 @@ export class AppController {
     this.downloadHealthTimer.unref?.();
     this.failedExtractionCleanupTimer = setInterval(() => {
       void this.manager.cleanupFailedExtractionArchives().catch((error) => logger.warn(`Entpack-Fehler-Bereinigung fehlgeschlagen: ${String(error)}`));
+      void this.manager.sweepStaleOrphanedDirectories().catch((error) => logger.warn(`Periodische Ordner-Bereinigung fehlgeschlagen: ${String(error)}`));
     }, 60_000);
     this.failedExtractionCleanupTimer.unref?.();
     logger.info(`App gestartet v${APP_VERSION}`);

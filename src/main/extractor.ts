@@ -10,8 +10,9 @@ import { removeDownloadLinkArtifacts, removeSampleArtifacts } from "./cleanup";
 import { isExtractionStagingDirectoryName, isVerifiedExtractionOutput, withStagedExtraction } from "./extraction-output";
 import { recordArchivePasswordAttempt } from "./archive-password-diagnostics";
 import { planRarVolumeAliases, withRarVolumeAliases } from "./archive-volume-names";
-import { hasRarRecoveryRecord, repairRarWithPasswords, withRecoveredRar } from "./rar-recovery";
+import { hasRarRecoveryRecord, repairRarWithPasswords, selectRarRepairPasswords, withRecoveredRar } from "./rar-recovery";
 import { checkRarVolumeCrc } from "./rar-volume-integrity";
+import { rmdirWithRetry, rmWithRetry, toWindowsLongPathIfNeeded } from "./fs-retry";
 
 import crypto from "node:crypto";
 
@@ -45,6 +46,8 @@ const EXTRACT_MAX_TIMEOUT_MS = 120 * 60 * 1000;
 const ARCHIVE_SORT_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const DISK_SPACE_SAFETY_FACTOR = 1.1;
 const NESTED_EXTRACT_BLACKLIST_RE = /\.(iso|img|bin|dmg|vhd|vhdx|vmdk|wim)$/i;
+const AUXILIARY_ARCHIVE_DIR_RE = /^(?:subs?(?:[._\-\s](?:ger|de|eng|forced|german|english))?|(?:ger|german|eng|english)[._\-\s]subs?|subtitles?|subpacks?|vobsubs?|proofs?|samples?)$/i;
+const AUXILIARY_ARCHIVE_NAME_RE = /(?:^|[._\-\s])(?:subs?(?:[._\-\s](?:ger|de|eng|forced|german|english))?|(?:ger|german|eng|english)[._\-\s]subs?|subtitles?|subpacks?|vobsubs?|proofs?|samples?)(?:\.part\d+)?\.(?:rar|zip(?:\.\d+)?|7z(?:\.\d+)?|r\d{2,3}|s\d{2,3}|z\d{1,3})$/i;
 const PACKAGE_PASSWORD_CACHE_LIMIT = 256;
 const packageLearnedPasswords = new Map<string, string>();
 const EXTRACTOR_PROBE_TIMEOUT_MS = 8_000;
@@ -71,6 +74,7 @@ export interface ExtractOptions {
   onArchiveFailure?: (failure: ExtractArchiveFailureInfo) => boolean | void;
   onLog?: (level: "INFO" | "WARN" | "ERROR", message: string) => void;
   publishOutput?: (commit: () => Promise<void>) => Promise<void>;
+  outputSubdir?: string;
 }
 
 export interface ExtractProgressUpdate {
@@ -496,6 +500,74 @@ export async function findArchiveCandidates(packageDir: string): Promise<string[
   return unique;
 }
 
+export function isAuxiliaryArchivePath(filePath: string, rootDir?: string): boolean {
+  const fileName = path.basename(filePath);
+  if (AUXILIARY_ARCHIVE_NAME_RE.test(fileName)) {
+    return true;
+  }
+  const dirPath = path.dirname(filePath);
+  if (!rootDir) {
+    return AUXILIARY_ARCHIVE_DIR_RE.test(path.basename(dirPath));
+  }
+  const relativeDir = path.relative(path.resolve(rootDir), path.resolve(dirPath));
+  if (!relativeDir || relativeDir === "." || relativeDir.startsWith("..") || path.isAbsolute(relativeDir)) {
+    return false;
+  }
+  return relativeDir.split(/[\\/]+/).some((segment) => AUXILIARY_ARCHIVE_DIR_RE.test(segment));
+}
+
+export async function findNestedArchiveCandidates(rootDir: string, maxDepth = 4): Promise<string[]> {
+  if (!rootDir) {
+    return [];
+  }
+  try {
+    await fs.promises.access(rootDir);
+  } catch {
+    return [];
+  }
+  const visitedDirs: string[] = [];
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }];
+  while (queue.length > 0) {
+    const current = queue.shift() as { dir: string; depth: number };
+    visitedDirs.push(current.dir);
+    if (current.depth >= maxDepth) {
+      continue;
+    }
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = await fs.promises.readdir(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) {
+        continue;
+      }
+      if (isExtractionStagingDirectoryName(entry.name) || AUXILIARY_ARCHIVE_DIR_RE.test(entry.name)) {
+        continue;
+      }
+      queue.push({ dir: path.join(current.dir, entry.name), depth: current.depth + 1 });
+    }
+  }
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  for (const dir of visitedDirs) {
+    const dirCandidates = await findArchiveCandidates(dir);
+    for (const candidate of dirCandidates) {
+      if (NESTED_EXTRACT_BLACKLIST_RE.test(candidate) || isAuxiliaryArchivePath(candidate, rootDir)) {
+        continue;
+      }
+      const key = pathSetKey(path.resolve(candidate));
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      candidates.push(candidate);
+    }
+  }
+  return candidates;
+}
+
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -656,14 +728,15 @@ export async function cleanupArchives(
     try {
       const parsed = path.parse(filePath);
       const trashDir = path.join(parsed.dir, ".rd-trash");
-      await fs.promises.mkdir(trashDir, { recursive: true });
+      await fs.promises.mkdir(toWindowsLongPathIfNeeded(trashDir), { recursive: true });
       let index = 0;
       while (index <= 10000) {
         const suffix = index === 0 ? "" : `-${index}`;
         const candidate = path.join(trashDir, `${parsed.base}.${Date.now()}${suffix}`);
-        const candidateExists = await fs.promises.access(candidate).then(() => true, () => false);
+        const candidateFs = toWindowsLongPathIfNeeded(candidate);
+        const candidateExists = await fs.promises.access(candidateFs).then(() => true, () => false);
         if (!candidateExists) {
-          await fs.promises.rename(filePath, candidate);
+          await fs.promises.rename(toWindowsLongPathIfNeeded(filePath), candidateFs);
           return true;
         }
         index += 1;
@@ -678,7 +751,7 @@ export async function cleanupArchives(
       return removed;
     }
     try {
-      const fileExists = await fs.promises.access(filePath).then(() => true, () => false);
+      const fileExists = await fs.promises.access(toWindowsLongPathIfNeeded(filePath)).then(() => true, () => false);
       if (!fileExists) {
         continue;
       }
@@ -688,7 +761,7 @@ export async function cleanupArchives(
         }
         continue;
       }
-      await fs.promises.rm(filePath, { force: true });
+      await rmWithRetry(filePath, { force: true, shouldAbort: options.shouldAbort });
       removed += 1;
     } catch {
     }
@@ -696,12 +769,13 @@ export async function cleanupArchives(
   return removed;
 }
 
-export async function hasAnyFilesRecursive(rootDir: string): Promise<boolean> {
-  const rootExists = await fs.promises.access(rootDir).then(() => true, () => false);
+export async function hasAnyFilesRecursive(rootDir: string, options?: { deadlineMs?: number }): Promise<boolean> {
+  const rootExists = await fs.promises.access(toWindowsLongPathIfNeeded(rootDir)).then(() => true, () => false);
   if (!rootExists) {
     return false;
   }
-  const deadline = Date.now() + 220;
+  const deadlineMs = options?.deadlineMs ?? 750;
+  const deadline = Number.isFinite(deadlineMs) && deadlineMs > 0 ? Date.now() + deadlineMs : Number.POSITIVE_INFINITY;
   let inspectedDirs = 0;
   const stack = [rootDir];
   while (stack.length > 0) {
@@ -712,7 +786,7 @@ export async function hasAnyFilesRecursive(rootDir: string): Promise<boolean> {
     const current = stack.pop() as string;
     let entries: fs.Dirent[] = [];
     try {
-      entries = await fs.promises.readdir(current, { withFileTypes: true });
+      entries = await fs.promises.readdir(toWindowsLongPathIfNeeded(current), { withFileTypes: true });
     } catch {
       continue;
     }
@@ -734,12 +808,13 @@ async function hasAnyEntries(rootDir: string): Promise<boolean> {
   if (!rootDir) {
     return false;
   }
-  const rootExists = await fs.promises.access(rootDir).then(() => true, () => false);
+  const rootFs = toWindowsLongPathIfNeeded(rootDir);
+  const rootExists = await fs.promises.access(rootFs).then(() => true, () => false);
   if (!rootExists) {
     return false;
   }
   try {
-    return (await fs.promises.readdir(rootDir)).some((name) =>
+    return (await fs.promises.readdir(rootFs)).some((name) =>
       !isExtractionStagingDirectoryName(name) && !/^\.rd_verified_extraction\.json(?:\..+\.tmp)?$/i.test(name)
     );
   } catch {
@@ -747,8 +822,11 @@ async function hasAnyEntries(rootDir: string): Promise<boolean> {
   }
 }
 
-export async function removeEmptyDirectoryTree(rootDir: string): Promise<number> {
-  const rootExists = await fs.promises.access(rootDir).then(() => true, () => false);
+export async function removeEmptyDirectoryTree(
+  rootDir: string,
+  options: { keepRoot?: boolean | (() => boolean); shouldAbort?: () => boolean } = {}
+): Promise<number> {
+  const rootExists = await fs.promises.access(toWindowsLongPathIfNeeded(rootDir)).then(() => true, () => false);
   if (!rootExists) {
     return 0;
   }
@@ -756,10 +834,13 @@ export async function removeEmptyDirectoryTree(rootDir: string): Promise<number>
   const dirs = [rootDir];
   const stack = [rootDir];
   while (stack.length > 0) {
+    if (options.shouldAbort?.()) {
+      return 0;
+    }
     const current = stack.pop() as string;
     let entries: fs.Dirent[] = [];
     try {
-      entries = await fs.promises.readdir(current, { withFileTypes: true });
+      entries = await fs.promises.readdir(toWindowsLongPathIfNeeded(current), { withFileTypes: true });
     } catch {
       continue;
     }
@@ -772,14 +853,29 @@ export async function removeEmptyDirectoryTree(rootDir: string): Promise<number>
     }
   }
 
+  const rootResolved = path.resolve(rootDir);
+  const rootKey = process.platform === "win32" ? rootResolved.toLowerCase() : rootResolved;
+  const shouldKeepRoot = (): boolean => (typeof options.keepRoot === "function" ? options.keepRoot() : Boolean(options.keepRoot));
   dirs.sort((a, b) => b.length - a.length);
   let removed = 0;
   for (const dirPath of dirs) {
+    if (options.shouldAbort?.()) {
+      return removed;
+    }
+    const dirResolved = path.resolve(dirPath);
+    const isRoot = (process.platform === "win32" ? dirResolved.toLowerCase() : dirResolved) === rootKey;
     try {
-      const entries = await fs.promises.readdir(dirPath);
+      const entries = await fs.promises.readdir(toWindowsLongPathIfNeeded(dirPath));
       if (entries.every((name) => /^\.rd_verified_extraction\.json(?:\..+\.tmp)?$/i.test(name))) {
-        for (const name of entries) await fs.promises.rm(path.join(dirPath, name), { force: true });
-        await fs.promises.rmdir(dirPath);
+        for (const name of entries) {
+          await rmWithRetry(path.join(dirPath, name), { force: true, shouldAbort: options.shouldAbort });
+        }
+        if (isRoot && shouldKeepRoot()) {
+          continue;
+        }
+        await rmdirWithRetry(dirPath, {
+          shouldAbort: () => Boolean(options.shouldAbort?.() || (isRoot && shouldKeepRoot()))
+        });
         removed += 1;
       }
     } catch {
@@ -2488,8 +2584,8 @@ async function runExternalExtract(
   diagnosticContext?: PasswordDiagnosticContext,
   onActivity?: (activity: ExtractProgressUpdate["activity"]) => void
 ): Promise<string> {
-  const extract = (source: string): Promise<string> => runExternalExtractUnrepaired(
-    source, targetDir, conflictMode, passwordCandidates, onArchiveProgress, signal,
+  const extract = (source: string, activeSignal = signal): Promise<string> => runExternalExtractUnrepaired(
+    source, targetDir, conflictMode, passwordCandidates, onArchiveProgress, activeSignal,
     hybridMode, onPasswordAttempt, forceFlatMode, flatModeResult, onLog, prepareTarget, diagnosticContext, onActivity
   );
   try {
@@ -2507,20 +2603,17 @@ async function runExternalExtract(
     onActivity?.("repairing");
     onLog?.("INFO", `RAR-Wiederherstellung auf Arbeitskopie: archive=${path.basename(archivePath)}, volumes=${volumes.length}`);
     try {
-      return await withRecoveredRar(archivePath, volumes, async (source, destination) => {
-        const repairPasswords: string[] = [];
-        if (await hasRarRecoveryRecord(source)) repairPasswords.push(...passwordCandidates);
-        else for (const password of passwordCandidates) {
-          if (await hasRarRecoveryRecord(source, [password], signal)) repairPasswords.push(password);
-        }
+      return await withRecoveredRar(archivePath, volumes, async (source, destination, recoverySignal) => {
+        const repairPasswords = await selectRarRepairPasswords(source, passwordCandidates, recoverySignal);
         if (!repairPasswords.length) throw new Error("RAR-Wiederherstellung: kein gültiger Header-Schlüssel");
         await repairRarWithPasswords(source, destination, repairPasswords, async (file, attempt, password) => {
-          const result = await runExtractCommand(command, ["r", "-y", password ? `-p${password}` : "-p-", "-idq", file, `${attempt}${path.sep}`], undefined, signal, await computeExtractTimeoutMs(file));
-          if (result.aborted || signal?.aborted) throw new Error("aborted:extract");
+          const attemptTimeoutMs = Math.min(60_000, await computeExtractTimeoutMs(file));
+          const result = await runExtractCommand(command, ["r", "-y", password ? `-p${password}` : "-p-", "-idq", file, `${attempt}${path.sep}`], undefined, recoverySignal, attemptTimeoutMs);
+          if (result.aborted || recoverySignal?.aborted) throw new Error("aborted:extract");
           return result.ok;
-        }, signal, true);
-      }, async source => {
-        const password = await extract(source);
+        }, recoverySignal, true);
+      }, async (source, recoverySignal) => {
+        const password = await extract(source, recoverySignal);
         onLog?.("INFO", `RAR-Wiederherstellung erfolgreich geprüft: archive=${path.basename(archivePath)}`);
         return password;
       }, signal, passwordCandidates);
@@ -3429,35 +3522,51 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       const archiveConflictMode = options.overwriteArchives?.has(pathSetKey(path.resolve(archivePath)))
         ? "overwrite"
         : options.conflictMode;
+      const rawOutputSubdir = String(options.outputSubdir || "").trim();
+      const normalizedOutputSubdir = rawOutputSubdir ? path.normalize(rawOutputSubdir).replace(/^[\\/]+/, "") : "";
+      const safeOutputSubdir = normalizedOutputSubdir && normalizedOutputSubdir !== "." && !normalizedOutputSubdir.startsWith("..") && !path.isAbsolute(normalizedOutputSubdir)
+        ? normalizedOutputSubdir
+        : "";
       const archiveOutputCount = await withStagedExtraction(options.targetDir, archiveConflictMode, async (stagingDir, resetStage) => {
+        const extractStagingDir = safeOutputSubdir ? path.join(stagingDir, safeOutputSubdir) : stagingDir;
+        const prepareExtractStaging = async (): Promise<void> => {
+          if (safeOutputSubdir) {
+            await fs.promises.mkdir(extractStagingDir, { recursive: true });
+          }
+        };
+        await prepareExtractStaging();
+        const resetExtractStage = async (): Promise<void> => {
+          await resetStage();
+          await prepareExtractStaging();
+        };
         if (ext === ".zip") {
           const preferExternal = await shouldPreferExternalZip(archivePath);
           if (preferExternal) {
             try {
-              const usedPassword = await runExternalExtract(archivePath, stagingDir, "overwrite", archivePasswordCandidates, (value) => {
+              const usedPassword = await runExternalExtract(archivePath, extractStagingDir, "overwrite", archivePasswordCandidates, (value) => {
                 reportArchiveProgress(value);
-              }, options.signal, hybrid, onPwAttempt, false, undefined, options.onLog, resetStage, { packageId: options.packageId }, onActivity);
+              }, options.signal, hybrid, onPwAttempt, false, undefined, options.onLog, resetExtractStage, { packageId: options.packageId }, onActivity);
               rememberLearnedPassword(usedPassword);
             } catch (error) {
               if (isNoExtractorError(String(error))) {
-                await resetStage();
-                await extractZipArchive(archivePath, stagingDir, "overwrite", options.signal);
+                await resetExtractStage();
+                await extractZipArchive(archivePath, extractStagingDir, "overwrite", options.signal);
               } else {
                 throw error;
               }
             }
           } else {
             try {
-              await extractZipArchive(archivePath, stagingDir, "overwrite", options.signal);
+              await extractZipArchive(archivePath, extractStagingDir, "overwrite", options.signal);
               archivePercent = 100;
             } catch (error) {
               if (!shouldFallbackToExternalZip(error)) {
                 throw error;
               }
               try {
-                const usedPassword = await runExternalExtract(archivePath, stagingDir, "overwrite", archivePasswordCandidates, (value) => {
+                const usedPassword = await runExternalExtract(archivePath, extractStagingDir, "overwrite", archivePasswordCandidates, (value) => {
                   reportArchiveProgress(value);
-                }, options.signal, hybrid, onPwAttempt, false, undefined, options.onLog, resetStage, { packageId: options.packageId }, onActivity);
+                }, options.signal, hybrid, onPwAttempt, false, undefined, options.onLog, resetExtractStage, { packageId: options.packageId }, onActivity);
                 rememberLearnedPassword(usedPassword);
               } catch (externalError) {
                 throw selectZipFallbackError(error, externalError);
@@ -3466,9 +3575,9 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
           }
         } else {
           const flatResult = { needed: false };
-          const usedPassword = await withRarVolumeAliases(archivePath, (readableArchivePath) => runExternalExtract(readableArchivePath, stagingDir, "overwrite", archivePasswordCandidates, (value) => {
+          const usedPassword = await withRarVolumeAliases(archivePath, (readableArchivePath) => runExternalExtract(readableArchivePath, extractStagingDir, "overwrite", archivePasswordCandidates, (value) => {
             reportArchiveProgress(value);
-          }, options.signal, hybrid, onPwAttempt, packageNeedsFlatMode, flatResult, options.onLog, resetStage, { packageId: options.packageId }, onActivity), options.signal);
+          }, options.signal, hybrid, onPwAttempt, packageNeedsFlatMode, flatResult, options.onLog, resetExtractStage, { packageId: options.packageId }, onActivity), options.signal);
           rememberLearnedPassword(usedPassword);
           if (flatResult.needed) packageNeedsFlatMode = true;
         }
@@ -3665,8 +3774,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
 
   if (extracted > 0 && failed === 0 && !options.skipPostCleanup && !options.onlyArchives) {
     try {
-      const nestedCandidates = (await findArchiveCandidates(options.targetDir))
-        .filter((p) => !NESTED_EXTRACT_BLACKLIST_RE.test(p));
+      const nestedCandidates = await findNestedArchiveCandidates(options.targetDir);
       if (nestedCandidates.length > 0) {
         logger.info(`Nested-Extraction: ${nestedCandidates.length} Archive im Output gefunden`);
         let nestedExtracted = 0;
@@ -3680,7 +3788,11 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
         for (const nestedArchive of nestedCandidates) {
           if (options.signal?.aborted) throw new Error("aborted:extract");
           const nestedName = path.basename(nestedArchive);
-          const nestedKey = archiveNameKey(`nested:${nestedName}`);
+          const rawNestedRelDir = path.relative(options.targetDir, path.dirname(nestedArchive));
+          const safeNestedRelDir = rawNestedRelDir && rawNestedRelDir !== "." && !rawNestedRelDir.startsWith("..") && !path.isAbsolute(rawNestedRelDir)
+            ? rawNestedRelDir
+            : "";
+          const nestedKey = archiveNameKey(safeNestedRelDir ? `nested:${safeNestedRelDir}/${nestedName}` : `nested:${nestedName}`);
           if (resumeCompleted.has(nestedKey)) {
             logger.info(`Nested-Extraction übersprungen (bereits entpackt): ${nestedName}`);
             continue;
@@ -3696,17 +3808,28 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
           try {
             const ext = path.extname(nestedArchive).toLowerCase();
             committedOutputCount += await withStagedExtraction(options.targetDir, options.conflictMode, async (stagingDir, resetStage) => {
+              const nestedStagingDir = safeNestedRelDir ? path.join(stagingDir, safeNestedRelDir) : stagingDir;
+              const prepareNestedStaging = async (): Promise<void> => {
+                if (safeNestedRelDir) {
+                  await fs.promises.mkdir(nestedStagingDir, { recursive: true });
+                }
+              };
+              await prepareNestedStaging();
+              const resetNestedStage = async (): Promise<void> => {
+                await resetStage();
+                await prepareNestedStaging();
+              };
               if (ext === ".zip" && !(await shouldPreferExternalZip(nestedArchive))) {
                 try {
-                  await extractZipArchive(nestedArchive, stagingDir, "overwrite", options.signal);
+                  await extractZipArchive(nestedArchive, nestedStagingDir, "overwrite", options.signal);
                   nestedPercent = 100;
                 } catch (zipErr) {
                   if (!shouldFallbackToExternalZip(zipErr)) throw zipErr;
-                  const usedPw = await runExternalExtract(nestedArchive, stagingDir, "overwrite", passwordCandidates, (v) => { nestedPercent = Math.max(nestedPercent, v); }, options.signal, hybrid, undefined, false, undefined, options.onLog, resetStage, { packageId: options.packageId });
+                  const usedPw = await runExternalExtract(nestedArchive, nestedStagingDir, "overwrite", passwordCandidates, (v) => { nestedPercent = Math.max(nestedPercent, v); }, options.signal, hybrid, undefined, false, undefined, options.onLog, resetNestedStage, { packageId: options.packageId });
                   rememberLearnedPassword(usedPw);
                 }
               } else {
-                const usedPw = await runExternalExtract(nestedArchive, stagingDir, "overwrite", passwordCandidates, (v) => { nestedPercent = Math.max(nestedPercent, v); }, options.signal, hybrid, undefined, false, undefined, options.onLog, resetStage, { packageId: options.packageId });
+                const usedPw = await runExternalExtract(nestedArchive, nestedStagingDir, "overwrite", passwordCandidates, (v) => { nestedPercent = Math.max(nestedPercent, v); }, options.signal, hybrid, undefined, false, undefined, options.onLog, resetNestedStage, { packageId: options.packageId });
                 rememberLearnedPassword(usedPw);
               }
             }, options.signal, options.publishOutput);
@@ -3789,9 +3912,10 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     }
   } else if (!options.skipPostCleanup) {
     try {
-      const targetExists = await fs.promises.access(options.targetDir).then(() => true, () => false);
-      if (targetExists && (await fs.promises.readdir(options.targetDir)).length === 0) {
-        await fs.promises.rm(options.targetDir, { recursive: true, force: true });
+      const targetFs = toWindowsLongPathIfNeeded(options.targetDir);
+      const targetExists = await fs.promises.access(targetFs).then(() => true, () => false);
+      if (targetExists && (await fs.promises.readdir(targetFs)).length === 0) {
+        await rmWithRetry(options.targetDir, { recursive: true, force: true });
       }
     } catch {
     }
