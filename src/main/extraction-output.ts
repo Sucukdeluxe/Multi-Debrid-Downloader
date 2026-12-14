@@ -3,6 +3,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { ConflictMode } from "../shared/types";
 import { filesHaveEqualContent } from "./integrity";
+import { rmWithRetry, toWindowsLongPathIfNeeded } from "./fs-retry";
 
 const publicationQueues = new Map<string, Promise<unknown>>();
 const provenanceQueues = new Map<string, Promise<unknown>>();
@@ -44,16 +45,19 @@ async function readRegistry(root: string): Promise<OutputRegistry> {
   return Object.create(null);
 }
 
-async function updateRegistry(root: string, update: (files: OutputRegistry) => Promise<void>): Promise<void> {
-  const resolvedRoot = await fs.realpath(root);
+async function updateRegistry(root: string, update: (files: OutputRegistry) => Promise<boolean | void>): Promise<void> {
+  const resolvedRoot = await fs.realpath(toWindowsLongPathIfNeeded(root));
   const key = normalizedPath(resolvedRoot);
   const previous = provenanceQueues.get(key) ?? Promise.resolve();
   const operation = previous.catch(() => undefined).then(async () => {
     const files = await readRegistry(resolvedRoot);
-    await update(files);
+    const shouldWrite = await update(files);
     const target = path.join(resolvedRoot, provenanceFileName);
     if (Object.keys(files).length === 0) {
-      await fs.rm(target, { force: true });
+      await rmWithRetry(target, { force: true });
+      return;
+    }
+    if (shouldWrite === false) {
       return;
     }
     const temporary = `${target}.${randomUUID()}.tmp`;
@@ -61,7 +65,7 @@ async function updateRegistry(root: string, update: (files: OutputRegistry) => P
       await fs.writeFile(temporary, JSON.stringify({ version: 1, files }), { flag: "wx" });
       await fs.rename(temporary, target);
     } finally {
-      await fs.rm(temporary, { force: true });
+      await rmWithRetry(temporary, { force: true }).catch(() => {});
     }
   });
   provenanceQueues.set(key, operation);
@@ -74,11 +78,37 @@ async function updateRegistry(root: string, update: (files: OutputRegistry) => P
 
 export async function isVerifiedExtractionOutput(root: string, filePath: string): Promise<boolean> {
   try {
-    const expected = (await readRegistry(root))[outputKey(root, filePath)];
-    if (!expected) return false;
+    const key = outputKey(root, filePath);
+    const resolvedRoot = await fs.realpath(root);
+    const files = await readRegistry(resolvedRoot);
     const actual = await outputIdentity(filePath);
-    return actual.size === expected.size && actual.mtimeMs === expected.mtimeMs
-      && actual.ctimeMs === expected.ctimeMs && actual.ino === expected.ino;
+    const expected = files[key];
+    if (expected) {
+      return actual.size === expected.size && actual.mtimeMs === expected.mtimeMs
+        && actual.ctimeMs === expected.ctimeMs && actual.ino === expected.ino;
+    }
+    if (actual.ino > 0) {
+      const targetDir = path.dirname(key);
+      for (const [oldKey, candidate] of Object.entries(files)) {
+        if (path.dirname(oldKey) !== targetDir) continue;
+        if (candidate.ino !== actual.ino || candidate.size !== actual.size
+          || candidate.mtimeMs !== actual.mtimeMs || actual.ctimeMs < candidate.ctimeMs) {
+          continue;
+        }
+        const oldPath = path.join(resolvedRoot, oldKey);
+        if (await statIfExists(oldPath) !== null) continue;
+        await updateRegistry(resolvedRoot, async current => {
+          const currentCandidate = current[oldKey];
+          if (currentCandidate && currentCandidate.ino === actual.ino && currentCandidate.size === actual.size
+            && currentCandidate.mtimeMs === actual.mtimeMs && actual.ctimeMs >= currentCandidate.ctimeMs) {
+            delete current[oldKey];
+            current[key] = actual;
+          }
+        });
+        return true;
+      }
+    }
+    return false;
   } catch {
     return false;
   }
@@ -103,7 +133,96 @@ export async function moveVerifiedExtractionOutput(root: string, oldPath: string
 
 export async function forgetVerifiedExtractionOutput(root: string, filePath: string): Promise<void> {
   const key = outputKey(root, filePath);
-  await updateRegistry(root, async files => { delete files[key]; });
+  await updateRegistry(root, async files => {
+    if (!(key in files)) return false;
+    delete files[key];
+  });
+}
+
+export async function forgetVerifiedExtractionOutputs(root: string, filePaths: Iterable<string>): Promise<number> {
+  const keys = new Set<string>();
+  for (const filePath of filePaths) {
+    try {
+      keys.add(outputKey(root, filePath));
+    } catch {
+    }
+  }
+  if (keys.size === 0) {
+    return 0;
+  }
+  let removed = 0;
+  try {
+    await updateRegistry(root, async files => {
+      for (const key of keys) {
+        if (key in files) {
+          delete files[key];
+          removed += 1;
+        }
+      }
+      return removed > 0;
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+  }
+  return removed;
+}
+
+async function hasMatchingRenamedSibling(dirPath: string, candidate: OutputIdentity): Promise<boolean> {
+  if (!(candidate.ino > 0)) {
+    return false;
+  }
+  let entries;
+  try {
+    entries = await fs.readdir(toWindowsLongPathIfNeeded(dirPath), { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() || entry.name.toLowerCase().startsWith(provenanceFileName)) continue;
+    try {
+      const stat = await fs.lstat(toWindowsLongPathIfNeeded(path.join(dirPath, entry.name)));
+      if (!stat.isFile() || stat.isSymbolicLink()) continue;
+      if (stat.ino === candidate.ino && stat.size === candidate.size
+        && stat.mtimeMs === candidate.mtimeMs && stat.ctimeMs >= candidate.ctimeMs) {
+        return true;
+      }
+    } catch {
+    }
+  }
+  return false;
+}
+
+export async function pruneVerifiedExtractionOutputs(root: string): Promise<number> {
+  if (!root) {
+    return 0;
+  }
+  let resolvedRoot: string;
+  try {
+    resolvedRoot = await fs.realpath(toWindowsLongPathIfNeeded(root));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return 0;
+    throw error;
+  }
+  const registryPath = path.join(resolvedRoot, provenanceFileName);
+  if (await statIfExists(registryPath) === null) {
+    return 0;
+  }
+  let pruned = 0;
+  await updateRegistry(resolvedRoot, async files => {
+    for (const [entryKey, candidate] of Object.entries(files)) {
+      const fullPath = path.join(resolvedRoot, entryKey);
+      if (await statIfExists(fullPath) !== null) {
+        continue;
+      }
+      if (await hasMatchingRenamedSibling(path.dirname(fullPath), candidate)) {
+        continue;
+      }
+      delete files[entryKey];
+      pruned += 1;
+    }
+    return pruned > 0;
+  });
+  return pruned;
 }
 
 function checkAbort(signal?: AbortSignal): void {
@@ -112,7 +231,7 @@ function checkAbort(signal?: AbortSignal): void {
 
 async function statIfExists(filePath: string) {
   try {
-    return await fs.lstat(filePath);
+    return await fs.lstat(toWindowsLongPathIfNeeded(filePath));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
