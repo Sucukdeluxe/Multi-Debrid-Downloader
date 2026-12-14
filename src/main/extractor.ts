@@ -12,6 +12,7 @@ import { recordArchivePasswordAttempt } from "./archive-password-diagnostics";
 import { planRarVolumeAliases, withRarVolumeAliases } from "./archive-volume-names";
 import { hasRarRecoveryRecord, repairRarWithPasswords, selectRarRepairPasswords, withRecoveredRar } from "./rar-recovery";
 import { checkRarVolumeCrc } from "./rar-volume-integrity";
+import { crc32Buffer } from "./integrity";
 import { rmdirWithRetry, rmWithRetry, toWindowsLongPathIfNeeded } from "./fs-retry";
 
 import crypto from "node:crypto";
@@ -39,6 +40,7 @@ const DEFAULT_ZIP_ENTRY_MEMORY_LIMIT_MB = 256;
 const MAX_EXTRACT_OUTPUT_BUFFER = 48 * 1024;
 const CRC_FAILURE_RE = /\bcrc\s*(?:failed|error)\b|checksum error|pr(?:ü|ue|\uFFFD)fsummenfehler/i;
 const MISSING_VOLUME_RE = /cannot find volume|missing volume|next volume is required|kann das volumen/i;
+const ENCRYPTED_OR_PASSWORD_ERROR_RE = /encrypt|verschl(?:ü|ue|\uFFFD)sselt|password|passwort/i;
 const EXTRACT_PROGRESS_FILE = ".rd_extract_progress.json";
 const EXTRACT_BASE_TIMEOUT_MS = 6 * 60 * 1000;
 const EXTRACT_PER_GIB_TIMEOUT_MS = 4 * 60 * 1000;
@@ -71,7 +73,7 @@ export interface ExtractOptions {
   hybridMode?: boolean;
   maxParallel?: number;
   extractCpuPriority?: string;
-  onArchiveFailure?: (failure: ExtractArchiveFailureInfo) => boolean | void;
+  onArchiveFailure?: (failure: ExtractArchiveFailureInfo) => boolean | void | Promise<boolean | void>;
   onLog?: (level: "INFO" | "WARN" | "ERROR", message: string) => void;
   publishOutput?: (commit: () => Promise<void>) => Promise<void>;
   outputSubdir?: string;
@@ -264,15 +266,53 @@ interface DaemonRequest {
 }
 
 const activeSubstDrives = new Set<string>();
+const orphanedSubstDrives = new Set<string>();
+const SUBST_COMMAND_TIMEOUT_MS = 5000;
+const SUBST_REMOVE_RETRY_DELAYS_MS = [200, 500];
+const MAX_SUBST_CREATE_ATTEMPTS = 4;
+const STALE_SUBST_TARGET_RE = /\\(?:\.?mdd|rd)-extract-|\\(?:Real|Multi)-Debrid-Downloader/i;
+const extractRetryDelay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
 const runSubst = (file: string, args: string[], options: HostedExecOptions): Promise<{ stdout: string; stderr: string }> => new Promise((resolve, reject) => {
   execFileHosted(file, args, options, (error, stdout, stderr) => error ? reject(Object.assign(error, { stdout, stderr })) : resolve({ stdout, stderr }));
 });
 
-async function findFreeSubstDrive(): Promise<string | null> {
+function parseSubstOutput(output: string): Map<string, string> {
+  const mappings = new Map<string, string>();
+  for (const line of String(output || "").split(/\r?\n/)) {
+    const match = line.trim().match(/^([A-Z]):\\:\s*=>\s*(.+)$/i);
+    if (!match) continue;
+    mappings.set(match[1].toUpperCase(), match[2].trim());
+  }
+  return mappings;
+}
+
+async function listSubstMappings(): Promise<Map<string, string> | null> {
+  if (process.platform !== "win32") return new Map();
+  try {
+    const result = await runSubst("subst.exe", [], { windowsHide: true, timeout: SUBST_COMMAND_TIMEOUT_MS });
+    return parseSubstOutput(String(result.stdout || ""));
+  } catch {
+    return null;
+  }
+}
+
+function isSubstTimeoutError(error: unknown): boolean {
+  const err = error as { killed?: boolean; signal?: string | null; code?: string | number | null } | null;
+  return Boolean(err && (err.killed || err.signal || err.code === "ETIMEDOUT"));
+}
+
+function isSubstAlreadyGoneError(error: unknown): boolean {
+  const err = error as { message?: string; stdout?: string; stderr?: string } | null;
+  const text = `${err?.message || ""} ${err?.stdout || ""} ${err?.stderr || ""}`.toLowerCase();
+  return text.includes("invalid parameter") || text.includes("unzul");
+}
+
+async function findFreeSubstDrive(excludedDrives?: ReadonlySet<string>): Promise<string | null> {
   if (process.platform !== "win32") return null;
   for (let code = 90; code >= 71; code--) {
     const letter = String.fromCharCode(code);
-    if (activeSubstDrives.has(letter)) continue;
+    if (activeSubstDrives.has(letter) || excludedDrives?.has(letter)) continue;
     activeSubstDrives.add(letter);
     try {
       await fs.promises.access(`${letter}:\\`);
@@ -286,47 +326,302 @@ async function findFreeSubstDrive(): Promise<string | null> {
 
 async function createSubstMapping(targetDir: string): Promise<SubstMapping | null> {
   if (process.platform !== "win32" || !path.isAbsolute(targetDir)) return null;
-  const drive = await findFreeSubstDrive();
-  if (!drive) return null;
-  try {
-    await runSubst("subst.exe", [`${drive}:`, targetDir], { windowsHide: true, timeout: 5000 });
-  } catch {
-    activeSubstDrives.delete(drive);
-    logger.warn(`subst ${drive}: fehlgeschlagen`);
-    return null;
+  const existingMappings = await listSubstMappings();
+  if (orphanedSubstDrives.size > 0 && existingMappings) {
+    for (const orphanDrive of Array.from(orphanedSubstDrives)) {
+      if (activeSubstDrives.has(orphanDrive)) continue;
+      if (!existingMappings.has(orphanDrive)) {
+        orphanedSubstDrives.delete(orphanDrive);
+        continue;
+      }
+      activeSubstDrives.add(orphanDrive);
+      try {
+        await runSubst("subst.exe", [`${orphanDrive}:`, "/d"], { windowsHide: true, timeout: SUBST_COMMAND_TIMEOUT_MS });
+        orphanedSubstDrives.delete(orphanDrive);
+        existingMappings.delete(orphanDrive);
+        logger.info(`Verwaistes subst ${orphanDrive}: entfernt`);
+      } catch {
+      } finally {
+        activeSubstDrives.delete(orphanDrive);
+      }
+    }
   }
-  activeSubstDrives.add(drive);
-  logger.info(`subst ${drive}: -> ${targetDir}`);
-  return { drive, original: targetDir };
+
+  const excluded = new Set<string>(existingMappings ? existingMappings.keys() : orphanedSubstDrives);
+  let timeoutFailures = 0;
+  for (let attempt = 0; attempt < MAX_SUBST_CREATE_ATTEMPTS; attempt++) {
+    const drive = await findFreeSubstDrive(excluded);
+    if (!drive) return null;
+    try {
+      await runSubst("subst.exe", [`${drive}:`, targetDir], { windowsHide: true, timeout: SUBST_COMMAND_TIMEOUT_MS });
+      orphanedSubstDrives.delete(drive);
+      logger.info(`subst ${drive}: -> ${targetDir}`);
+      return { drive, original: targetDir };
+    } catch (error) {
+      activeSubstDrives.delete(drive);
+      excluded.add(drive);
+      logger.warn(`subst ${drive}: fehlgeschlagen`);
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return null;
+      }
+      if (isSubstTimeoutError(error)) {
+        timeoutFailures += 1;
+        if (timeoutFailures >= 2) return null;
+      }
+    }
+  }
+  return null;
 }
 
 async function removeSubstMapping(mapping: SubstMapping): Promise<void> {
+  const drive = mapping.drive.toUpperCase();
+  let removed = false;
   try {
-    await runSubst("subst.exe", [`${mapping.drive}:`, "/d"], { windowsHide: true, timeout: 5000 });
+    for (let attempt = 0; attempt <= SUBST_REMOVE_RETRY_DELAYS_MS.length; attempt++) {
+      try {
+        await runSubst("subst.exe", [`${drive}:`, "/d"], { windowsHide: true, timeout: SUBST_COMMAND_TIMEOUT_MS });
+        orphanedSubstDrives.delete(drive);
+        logger.info(`subst ${drive}: entfernt`);
+        removed = true;
+        return;
+      } catch (error) {
+        const mappings = await listSubstMappings();
+        if (mappings && !mappings.has(drive)) {
+          orphanedSubstDrives.delete(drive);
+          logger.info(`subst ${drive}: bereits entfernt`);
+          removed = true;
+          return;
+        }
+        if (!mappings && isSubstAlreadyGoneError(error)) {
+          orphanedSubstDrives.delete(drive);
+          logger.info(`subst ${drive}: bereits entfernt`);
+          removed = true;
+          return;
+        }
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+          break;
+        }
+        if (attempt < SUBST_REMOVE_RETRY_DELAYS_MS.length) {
+          await extractRetryDelay(SUBST_REMOVE_RETRY_DELAYS_MS[attempt]);
+        }
+      }
+    }
+    if (!removed) {
+      orphanedSubstDrives.add(drive);
+      logger.warn(`subst ${drive}: konnte nicht entfernt werden`);
+    }
+  } finally {
     activeSubstDrives.delete(mapping.drive);
-    logger.info(`subst ${mapping.drive}: entfernt`);
-  } catch {
-    logger.warn(`subst ${mapping.drive}: konnte nicht entfernt werden`);
+    activeSubstDrives.delete(drive);
   }
 }
 
 export async function cleanupStaleSubstDrives(): Promise<void> {
   if (process.platform !== "win32") return;
-  try {
-    const result = await runSubst("subst.exe", [], { windowsHide: true, timeout: 5000 });
-    const output = String(result.stdout || "");
-    for (const line of output.split("\n")) {
-      const match = line.match(/^([A-Z]):\\: => (.+)/i);
-      if (!match) continue;
-      const drive = match[1].toUpperCase();
-      const target = match[2].trim();
-      if (!activeSubstDrives.has(drive) && /\\rd-extract-|\\(?:Real|Multi)-Debrid-Downloader/i.test(target)) {
-        await runSubst("subst.exe", [`${drive}:`, "/d"], { windowsHide: true, timeout: 5000 });
-        logger.info(`Stale subst ${drive}: entfernt (${target})`);
-      }
+  const mappings = await listSubstMappings();
+  if (!mappings) return;
+  for (const orphanDrive of Array.from(orphanedSubstDrives)) {
+    if (!mappings.has(orphanDrive)) {
+      orphanedSubstDrives.delete(orphanDrive);
     }
-  } catch {
   }
+  for (const [drive, target] of mappings) {
+    if (activeSubstDrives.has(drive)) continue;
+    if (!orphanedSubstDrives.has(drive) && !STALE_SUBST_TARGET_RE.test(target)) continue;
+    activeSubstDrives.add(drive);
+    try {
+      await runSubst("subst.exe", [`${drive}:`, "/d"], { windowsHide: true, timeout: SUBST_COMMAND_TIMEOUT_MS });
+      orphanedSubstDrives.delete(drive);
+      logger.info(`Stale subst ${drive}: entfernt (${target})`);
+    } catch {
+      const refreshed = await listSubstMappings();
+      if (refreshed && !refreshed.has(drive)) {
+        orphanedSubstDrives.delete(drive);
+      }
+    } finally {
+      activeSubstDrives.delete(drive);
+    }
+  }
+}
+
+type RarEncryptionInspection = "unencrypted" | "encrypted" | "no_files" | "invalid";
+
+function readRar5Vint(buf: Buffer, pos: number, limit: number): { value: number; next: number } | undefined {
+  let value = 0;
+  let offset = pos;
+  for (let shift = 0; shift < 53 && offset < limit; shift += 7) {
+    const byte = buf[offset++];
+    value += (byte & 0x7f) * 2 ** shift;
+    if (!Number.isSafeInteger(value)) return undefined;
+    if (!(byte & 0x80)) return { value, next: offset };
+  }
+  return undefined;
+}
+
+async function inspectRarArchiveEncryption(filePath: string, signal?: AbortSignal): Promise<RarEncryptionInspection> {
+  let handle: fs.promises.FileHandle | null = null;
+  try {
+    if (signal?.aborted) throw new Error("aborted:extract");
+    handle = await fs.promises.open(filePath, "r");
+    const stat = await handle.stat();
+    const fileSize = stat.size;
+    if (fileSize < 14) return "invalid";
+
+    const readAt = async (size: number, position: number): Promise<Buffer | undefined> => {
+      if (signal?.aborted) throw new Error("aborted:extract");
+      const data = Buffer.alloc(size);
+      const { bytesRead } = await handle!.read(data, 0, size, position);
+      return bytesRead === size ? data : undefined;
+    };
+
+    const magic = await readAt(8, 0);
+    if (!magic) return "invalid";
+
+    if (magic.subarray(0, 7).equals(Buffer.from("526172211a0700", "hex"))) {
+      let offset = 7;
+      let sawFile = false;
+      for (let blocks = 0; blocks < 100000 && offset + 7 <= fileSize; blocks++) {
+        const base = await readAt(7, offset);
+        if (!base) return "invalid";
+        const expectedCrc = base.readUInt16LE(0);
+        const type = base[2];
+        const flags = base.readUInt16LE(3);
+        const size = base.readUInt16LE(5);
+        if (size < 7 || offset + size > fileSize) return "invalid";
+        const header = await readAt(size, offset);
+        if (!header || (crc32Buffer(header.subarray(2)) & 0xffff) !== expectedCrc) return "invalid";
+        if (offset === 7) {
+          if (type !== 0x73 || size < 13) return "invalid";
+          if ((flags & 0x0080) !== 0) return "encrypted";
+        } else if (type === 0x73 && (flags & 0x0080) !== 0) {
+          return "encrypted";
+        }
+        if (type === 0x74) {
+          if ((flags & 0x0004) !== 0) return "encrypted";
+          if ((flags & 0x00e0) !== 0x00e0) sawFile = true;
+        }
+        if (type === 0x7b) {
+          return sawFile ? "unencrypted" : "no_files";
+        }
+        const hasData = (flags & 0x8000) !== 0 || type === 0x74;
+        if (hasData && size < 11) return "invalid";
+        let dataSize = hasData ? header.readUInt32LE(7) : 0;
+        if ((type === 0x74 || type === 0x7a) && (flags & 0x0100) !== 0) {
+          if (size < 40) return "invalid";
+          dataSize += header.readUInt32LE(32) * 0x100000000;
+        }
+        const next = offset + size + dataSize;
+        if (!Number.isSafeInteger(next) || next > fileSize) return "invalid";
+        offset = next;
+      }
+      return offset === fileSize && sawFile ? "unencrypted" : "invalid";
+    }
+
+    if (magic.equals(Buffer.from("526172211a070100", "hex"))) {
+      let offset = 8;
+      let sawFile = false;
+      for (let blocks = 0; blocks < 100000 && offset + 7 <= fileSize; blocks++) {
+        const prefixLen = Math.min(16, fileSize - offset);
+        const prefix = await readAt(prefixLen, offset);
+        if (!prefix) return "invalid";
+        const expectedCrc = prefix.readUInt32LE(0);
+        const headSizeVint = readRar5Vint(prefix, 4, prefix.length);
+        if (!headSizeVint || headSizeVint.value <= 0 || headSizeVint.value > 2 * 1024 * 1024) return "invalid";
+        const totalHeaderSize = headSizeVint.next + headSizeVint.value;
+        if (offset + totalHeaderSize > fileSize) return "invalid";
+        const header = await readAt(totalHeaderSize, offset);
+        if (!header || (crc32Buffer(header.subarray(4, totalHeaderSize)) >>> 0) !== expectedCrc) return "invalid";
+
+        let pos = headSizeVint.next;
+        const end = totalHeaderSize;
+        const typeVint = readRar5Vint(header, pos, end);
+        if (!typeVint) return "invalid";
+        const type = typeVint.value;
+        pos = typeVint.next;
+
+        const flagsVint = readRar5Vint(header, pos, end);
+        if (!flagsVint) return "invalid";
+        const flags = flagsVint.value;
+        pos = flagsVint.next;
+
+        if (offset === 8) {
+          if (type === 4) return "encrypted";
+          if (type !== 1) return "invalid";
+        }
+        if (type === 4) return "encrypted";
+
+        let extraSize = 0;
+        if ((flags & 0x0001) !== 0) {
+          const extraVint = readRar5Vint(header, pos, end);
+          if (!extraVint) return "invalid";
+          extraSize = extraVint.value;
+          pos = extraVint.next;
+        }
+
+        let dataSize = 0;
+        if ((flags & 0x0002) !== 0) {
+          const dataVint = readRar5Vint(header, pos, end);
+          if (!dataVint) return "invalid";
+          dataSize = dataVint.value;
+          pos = dataVint.next;
+        }
+
+        if (type === 2 || type === 3) {
+          if (type === 2) {
+            const fileFlagsVint = readRar5Vint(header, pos, end);
+            if (!fileFlagsVint) return "invalid";
+            if ((fileFlagsVint.value & 0x0001) === 0) sawFile = true;
+          }
+          if (extraSize > 0) {
+            const extraStart = end - extraSize;
+            if (extraStart < pos) return "invalid";
+            let epos = extraStart;
+            while (epos < end) {
+              const recSizeVint = readRar5Vint(header, epos, end);
+              if (!recSizeVint || recSizeVint.value <= 0) return "invalid";
+              const recEnd = recSizeVint.next + recSizeVint.value;
+              if (recEnd > end) return "invalid";
+              const recTypeVint = readRar5Vint(header, recSizeVint.next, recEnd);
+              if (!recTypeVint) return "invalid";
+              if (recTypeVint.value === 1) return "encrypted";
+              epos = recEnd;
+            }
+            if (epos !== end) return "invalid";
+          }
+        }
+
+        if (type === 5) {
+          return sawFile ? "unencrypted" : "no_files";
+        }
+        const next = offset + totalHeaderSize + dataSize;
+        if (!Number.isSafeInteger(next) || next > fileSize) return "invalid";
+        offset = next;
+      }
+      return offset === fileSize && sawFile ? "unencrypted" : "invalid";
+    }
+
+    return "invalid";
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return "invalid";
+  } finally {
+    await handle?.close();
+  }
+}
+
+async function isUnencryptedRarArchive(archivePath: string, signal?: AbortSignal): Promise<boolean> {
+  if (!isRarArchivePath(archivePath)) return false;
+  const primary = await inspectRarArchiveEncryption(archivePath, signal);
+  if (primary !== "unencrypted") return false;
+  const primaryKey = pathSetKey(archivePath);
+  const companions = collectArchiveCleanupTargets(archivePath).filter(
+    (file) => /\.(rar|r\d{2,3})$/i.test(file) && pathSetKey(file) !== primaryKey
+  );
+  for (const volume of companions) {
+    const status = await inspectRarArchiveEncryption(volume, signal);
+    if (status === "encrypted") return false;
+  }
+  return true;
 }
 
 export async function detectArchiveSignature(filePath: string): Promise<ArchiveSignature> {
@@ -999,7 +1294,7 @@ export function cleanErrorText(text: string): string {
   const head = normalized.slice(0, 240).trimEnd();
   const tail = normalized.slice(-240).trimStart();
   const diagnostic = normalized.match(MISSING_VOLUME_RE) || normalized.match(CRC_FAILURE_RE)
-    || normalized.match(/wrong password|falsches passwort|incorrect password|missing volume|next volume|unexpected end of archive|missing parts|cannot create|disk full|no space left|not enough space|timeout|aborted:extract/i);
+    || normalized.match(/wrong password|wrong_password|falsches archiv-passwort|falsches passwort|incorrect password|missing volume|next volume|unexpected end of archive|missing parts|cannot create|disk full|no space left|not enough space|timeout|aborted:extract/i);
   if (diagnostic && !`${head} ${tail}`.toLowerCase().includes(diagnostic[0].toLowerCase())) {
     const start = Math.max(0, (diagnostic.index || 0) - 48);
     const detail = normalized.slice(start, start + 160).trim();
@@ -1054,7 +1349,13 @@ export function classifyExtractionError(errorText: unknown): ExtractErrorCategor
   if (text.includes("timeout")) return "timeout";
   if (MISSING_VOLUME_RE.test(text)) return "missing_parts";
   if (CRC_FAILURE_RE.test(text)) return "crc_error";
-  if (text.includes("wrong password") || text.includes("falsches passwort") || text.includes("incorrect password")) return "wrong_password";
+  if (
+    text.includes("wrong password")
+    || text.includes("wrong_password")
+    || text.includes("falsches passwort")
+    || text.includes("falsches archiv-passwort")
+    || text.includes("incorrect password")
+  ) return "wrong_password";
   if (text.includes("missing volume") || text.includes("next volume") || text.includes("unexpected end of archive") || text.includes("missing parts")) return "missing_parts";
   if (text.includes("nicht gefunden") || text.includes("not found") || text.includes("no extractor")) return "no_extractor";
   if (isUnsupportedArchiveFormatError(text)) return "unsupported_format";
@@ -1647,6 +1948,7 @@ function runExtractCommand(
       if (code === 1) {
         const lowered = `${diagnosticOutput}\n${output}`.toLowerCase();
         const warningOnly = !CRC_FAILURE_RE.test(lowered)
+          && !MISSING_VOLUME_RE.test(lowered)
           && !lowered.includes("wrong password")
           && !lowered.includes("cannot open")
           && !lowered.includes("fatal error")
@@ -2368,8 +2670,6 @@ export function buildExternalExtractArgs(
   return ["x", "-y", overwrite, pass, archivePath, `-o${targetDir}`];
 }
 
-const extractRetryDelay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-
 async function runExternalExtractInner(
   command: string,
   archivePath: string,
@@ -2391,9 +2691,28 @@ async function runExternalExtractInner(
   const passwords = passwordCandidates;
   let lastError = "";
   let crcError = "";
+  let missingPartsError = "";
   const rememberError = (text: string): void => {
+    const category = classifyExtractionError(text);
+    if (category === "missing_parts") {
+      missingPartsError = text;
+      lastError = text;
+      return;
+    }
+    if (missingPartsError) {
+      lastError = missingPartsError;
+      return;
+    }
     if (CRC_FAILURE_RE.test(text)) crcError = text;
-    lastError = classifyExtractionError(text) === "wrong_password" && crcError ? crcError : text;
+    lastError = category === "wrong_password" && crcError ? crcError : text;
+  };
+  let unencryptedRarCheck: Promise<boolean> | undefined;
+  const isProvablyUnencryptedRar = (): Promise<boolean> => unencryptedRarCheck ??= isUnencryptedRarArchive(archivePath, signal);
+  const isUnencryptedCrcAttempt = async (errorText: string, category: ExtractErrorCategory): Promise<boolean> => {
+    if (category !== "crc_error" || ENCRYPTED_OR_PASSWORD_ERROR_RE.test(errorText)) {
+      return false;
+    }
+    return isProvablyUnencryptedRar();
   };
   const extractorName = path.basename(command).replace(/\.exe$/i, "") || command;
   const attemptDetails = (password: string, attempt: number, total: number, mode = ""): PasswordAttemptDetails => ({
@@ -2441,12 +2760,31 @@ async function runExternalExtractInner(
       onLog?.("INFO", `Flach-Extraktion Ergebnis ${passwordAttempt}/${passwords.length}: archive=${path.basename(archivePath)}, ok=${result.ok}, timedOut=${result.timedOut}, missingCommand=${result.missingCommand}, bestPercent=${bestPercent}`);
       if (result.ok) { if (flatModeResult) flatModeResult.needed = true; onArchiveProgress?.(100); return password; }
       if (result.aborted) throw new Error("aborted:extract");
-      if (passwordAttempt === passwords.length && ["crc_error", "wrong_password"].includes(classifyExtractionError(result.errorText))) {
+      if (result.timedOut || result.missingCommand) {
+        rememberError(result.errorText);
+        break;
+      }
+      const attemptCategory = classifyExtractionError(result.errorText);
+      const unencryptedCrcFailure = await isUnencryptedCrcAttempt(result.errorText, attemptCategory);
+      if ((passwordAttempt === passwords.length || unencryptedCrcFailure) && ["crc_error", "wrong_password"].includes(attemptCategory)) {
         const damage = await checkDamage?.();
         if (damage) throw damage;
       }
-      if (result.timedOut || result.missingCommand) break;
       rememberError(result.errorText);
+      if (attemptCategory === "missing_parts") {
+        if (passwordAttempt < passwords.length) {
+          logger.info(`Fehlende Archivteile erkannt: weitere Passwortversuche übersprungen (${passwordAttempt}/${passwords.length}): ${path.basename(archivePath)}`);
+          onLog?.("INFO", `Fehlende Archivteile erkannt: weitere Passwortversuche übersprungen (${passwordAttempt}/${passwords.length}): ${path.basename(archivePath)}`);
+        }
+        break;
+      }
+      if (unencryptedCrcFailure) {
+        if (passwordAttempt < passwords.length) {
+          logger.info(`Unverschlüsseltes RAR mit CRC-Fehler: weitere Passwortversuche übersprungen (${passwordAttempt}/${passwords.length}): ${path.basename(archivePath)}`);
+          onLog?.("INFO", `Unverschlüsseltes RAR mit CRC-Fehler: weitere Passwortversuche übersprungen (${passwordAttempt}/${passwords.length}): ${path.basename(archivePath)}`);
+        }
+        break;
+      }
     }
     throw withExtractionErrorHints(new Error(lastError || "Entpacken fehlgeschlagen (flat-mode)"), { legacyBestPercent: bestPercent, legacyExtractor: extractorName });
   }
@@ -2502,18 +2840,6 @@ async function runExternalExtractInner(
       return password;
     }
 
-    if (!result.aborted && passwordAttempt === passwords.length && ["crc_error", "wrong_password"].includes(classifyExtractionError(result.errorText))) {
-      const damage = await checkDamage?.();
-      if (damage) throw damage;
-    }
-
-    if (!createErrorText && result.errorText.includes("Cannot create")) {
-      createErrorText = result.errorText;
-      createErrorPassword = password;
-      logger.warn(`Entpack-Pfadfehler gemerkt: archive=${path.basename(archivePath)}, attempt=${passwordAttempt}/${passwords.length}, extractor=${extractorName}, password=<redacted>`);
-      onLog?.("WARN", `Entpack-Pfadfehler gemerkt: archive=${path.basename(archivePath)}, attempt=${passwordAttempt}/${passwords.length}, extractor=${extractorName}, password=<redacted>`);
-    }
-
     if (result.aborted) {
       throw new Error("aborted:extract");
     }
@@ -2530,10 +2856,41 @@ async function runExternalExtractInner(
       throw withExtractionErrorHints(new Error(NO_EXTRACTOR_MESSAGE), { legacyBestPercent: bestPercent, legacyExtractor: extractorName });
     }
 
+    const attemptCategory = classifyExtractionError(result.errorText);
+    const unencryptedCrcFailure = await isUnencryptedCrcAttempt(result.errorText, attemptCategory);
+
+    if ((passwordAttempt === passwords.length || unencryptedCrcFailure) && ["crc_error", "wrong_password"].includes(attemptCategory)) {
+      const damage = await checkDamage?.();
+      if (damage) throw damage;
+    }
+
+    if (!createErrorText && result.errorText.includes("Cannot create")) {
+      createErrorText = result.errorText;
+      createErrorPassword = password;
+      logger.warn(`Entpack-Pfadfehler gemerkt: archive=${path.basename(archivePath)}, attempt=${passwordAttempt}/${passwords.length}, extractor=${extractorName}, password=<redacted>`);
+      onLog?.("WARN", `Entpack-Pfadfehler gemerkt: archive=${path.basename(archivePath)}, attempt=${passwordAttempt}/${passwords.length}, extractor=${extractorName}, password=<redacted>`);
+    }
+
     rememberError(result.errorText);
+
+    if (attemptCategory === "missing_parts") {
+      if (passwordAttempt < passwords.length) {
+        logger.info(`Fehlende Archivteile erkannt: weitere Passwortversuche übersprungen (${passwordAttempt}/${passwords.length}): ${path.basename(archivePath)}`);
+        onLog?.("INFO", `Fehlende Archivteile erkannt: weitere Passwortversuche übersprungen (${passwordAttempt}/${passwords.length}): ${path.basename(archivePath)}`);
+      }
+      break;
+    }
+
+    if (unencryptedCrcFailure) {
+      if (passwordAttempt < passwords.length) {
+        logger.info(`Unverschlüsseltes RAR mit CRC-Fehler: weitere Passwortversuche übersprungen (${passwordAttempt}/${passwords.length}): ${path.basename(archivePath)}`);
+        onLog?.("INFO", `Unverschlüsseltes RAR mit CRC-Fehler: weitere Passwortversuche übersprungen (${passwordAttempt}/${passwords.length}): ${path.basename(archivePath)}`);
+      }
+      break;
+    }
   }
 
-  const pathCreateError = createErrorText || (lastError.includes("Cannot create") ? lastError : "");
+  const pathCreateError = missingPartsError ? "" : (createErrorText || (lastError.includes("Cannot create") ? lastError : ""));
   if (pathCreateError) {
     const flatPasswords = createErrorPassword
       ? prioritizePassword(passwords, createErrorPassword)
@@ -2560,8 +2917,18 @@ async function runExternalExtractInner(
       onLog?.("INFO", `Flach-Extraktion Ergebnis ${passwordAttempt}/${flatPasswords.length}: archive=${path.basename(archivePath)}, ok=${result.ok}, timedOut=${result.timedOut}, missingCommand=${result.missingCommand}, bestPercent=${bestPercent}`);
       if (result.ok) { if (flatModeResult) flatModeResult.needed = true; onArchiveProgress?.(100); return password; }
       if (result.aborted) throw new Error("aborted:extract");
-      if (result.timedOut || result.missingCommand) break;
+      if (result.timedOut || result.missingCommand) {
+        rememberError(result.errorText);
+        break;
+      }
+      const attemptCategory = classifyExtractionError(result.errorText);
+      const unencryptedCrcFailure = await isUnencryptedCrcAttempt(result.errorText, attemptCategory);
+      if ((passwordAttempt === flatPasswords.length || unencryptedCrcFailure) && ["crc_error", "wrong_password"].includes(attemptCategory)) {
+        const damage = await checkDamage?.();
+        if (damage) throw damage;
+      }
       rememberError(result.errorText);
+      if (attemptCategory === "missing_parts" || unencryptedCrcFailure) break;
     }
   }
 
@@ -2719,7 +3086,11 @@ async function runExternalExtractUnrepaired(
           || jvmFailureLower.includes("cannot open archive");
         jvmCodecError = isCodecError;
         const isWrongPassword = jvmFailureReason.includes("WRONG_PASSWORD")
-          || jvmFailureLower.includes("wrong password");
+          || jvmFailureLower.includes("wrong password")
+          || jvmFailureLower.includes("falsches archiv-passwort")
+          || jvmFailureLower.includes("falsches passwort")
+          || jvmFailureLower.includes("incorrect password")
+          || classifyExtractionError(jvmFailureReason) === "wrong_password";
         const shouldFallbackToLegacy = isUnsupportedMethod || isCodecError || isWrongPassword;
         onLog?.("WARN", `JVM-Extractor Fallback-Analyse: archive=${archiveName}, unsupportedMethod=${isUnsupportedMethod}, codecError=${isCodecError}, wrongPassword=${isWrongPassword}, backendMode=${backendMode}`);
         if (backendMode === "jvm" && !shouldFallbackToLegacy) {
@@ -2760,7 +3131,8 @@ async function runExternalExtractUnrepaired(
         if ((primaryError as ExtractionErrorWithHints).confirmedArchiveDamage) throw primaryError;
         const isRar = /\.rar$/i.test(archiveName) || /\.r\d{2,3}$/i.test(archiveName);
         const errText = String((primaryError as Error)?.message || primaryError || "");
-        const isPasswordOrCorrupt = /wrong.password|checksum error|corrupt/i.test(errText);
+        const primaryCategory = classifyExtractionError(errText);
+        const isPasswordOrCorrupt = primaryCategory !== "missing_parts" && /wrong.password|checksum error|corrupt/i.test(errText);
         if (isRar && isPasswordOrCorrupt && !signal?.aborted) {
           const alt = await findAlternativeExtractor(command, archivePath);
           if (alt) {
@@ -3615,7 +3987,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       failed += 1;
       lastError = errorText;
       failedArchiveCategories.set(archivePath, errorCategory);
-      const replacementQueued = options.onArchiveFailure?.({
+      const replacementQueued = await options.onArchiveFailure?.({
         archiveName,
         errorText,
         category: errorCategory,

@@ -15,7 +15,7 @@ import { logger } from "./logger";
 import { isValidLocalDate } from "./daily-start-scheduler";
 import { projectPackageFailureCategory } from "./package-telemetry";
 import { waitForStatisticsLedgerSaves } from "./statistics-ledger";
-import { runtimePerformance } from "./runtime-performance";
+import { runtimePerformance, type RuntimeOperation } from "./runtime-performance";
 
 export function migrateProductUserDataDirectory(appDataPath: string): string {
   const legacyPath = path.join(appDataPath, "Real-Debrid-Downloader");
@@ -929,7 +929,7 @@ function normalizeRemuxOperations(raw: unknown): RemuxOperationMetric[] {
 }
 
 function optionalClampedNumber(record: Record<string, unknown>, key: string, max = Number.MAX_SAFE_INTEGER): number | undefined {
-  return Object.prototype.hasOwnProperty.call(record, key)
+  return Object.prototype.hasOwnProperty.call(record, key) && record[key] !== undefined
     ? clampNumber(record[key], 0, 0, max)
     : undefined;
 }
@@ -1285,21 +1285,21 @@ function captureSettings(settings: AppSettings): AppSettings {
   return JSON.parse(JSON.stringify(normalizeSettings(settings))) as AppSettings;
 }
 
-const SETTINGS_RENAME_RETRY_DELAYS_MS = [15, 40, 90, 200, 400];
+const STORAGE_RENAME_RETRY_DELAYS_MS = [15, 40, 90, 200, 400];
 
 function isTransientRenameError(error: unknown): boolean {
   const code = error && typeof error === "object" && "code" in error ? String((error as NodeJS.ErrnoException).code) : "";
   return code === "EPERM" || code === "EACCES" || code === "EBUSY";
 }
 
-function renameSettingsFileSync(tempPath: string, targetPath: string): void {
+function renameStorageFileSync(tempPath: string, targetPath: string): void {
   for (let attempt = 0; ; attempt += 1) {
     try {
       syncRenameWithExdevFallback(tempPath, targetPath);
       return;
     } catch (error) {
-      if (!isTransientRenameError(error) || attempt >= SETTINGS_RENAME_RETRY_DELAYS_MS.length) throw error;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, SETTINGS_RENAME_RETRY_DELAYS_MS[attempt]);
+      if (!isTransientRenameError(error) || attempt >= STORAGE_RENAME_RETRY_DELAYS_MS.length) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, STORAGE_RENAME_RETRY_DELAYS_MS[attempt]);
     }
   }
 }
@@ -1308,7 +1308,7 @@ function writeSettingsFileAtomically(filePath: string, payload: string): void {
   const tempPath = `${filePath}.tmp`;
   try {
     fs.writeFileSync(tempPath, payload, "utf8");
-    renameSettingsFileSync(tempPath, filePath);
+    renameStorageFileSync(tempPath, filePath);
   } catch (error) {
     try { fs.rmSync(tempPath, { force: true }); } catch { }
     throw error;
@@ -1692,32 +1692,68 @@ interface QueuedSessionSave {
   waiters: AsyncSaveWaiter[];
 }
 
+interface QueuedHistorySave {
+  paths: StoragePaths;
+  entries: HistoryEntry[];
+  payload: string;
+  generation: number;
+  waiters: AsyncSaveWaiter[];
+}
+
+interface PendingHistorySnapshot {
+  filePath: string;
+  entries: HistoryEntry[];
+  generation: number;
+}
+
 let asyncSaveQueued: QueuedSessionSave | null = null;
 let syncSaveGeneration = 0;
 let activeSessionSave: Promise<void> | null = null;
+let syncHistorySaveGeneration = 0;
+let queuedHistorySaves: QueuedHistorySave[] = [];
+let activeHistorySave: Promise<void> | null = null;
+let activeHistoryWriteSnapshot: PendingHistorySnapshot | null = null;
+let historyAddPrepChain: Promise<void> = Promise.resolve();
+let pendingHistoryPrepCount = 0;
 const pendingSessionCommits = new Set<string>();
 const pendingSettingsCommits = new Set<string>();
+const pendingHistoryCommits = new Set<string>();
 
-function invalidatePendingStorageCommits(kind: "session" | "settings"): void {
-  for (const source of kind === "session" ? pendingSessionCommits : pendingSettingsCommits) {
+type StorageCommitKind = "session" | "settings" | "history";
+
+function getPendingCommitSet(kind: StorageCommitKind): Set<string> {
+  if (kind === "session") return pendingSessionCommits;
+  if (kind === "settings") return pendingSettingsCommits;
+  return pendingHistoryCommits;
+}
+
+function getStorageGeneration(kind: StorageCommitKind): number {
+  if (kind === "session") return syncSaveGeneration;
+  if (kind === "settings") return syncSettingsSaveGeneration;
+  return syncHistorySaveGeneration;
+}
+
+function invalidatePendingStorageCommits(kind: StorageCommitKind): void {
+  for (const source of getPendingCommitSet(kind)) {
     try { fs.unlinkSync(source); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   }
 }
 
-async function commitStorageFile(source: string, destination: string, generation: number, kind: "session" | "settings"): Promise<void> {
-  const currentGeneration = () => kind === "session" ? syncSaveGeneration : syncSettingsSaveGeneration;
-  const pending = kind === "session" ? pendingSessionCommits : pendingSettingsCommits;
+async function commitStorageFile(source: string, destination: string, generation: number, kind: StorageCommitKind): Promise<void> {
+  const currentGeneration = () => getStorageGeneration(kind);
+  const pending = getPendingCommitSet(kind);
+  const operation: RuntimeOperation = kind === "history" ? "io.history.commit" : `${kind}.commit`;
   if (generation < currentGeneration()) return;
   pending.add(source);
   try {
     for (let attempt = 0; ; attempt += 1) {
       try {
-        await runtimePerformance.measure(`${kind}.commit`, () => fsp.rename(source, destination));
+        await runtimePerformance.measure(operation, () => fsp.rename(source, destination));
         return;
       } catch (error) {
-        if (kind !== "settings" || !isTransientRenameError(error) || attempt >= SETTINGS_RENAME_RETRY_DELAYS_MS.length) throw error;
-        await new Promise((resolve) => setTimeout(resolve, SETTINGS_RENAME_RETRY_DELAYS_MS[attempt]));
+        if (!isTransientRenameError(error) || attempt >= STORAGE_RENAME_RETRY_DELAYS_MS.length) throw error;
+        await new Promise((resolve) => setTimeout(resolve, STORAGE_RENAME_RETRY_DELAYS_MS[attempt]));
         if (generation < currentGeneration()) return;
       }
     }
@@ -1793,9 +1829,6 @@ function startSessionSaveDrain(): void {
         current.waiters.forEach((waiter) => waiter.resolve());
       } catch (error) {
         current.waiters.forEach((waiter) => waiter.reject(error));
-        const pending = asyncSaveQueued as QueuedSessionSave | null;
-        asyncSaveQueued = null;
-        pending?.waiters.forEach((waiter) => waiter.reject(error));
         logger.error(`Async Session-Save fehlgeschlagen: ${String(error)}`);
         throw error;
       }
@@ -1839,15 +1872,24 @@ interface BlockedSessionSave {
   waiters: Array<{ resolve: () => void; reject: (error: unknown) => void }>;
 }
 
+interface BlockedHistorySave {
+  paths: StoragePaths;
+  entries: HistoryEntry[];
+  payload: string;
+  generation: number;
+  waiters: Array<{ resolve: (persisted: boolean) => void; reject: (error: unknown) => void }>;
+}
+
 interface PersistenceBarrierState {
   blockedSettings: BlockedSettingsSave | null;
   blockedSession: BlockedSessionSave | null;
+  blockedHistory: BlockedHistorySave | null;
   released: Promise<void>;
   resolveReleased: () => void;
 }
 
 export interface PersistenceBarrier {
-  release: (options: { replayBlocked: boolean }) => Promise<void>;
+  release: (options: { replayBlocked: boolean; replayBlockedHistory?: boolean }) => Promise<void>;
 }
 
 let activePersistenceBarrier: PersistenceBarrierState | null = null;
@@ -1855,21 +1897,25 @@ let activePersistenceBarrier: PersistenceBarrierState | null = null;
 interface DetachedAsyncSaves {
   settings: QueuedSettingsSave | null;
   session: QueuedSessionSave | null;
+  history: QueuedHistorySave[];
 }
 
 function detachPendingAsyncSaves(): DetachedAsyncSaves {
   const detached = {
     settings: asyncSettingsSaveQueued,
-    session: asyncSaveQueued
+    session: asyncSaveQueued,
+    history: queuedHistorySaves
   };
   asyncSettingsSaveQueued = null;
   asyncSaveQueued = null;
+  queuedHistorySaves = [];
   return detached;
 }
 
 function rejectDetachedAsyncSaves(detached: DetachedAsyncSaves, error: unknown): void {
   detached.settings?.waiters.forEach((waiter) => waiter.reject(error));
   detached.session?.waiters.forEach((waiter) => waiter.reject(error));
+  detached.history.forEach((queued) => queued.waiters.forEach((waiter) => waiter.reject(error)));
 }
 
 function requeueDetachedAsyncSaves(detached: DetachedAsyncSaves): void {
@@ -1890,6 +1936,18 @@ function requeueDetachedAsyncSaves(detached: DetachedAsyncSaves): void {
       asyncSaveQueued = detached.session;
     }
     startSessionSaveDrain();
+  }
+  if (detached.history.length > 0) {
+    for (const item of detached.history) {
+      item.generation = syncHistorySaveGeneration;
+      const existing = queuedHistorySaves.find((queued) => queued.paths.historyFile === item.paths.historyFile);
+      if (existing) {
+        existing.waiters.unshift(...item.waiters);
+      } else {
+        queuedHistorySaves.push(item);
+      }
+    }
+    startHistorySaveDrain();
   }
 }
 
@@ -1919,24 +1977,63 @@ function blockSessionSave(state: PersistenceBarrierState, paths: StoragePaths, p
   });
 }
 
-async function replayBlockedSaves(state: PersistenceBarrierState): Promise<void> {
+function blockHistorySave(
+  state: PersistenceBarrierState,
+  paths: StoragePaths,
+  entries: HistoryEntry[],
+  payload: string,
+  generation: number
+): Promise<boolean> {
+  return new Promise<boolean>((resolve, reject) => {
+    const waiter = { resolve, reject };
+    if (state.blockedHistory && state.blockedHistory.paths.historyFile === paths.historyFile) {
+      state.blockedHistory.paths = paths;
+      state.blockedHistory.entries = entries;
+      state.blockedHistory.payload = payload;
+      state.blockedHistory.generation = generation;
+      state.blockedHistory.waiters.push(waiter);
+    } else if (state.blockedHistory) {
+      state.blockedHistory.waiters.forEach((existingWaiter) => existingWaiter.resolve(false));
+      state.blockedHistory = { paths, entries, payload, generation, waiters: [waiter] };
+    } else {
+      state.blockedHistory = { paths, entries, payload, generation, waiters: [waiter] };
+    }
+  });
+}
+
+async function replayBlockedSaves(
+  state: PersistenceBarrierState,
+  options: { replaySettingsAndSession: boolean; replayHistory: boolean }
+): Promise<void> {
   let firstError: unknown;
   let failed = false;
-  while (state.blockedSettings || state.blockedSession) {
+  while (state.blockedSettings || state.blockedSession || state.blockedHistory) {
     const blockedSettings = state.blockedSettings;
     const blockedSession = state.blockedSession;
+    const blockedHistory = state.blockedHistory;
     state.blockedSettings = null;
     state.blockedSession = null;
-    const [settingsResult, sessionResult] = await Promise.allSettled([
-      blockedSettings
+    state.blockedHistory = null;
+    const shouldReplaySettings = Boolean(blockedSettings && options.replaySettingsAndSession);
+    const shouldReplaySession = Boolean(blockedSession && options.replaySettingsAndSession);
+    const shouldReplayHistory = Boolean(
+      blockedHistory
+      && options.replayHistory
+      && (options.replaySettingsAndSession || blockedHistory.generation === syncHistorySaveGeneration)
+    );
+    const [settingsResult, sessionResult, historyResult] = await Promise.allSettled([
+      shouldReplaySettings && blockedSettings
         ? saveSettingsPayloadAsync(blockedSettings.paths, blockedSettings.settings, syncSettingsSaveGeneration)
         : Promise.resolve(),
-      blockedSession
+      shouldReplaySession && blockedSession
         ? saveSessionPayloadAsync(blockedSession.paths, blockedSession.payload, syncSaveGeneration)
+        : Promise.resolve(),
+      shouldReplayHistory && blockedHistory
+        ? saveHistoryPayloadAsync(blockedHistory.paths, blockedHistory.entries, blockedHistory.payload, syncHistorySaveGeneration)
         : Promise.resolve()
     ]);
     if (blockedSettings) {
-      if (settingsResult.status === "fulfilled") {
+      if (!shouldReplaySettings || settingsResult.status === "fulfilled") {
         blockedSettings.waiters.forEach((waiter) => waiter.resolve());
       } else {
         blockedSettings.waiters.forEach((waiter) => waiter.reject(settingsResult.reason));
@@ -1947,12 +2044,25 @@ async function replayBlockedSaves(state: PersistenceBarrierState): Promise<void>
       }
     }
     if (blockedSession) {
-      if (sessionResult.status === "fulfilled") {
+      if (!shouldReplaySession || sessionResult.status === "fulfilled") {
         blockedSession.waiters.forEach((waiter) => waiter.resolve());
       } else {
         blockedSession.waiters.forEach((waiter) => waiter.reject(sessionResult.reason));
         if (!failed) {
           firstError = sessionResult.reason;
+          failed = true;
+        }
+      }
+    }
+    if (blockedHistory) {
+      if (!shouldReplayHistory) {
+        blockedHistory.waiters.forEach((waiter) => waiter.resolve(false));
+      } else if (historyResult.status === "fulfilled") {
+        blockedHistory.waiters.forEach((waiter) => waiter.resolve(true));
+      } else {
+        blockedHistory.waiters.forEach((waiter) => waiter.reject(historyResult.reason));
+        if (!failed) {
+          firstError = historyResult.reason;
           failed = true;
         }
       }
@@ -1966,15 +2076,19 @@ async function replayBlockedSaves(state: PersistenceBarrierState): Promise<void>
 function rejectBlockedSaves(state: PersistenceBarrierState, error: unknown): void {
   state.blockedSettings?.waiters.forEach((waiter) => waiter.reject(error));
   state.blockedSession?.waiters.forEach((waiter) => waiter.reject(error));
+  state.blockedHistory?.waiters.forEach((waiter) => waiter.reject(error));
   state.blockedSettings = null;
   state.blockedSession = null;
+  state.blockedHistory = null;
 }
 
 function resolveBlockedSaves(state: PersistenceBarrierState): void {
   state.blockedSettings?.waiters.forEach((waiter) => waiter.resolve());
   state.blockedSession?.waiters.forEach((waiter) => waiter.resolve());
+  state.blockedHistory?.waiters.forEach((waiter) => waiter.resolve(false));
   state.blockedSettings = null;
   state.blockedSession = null;
+  state.blockedHistory = null;
 }
 
 export async function acquirePersistenceBarrier(): Promise<PersistenceBarrier> {
@@ -1986,6 +2100,7 @@ export async function acquirePersistenceBarrier(): Promise<PersistenceBarrier> {
   const state: PersistenceBarrierState = {
     blockedSettings: null,
     blockedSession: null,
+    blockedHistory: null,
     released,
     resolveReleased
   };
@@ -1994,6 +2109,8 @@ export async function acquirePersistenceBarrier(): Promise<PersistenceBarrier> {
   const activeWriteResults = await Promise.allSettled([
     activeSettingsSave ?? Promise.resolve(),
     activeSessionSave ?? Promise.resolve(),
+    activeHistorySave ?? Promise.resolve(),
+    historyAddPrepChain.then(() => activeHistorySave ?? Promise.resolve()),
     waitForStatisticsLedgerSaves()
   ]);
   const activeWriteFailure = activeWriteResults.find((result) => result.status === "rejected");
@@ -2009,23 +2126,28 @@ export async function acquirePersistenceBarrier(): Promise<PersistenceBarrier> {
   rejectDetachedAsyncSaves(detachedSaves, new Error("Persistenzbarriere hat ausstehenden Save verworfen"));
   let finished = false;
   return {
-    release: async ({ replayBlocked }) => {
+    release: async ({ replayBlocked, replayBlockedHistory }) => {
       if (finished) return;
       finished = true;
+      const shouldReplaySettingsAndSession = replayBlocked;
+      const shouldReplayHistory = replayBlockedHistory ?? replayBlocked;
       let replayError: unknown;
       let replayFailed = false;
       try {
-        if (replayBlocked) {
+        if (shouldReplaySettingsAndSession || shouldReplayHistory) {
           do {
             try {
-              await replayBlockedSaves(state);
+              await replayBlockedSaves(state, {
+                replaySettingsAndSession: shouldReplaySettingsAndSession,
+                replayHistory: shouldReplayHistory
+              });
             } catch (error) {
               if (!replayFailed) {
                 replayError = error;
                 replayFailed = true;
               }
             }
-          } while (state.blockedSettings || state.blockedSession);
+          } while (state.blockedSettings || state.blockedSession || state.blockedHistory);
         } else {
           resolveBlockedSaves(state);
         }
@@ -2045,11 +2167,15 @@ export async function acquirePersistenceBarrier(): Promise<PersistenceBarrier> {
 export function cancelPendingAsyncSaves(): void {
   syncSettingsSaveGeneration += 1;
   syncSaveGeneration += 1;
+  syncHistorySaveGeneration += 1;
   invalidatePendingStorageCommits("session");
   invalidatePendingStorageCommits("settings");
+  invalidatePendingStorageCommits("history");
+  activeHistoryWriteSnapshot = null;
   const detached = detachPendingAsyncSaves();
   detached.session?.waiters.forEach((waiter) => waiter.resolve());
   detached.settings?.waiters.forEach((waiter) => waiter.resolve());
+  detached.history.forEach((queued) => queued.waiters.forEach((waiter) => waiter.resolve()));
 }
 
 export async function saveSessionAsync(paths: StoragePaths, session: SessionState): Promise<void> {
@@ -2141,18 +2267,46 @@ interface HistoryFileCache {
   mtimeMs: number;
   size: number;
   entries: HistoryEntry[];
-  payload: string;
 }
 
 let historyFileCache: HistoryFileCache | null = null;
 
-function cachedHistoryFile(filePath: string): { entries: HistoryEntry[]; payload: string } | null {
+function normalizeHistoryEntries(entries: readonly unknown[]): HistoryEntry[] {
+  const normalized: HistoryEntry[] = [];
+  for (let i = 0; i < entries.length && normalized.length < HISTORY_HARD_CAP; i += 1) {
+    const entry = normalizeHistoryEntry(entries[i], i);
+    if (entry) normalized.push(entry);
+  }
+  return normalized;
+}
+
+function latestPendingHistoryEntries(filePath: string): HistoryEntry[] | null {
+  if (activePersistenceBarrier?.blockedHistory
+    && activePersistenceBarrier.blockedHistory.paths.historyFile === filePath
+    && activePersistenceBarrier.blockedHistory.generation === syncHistorySaveGeneration) {
+    return activePersistenceBarrier.blockedHistory.entries.slice();
+  }
+  for (let i = queuedHistorySaves.length - 1; i >= 0; i -= 1) {
+    const queued = queuedHistorySaves[i];
+    if (queued.paths.historyFile === filePath && queued.generation === syncHistorySaveGeneration) {
+      return queued.entries.slice();
+    }
+  }
+  if (activeHistoryWriteSnapshot
+    && activeHistoryWriteSnapshot.filePath === filePath
+    && activeHistoryWriteSnapshot.generation === syncHistorySaveGeneration) {
+    return activeHistoryWriteSnapshot.entries.slice();
+  }
+  return null;
+}
+
+function cachedHistoryFile(filePath: string): { entries: HistoryEntry[] } | null {
   const cache = historyFileCache;
   if (!cache || cache.filePath !== filePath) return null;
   try {
     const stat = fs.statSync(filePath);
     if (stat.mtimeMs === cache.mtimeMs && stat.size === cache.size) {
-      return { entries: cache.entries.slice(), payload: cache.payload };
+      return { entries: cache.entries.slice() };
     }
   } catch {
   }
@@ -2160,12 +2314,45 @@ function cachedHistoryFile(filePath: string): { entries: HistoryEntry[]; payload
   return null;
 }
 
-function rememberHistoryFile(filePath: string, entries: HistoryEntry[], payload: string): void {
+async function cachedHistoryFileAsync(filePath: string, expectedGeneration: number): Promise<HistoryEntry[] | null> {
+  const cache = historyFileCache;
+  if (!cache || cache.filePath !== filePath) return null;
+  try {
+    const stat = await fsp.stat(filePath);
+    if (expectedGeneration !== syncHistorySaveGeneration) {
+      return null;
+    }
+    if (stat.mtimeMs === cache.mtimeMs && stat.size === cache.size) {
+      return cache.entries.slice();
+    }
+  } catch {
+  }
+  if (expectedGeneration === syncHistorySaveGeneration && historyFileCache === cache) {
+    historyFileCache = null;
+  }
+  return null;
+}
+
+function rememberHistoryFile(filePath: string, entries: HistoryEntry[]): void {
   try {
     const stat = fs.statSync(filePath);
-    historyFileCache = { filePath, mtimeMs: stat.mtimeMs, size: stat.size, entries: entries.slice(), payload };
+    historyFileCache = { filePath, mtimeMs: stat.mtimeMs, size: stat.size, entries: entries.slice() };
   } catch {
     historyFileCache = null;
+  }
+}
+
+async function rememberHistoryFileAsync(filePath: string, entries: HistoryEntry[], expectedGeneration: number): Promise<void> {
+  try {
+    const stat = await fsp.stat(filePath);
+    if (expectedGeneration !== syncHistorySaveGeneration) {
+      return;
+    }
+    historyFileCache = { filePath, mtimeMs: stat.mtimeMs, size: stat.size, entries: entries.slice() };
+  } catch {
+    if (expectedGeneration === syncHistorySaveGeneration) {
+      historyFileCache = null;
+    }
   }
 }
 
@@ -2173,13 +2360,7 @@ function parseHistoryPayload(payload: string): HistoryEntry[] | null {
   try {
     const raw = JSON.parse(payload) as unknown;
     if (!Array.isArray(raw)) return null;
-
-    const entries: HistoryEntry[] = [];
-    for (let i = 0; i < raw.length && entries.length < HISTORY_HARD_CAP; i++) {
-      const normalized = normalizeHistoryEntry(raw[i], i);
-      if (normalized) entries.push(normalized);
-    }
-    return entries;
+    return normalizeHistoryEntries(raw);
   } catch {
     return null;
   }
@@ -2195,15 +2376,51 @@ function readHistoryFile(filePath: string): HistoryEntry[] | null {
     return null;
   }
   const entries = parseHistoryPayload(payload);
-  if (entries) rememberHistoryFile(filePath, entries, payload);
+  if (entries) rememberHistoryFile(filePath, entries);
   return entries;
 }
 
-function writeHistoryPayload(filePath: string, payload: string): void {
+async function readHistoryFileAsync(filePath: string, expectedGeneration: number): Promise<HistoryEntry[] | null> {
+  if (expectedGeneration !== syncHistorySaveGeneration) {
+    return null;
+  }
+  const cached = await cachedHistoryFileAsync(filePath, expectedGeneration);
+  if (cached) return cached;
+  if (expectedGeneration !== syncHistorySaveGeneration) {
+    return null;
+  }
+  let payload: string;
+  try {
+    payload = await fsp.readFile(filePath, "utf8");
+  } catch {
+    return null;
+  }
+  if (expectedGeneration !== syncHistorySaveGeneration) {
+    return null;
+  }
+  const entries = parseHistoryPayload(payload);
+  if (entries) await rememberHistoryFileAsync(filePath, entries, expectedGeneration);
+  return entries;
+}
+
+async function fileExistsAsync(filePath: string): Promise<boolean> {
+  try {
+    await fsp.access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function writeHistoryPayload(filePath: string, payload: string, retryTransientRename = false): void {
   const tempPath = `${filePath}.tmp`;
   try {
     fs.writeFileSync(tempPath, payload, "utf8");
-    syncRenameWithExdevFallback(tempPath, filePath);
+    if (retryTransientRename) {
+      renameStorageFileSync(tempPath, filePath);
+    } else {
+      syncRenameWithExdevFallback(tempPath, filePath);
+    }
   } catch (error) {
     try { fs.rmSync(tempPath, { force: true }); } catch { }
     throw error;
@@ -2214,15 +2431,243 @@ function replaceHistoryKeepingBackup(filePath: string, payload: string): void {
   const tempPath = `${filePath}.tmp`;
   try {
     fs.writeFileSync(tempPath, payload, "utf8");
-    syncRenameWithExdevFallback(filePath, `${filePath}.bak`);
-    syncRenameWithExdevFallback(tempPath, filePath);
+    renameStorageFileSync(filePath, `${filePath}.bak`);
+    renameStorageFileSync(tempPath, filePath);
   } catch (error) {
     try { fs.rmSync(tempPath, { force: true }); } catch { }
     throw error;
   }
 }
 
+async function writeHistoryPayloadAsync(paths: StoragePaths, entries: HistoryEntry[], payload: string, generation: number): Promise<void> {
+  await fsp.mkdir(paths.baseDir, { recursive: true });
+  if (generation < syncHistorySaveGeneration) return;
+  const tempPath = `${paths.historyFile}.async.tmp`;
+  const backupTempPath = `${paths.historyFile}.async.bak.tmp`;
+  const backupPath = `${paths.historyFile}.bak`;
+  await runtimePerformance.measure("io.history.write", () => fsp.writeFile(tempPath, payload, "utf8"));
+  if (generation < syncHistorySaveGeneration) {
+    await fsp.rm(tempPath, { force: true }).catch(() => {});
+    return;
+  }
+  let backupReady = false;
+  const existingValid = await cachedHistoryFileAsync(paths.historyFile, generation)
+    ?? await readHistoryFileAsync(paths.historyFile, generation);
+  if (generation < syncHistorySaveGeneration) {
+    await fsp.rm(tempPath, { force: true }).catch(() => {});
+    return;
+  }
+  if (existingValid) {
+    try {
+      await runtimePerformance.measure("io.history.backup", () => fsp.copyFile(paths.historyFile, backupTempPath));
+      backupReady = true;
+    } catch {
+      await fsp.rm(backupTempPath, { force: true }).catch(() => {});
+    }
+  }
+  if (generation < syncHistorySaveGeneration) {
+    await Promise.all([
+      fsp.rm(tempPath, { force: true }).catch(() => {}),
+      fsp.rm(backupTempPath, { force: true }).catch(() => {})
+    ]);
+    return;
+  }
+  let backupCleanup: Promise<void> | null = null;
+  if (backupReady) {
+    try {
+      await commitStorageFile(backupTempPath, backupPath, generation, "history");
+    } catch {
+      backupCleanup = fsp.rm(backupTempPath, { force: true }).catch(() => {});
+    }
+  }
+  try {
+    if (generation < syncHistorySaveGeneration) {
+      await fsp.rm(tempPath, { force: true }).catch(() => {});
+      return;
+    }
+    await commitStorageFile(tempPath, paths.historyFile, generation, "history");
+    if (generation === syncHistorySaveGeneration) {
+      await rememberHistoryFileAsync(paths.historyFile, entries, generation);
+    }
+  } catch (error) {
+    await fsp.rm(tempPath, { force: true }).catch(() => {});
+    throw error;
+  } finally {
+    await backupCleanup;
+  }
+}
+
+function startHistorySaveDrain(): Promise<void> | null {
+  if (activeHistorySave) {
+    return activeHistorySave;
+  }
+  if (queuedHistorySaves.length === 0) {
+    return null;
+  }
+  let operation: Promise<void>;
+  operation = (async () => {
+    while (queuedHistorySaves.length > 0) {
+      const current = queuedHistorySaves.shift()!;
+      activeHistoryWriteSnapshot = {
+        filePath: current.paths.historyFile,
+        entries: current.entries,
+        generation: current.generation
+      };
+      try {
+        await writeHistoryPayloadAsync(current.paths, current.entries, current.payload, current.generation);
+        current.waiters.forEach((waiter) => waiter.resolve());
+      } catch (error) {
+        current.waiters.forEach((waiter) => waiter.reject(error));
+        logger.error(`Async History-Save fehlgeschlagen: ${String(error)}`);
+        throw error;
+      } finally {
+        if (activeHistoryWriteSnapshot?.filePath === current.paths.historyFile
+          && activeHistoryWriteSnapshot.entries === current.entries) {
+          activeHistoryWriteSnapshot = null;
+        }
+      }
+    }
+  })().finally(() => {
+    if (activeHistorySave === operation) {
+      activeHistorySave = null;
+    }
+    if (queuedHistorySaves.length > 0) {
+      startHistorySaveDrain();
+    }
+  });
+  activeHistorySave = operation;
+  void operation.catch(() => {});
+  return operation;
+}
+
+function saveHistoryPayloadAsync(paths: StoragePaths, entries: HistoryEntry[], payload: string, generation: number): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const waiter = { resolve, reject };
+    const existing = queuedHistorySaves.find((queued) => queued.paths.historyFile === paths.historyFile);
+    if (existing) {
+      existing.paths = paths;
+      existing.entries = entries;
+      existing.payload = payload;
+      existing.generation = generation;
+      existing.waiters.push(waiter);
+    } else {
+      queuedHistorySaves.push({ paths, entries, payload, generation, waiters: [waiter] });
+    }
+    startHistorySaveDrain();
+  });
+}
+
+async function loadHistoryAsync(paths: StoragePaths, limits: HistoryLimits | undefined, expectedGeneration: number): Promise<HistoryEntry[]> {
+  if (expectedGeneration < syncHistorySaveGeneration) return [];
+  const pending = latestPendingHistoryEntries(paths.historyFile);
+  if (pending) return pruneHistoryEntries(pending, limits);
+  await fsp.mkdir(paths.baseDir, { recursive: true });
+  if (expectedGeneration < syncHistorySaveGeneration) return [];
+  const backupFile = `${paths.historyFile}.bak`;
+  const [primaryExists, backupExists] = await Promise.all([
+    fileExistsAsync(paths.historyFile),
+    fileExistsAsync(backupFile)
+  ]);
+  if (expectedGeneration < syncHistorySaveGeneration) return [];
+  const primary = primaryExists ? await readHistoryFileAsync(paths.historyFile, expectedGeneration) : null;
+  if (expectedGeneration < syncHistorySaveGeneration) return [];
+  if (primary) return pruneHistoryEntries(primary, limits);
+  const backup = backupExists ? await readHistoryFileAsync(backupFile, expectedGeneration) : null;
+  if (expectedGeneration < syncHistorySaveGeneration) return [];
+  if (backup) {
+    const repairTemp = `${paths.historyFile}.repair.tmp`;
+    try {
+      await fsp.writeFile(repairTemp, JSON.stringify(backup, safeJsonReplacer, 2), "utf8");
+      if (expectedGeneration < syncHistorySaveGeneration) {
+        await fsp.rm(repairTemp, { force: true }).catch(() => {});
+        return [];
+      }
+      await commitStorageFile(repairTemp, paths.historyFile, expectedGeneration, "history");
+      if (expectedGeneration === syncHistorySaveGeneration) {
+        await rememberHistoryFileAsync(paths.historyFile, backup, expectedGeneration);
+      }
+    } catch (error) {
+      await fsp.rm(repairTemp, { force: true }).catch(() => {});
+      logger.warn(`Verlauf konnte aus dem Backup gelesen, aber nicht repariert werden: ${String(error)}`);
+    }
+    return pruneHistoryEntries(backup, limits);
+  }
+  if (primaryExists || backupExists) {
+    throw new Error("Verlaufsspeicher ist beschädigt");
+  }
+  return [];
+}
+
+export function hasPendingHistorySaves(): boolean {
+  return Boolean(pendingHistoryPrepCount > 0 || activeHistorySave || queuedHistorySaves.length > 0);
+}
+
+export async function flushPendingHistorySaves(): Promise<void> {
+  while (pendingHistoryPrepCount > 0 || activeHistorySave || queuedHistorySaves.length > 0) {
+    if (pendingHistoryPrepCount > 0) {
+      await historyAddPrepChain;
+    }
+    const active = activeHistorySave ?? (queuedHistorySaves.length > 0 ? startHistorySaveDrain() : null);
+    if (active) {
+      await active.catch(() => {});
+    }
+  }
+}
+
+export async function saveHistoryAsync(paths: StoragePaths, entries: HistoryEntry[], limits?: HistoryLimits): Promise<void> {
+  const trimmed = normalizeHistoryEntries(pruneHistoryEntries(entries, limits));
+  const payload = runtimePerformance.measureSync("io.history.encode", () => JSON.stringify(trimmed, safeJsonReplacer, 2));
+  const generation = syncHistorySaveGeneration;
+  if (activePersistenceBarrier) {
+    await blockHistorySave(activePersistenceBarrier, paths, trimmed, payload, generation);
+    return;
+  }
+  await saveHistoryPayloadAsync(paths, trimmed, payload, generation);
+}
+
+export function addHistoryEntryForRetentionAsync(
+  paths: StoragePaths,
+  retentionMode: HistoryRetentionMode,
+  entry: HistoryEntry,
+  limits?: HistoryLimits
+): Promise<HistoryEntry[]> {
+  if (retentionMode === "never") {
+    return Promise.resolve([]);
+  }
+  const generation = syncHistorySaveGeneration;
+  pendingHistoryPrepCount += 1;
+  const prepared = historyAddPrepChain.then(async () => {
+    try {
+      if (generation < syncHistorySaveGeneration) {
+        return { updated: [] as HistoryEntry[], writePromise: Promise.resolve(false) };
+      }
+      const existing = await loadHistoryAsync(paths, limits, generation);
+      if (generation < syncHistorySaveGeneration) {
+        return { updated: [] as HistoryEntry[], writePromise: Promise.resolve(false) };
+      }
+      const updated = normalizeHistoryEntries(pruneHistoryEntries([entry, ...existing], limits));
+      const payload = runtimePerformance.measureSync("io.history.encode", () => JSON.stringify(updated, safeJsonReplacer, 2));
+      if (activePersistenceBarrier) {
+        const writePromise = blockHistorySave(activePersistenceBarrier, paths, updated, payload, generation);
+        return { updated, writePromise };
+      }
+      const writePromise = saveHistoryPayloadAsync(paths, updated, payload, generation)
+        .then(() => generation === syncHistorySaveGeneration);
+      return { updated, writePromise };
+    } finally {
+      pendingHistoryPrepCount -= 1;
+    }
+  });
+  historyAddPrepChain = prepared.then(() => undefined, () => undefined);
+  return prepared.then(async ({ updated, writePromise }) => {
+    const persisted = await writePromise;
+    return persisted ? updated : [];
+  });
+}
+
 export function loadHistory(paths: StoragePaths, limits?: HistoryLimits): HistoryEntry[] {
+  const pending = latestPendingHistoryEntries(paths.historyFile);
+  if (pending) return pruneHistoryEntries(pending, limits);
   ensureBaseDir(paths.baseDir);
   const backupFile = `${paths.historyFile}.bak`;
   const primaryExists = fs.existsSync(paths.historyFile);
@@ -2245,24 +2690,28 @@ export function loadHistory(paths: StoragePaths, limits?: HistoryLimits): Histor
 }
 
 export function saveHistory(paths: StoragePaths, entries: HistoryEntry[], limits?: HistoryLimits): void {
+  syncHistorySaveGeneration += 1;
+  invalidatePendingStorageCommits("history");
+  activeHistoryWriteSnapshot = null;
   ensureBaseDir(paths.baseDir);
-  const trimmed = pruneHistoryEntries(entries, limits);
+  const trimmed = normalizeHistoryEntries(pruneHistoryEntries(entries, limits));
   const payload = JSON.stringify(trimmed, safeJsonReplacer, 2);
   if (cachedHistoryFile(paths.historyFile)) {
     replaceHistoryKeepingBackup(paths.historyFile, payload);
   } else {
     const previous = fs.existsSync(paths.historyFile) ? readHistoryFile(paths.historyFile) : null;
     if (previous) {
-      writeHistoryPayload(`${paths.historyFile}.bak`, JSON.stringify(previous, safeJsonReplacer, 2));
+      writeHistoryPayload(`${paths.historyFile}.bak`, JSON.stringify(previous, safeJsonReplacer, 2), true);
     }
-    writeHistoryPayload(paths.historyFile, payload);
+    writeHistoryPayload(paths.historyFile, payload, true);
   }
-  const written = parseHistoryPayload(payload);
-  if (written) rememberHistoryFile(paths.historyFile, written, payload);
-  else historyFileCache = null;
+  rememberHistoryFile(paths.historyFile, trimmed);
 }
 
 function restoreHistoryPayload(filePath: string, payload: string | null): void {
+  syncHistorySaveGeneration += 1;
+  invalidatePendingStorageCommits("history");
+  activeHistoryWriteSnapshot = null;
   historyFileCache = null;
   if (payload === null) {
     fs.rmSync(`${filePath}.tmp`, { force: true });
@@ -2284,6 +2733,9 @@ export function createHistoryRollback(paths: StoragePaths): () => void {
 }
 
 export function replaceHistory(paths: StoragePaths, entries: HistoryEntry[], limits?: HistoryLimits): () => void {
+  syncHistorySaveGeneration += 1;
+  invalidatePendingStorageCommits("history");
+  activeHistoryWriteSnapshot = null;
   ensureBaseDir(paths.baseDir);
   historyFileCache = null;
   const payload = JSON.stringify(pruneHistoryEntries(entries, limits), safeJsonReplacer, 2);
@@ -2346,9 +2798,20 @@ export function removeHistoryEntry(paths: StoragePaths, entryId: string, limits?
 }
 
 export function clearHistory(paths: StoragePaths): void {
+  syncHistorySaveGeneration += 1;
+  invalidatePendingStorageCommits("history");
+  activeHistoryWriteSnapshot = null;
   ensureBaseDir(paths.baseDir);
   historyFileCache = null;
-  for (const filePath of [`${paths.historyFile}.bak.tmp`, `${paths.historyFile}.tmp`, `${paths.historyFile}.bak`, paths.historyFile]) {
+  for (const filePath of [
+    `${paths.historyFile}.repair.tmp`,
+    `${paths.historyFile}.async.bak.tmp`,
+    `${paths.historyFile}.async.tmp`,
+    `${paths.historyFile}.bak.tmp`,
+    `${paths.historyFile}.tmp`,
+    `${paths.historyFile}.bak`,
+    paths.historyFile
+  ]) {
     fs.rmSync(filePath, { force: true });
   }
 }

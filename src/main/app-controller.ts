@@ -62,7 +62,7 @@ import { flushPackageLogs, getPackageLogPath, initPackageLogs, shutdownPackageLo
 import { flushSessionLog, initSessionLog, getSessionLogPath, shutdownSessionLog } from "./session-log";
 import { flushDiagnosticLogWrites } from "./diagnostic-log-writer";
 import { MegaWebFallback } from "./mega-web-fallback";
-import { acquirePersistenceBarrier, addHistoryEntry, addHistoryEntryForRetention, cancelPendingAsyncSaves, clearHistory, createFileRollback, createHistoryRollback, createStoragePaths, loadHistory, loadHistoryForRetention, loadSessionWithStatus, loadSettings, normalizeHistoryEntry, normalizeLoadedSession, normalizeLoadedSessionTransientFields, normalizeSettings, removeHistoryEntries, replaceHistory, resetHistoryForRetention, saveHistory, saveSession, saveSettings } from "./storage";
+import { acquirePersistenceBarrier, addHistoryEntry, addHistoryEntryForRetentionAsync, cancelPendingAsyncSaves, clearHistory, createFileRollback, createHistoryRollback, createStoragePaths, flushPendingHistorySaves, hasPendingHistorySaves, loadHistory, loadHistoryForRetention, loadSessionWithStatus, loadSettings, normalizeHistoryEntry, normalizeLoadedSession, normalizeLoadedSessionTransientFields, normalizeSettings, removeHistoryEntries, replaceHistory, resetHistoryForRetention, saveHistory, saveSession, saveSettings } from "./storage";
 import { abortActiveUpdateDownload, checkGitHubUpdate, installLatestUpdate, installVerifiedLocalUpdate } from "./update";
 import { runInstallWithResume } from "./update-install-flow";
 import { rotateDebugToken, startDebugServer, stopDebugServer, restartDebugServer, getDebugServerRuntimeStatus, getActiveDebugToken, getDebugAllowlist, writeDebugServerConfig, clearDebugToken } from "./debug-server";
@@ -616,6 +616,8 @@ export class AppController {
         `${this.storagePaths.historyFile}.bak`,
         `${this.storagePaths.historyFile}.tmp`,
         `${this.storagePaths.historyFile}.bak.tmp`,
+        `${this.storagePaths.historyFile}.async.tmp`,
+        `${this.storagePaths.historyFile}.async.bak.tmp`,
         this.storagePaths.statisticsFile,
         `${this.storagePaths.statisticsFile}.tmp`
       );
@@ -697,7 +699,11 @@ export class AppController {
       runtimeApplied = true;
       this.manager.setSettings(this.settings, { settingsOnlyImport: true });
       this.manager.persistNowSync();
-      await barrier.release({ replayBlocked: false });
+      try {
+        await barrier.release({ replayBlocked: false, replayBlockedHistory: true });
+      } catch (releaseError) {
+        logger.error(`Blockierte Verlaufsspeicherung konnte nach Settings-Import nicht fortgesetzt werden: ${String(releaseError)}`);
+      }
     } catch (error) {
       if (rollback) {
         this.rollbackImportPersistence(rollback, "fehlgeschlagenem Settings-Import");
@@ -1793,6 +1799,9 @@ export class AppController {
     } catch (error) {
       logger.warn(`Linksammler konnte beim Beenden nicht gespeichert werden: ${String(error)}`);
     }
+    if (this.settings.historyRetentionMode === "permanent" && hasPendingHistorySaves()) {
+      await this.waitForShutdownTask(flushPendingHistorySaves(), Math.min(deadlineAt, Date.now() + 1000));
+    }
     cancelPendingAsyncSaves();
     let persistenceBarrier: Awaited<ReturnType<typeof acquirePersistenceBarrier>> | null = null;
     let acceptingBarrier = true;
@@ -1953,14 +1962,19 @@ export class AppController {
   }
 
   private recordHistoryEntry(entry: HistoryEntry): void {
-    try {
-      const entries = addHistoryEntryForRetention(this.storagePaths, this.settings.historyRetentionMode, entry, this.historyLimits());
-      if (entries[0]?.id === entry.id) {
-        this.onHistoryEntryAddedHandler?.(entry);
-      }
-    } catch (error) {
-      logger.error(`Verlaufseintrag konnte nicht gespeichert werden: ${String(error)}`);
+    const retentionMode = this.settings.historyRetentionMode;
+    if (retentionMode === "never") {
+      return;
     }
+    void addHistoryEntryForRetentionAsync(this.storagePaths, retentionMode, entry, this.historyLimits())
+      .then((entries) => {
+        if (entries[0]?.id === entry.id) {
+          this.onHistoryEntryAddedHandler?.(entry);
+        }
+      })
+      .catch((error) => {
+        logger.error(`Verlaufseintrag konnte nicht gespeichert werden: ${String(error)}`);
+      });
   }
 
   public getHistory(): HistoryEntry[] {
