@@ -12,6 +12,7 @@ import { recordArchivePasswordAttempt } from "./archive-password-diagnostics";
 import { planRarVolumeAliases, withRarVolumeAliases } from "./archive-volume-names";
 import { hasRarRecoveryRecord, repairRarWithPasswords, selectRarRepairPasswords, withRecoveredRar } from "./rar-recovery";
 import { checkRarVolumeCrc } from "./rar-volume-integrity";
+import { rmdirWithRetry, rmWithRetry, toWindowsLongPathIfNeeded } from "./fs-retry";
 
 import crypto from "node:crypto";
 
@@ -45,8 +46,8 @@ const EXTRACT_MAX_TIMEOUT_MS = 120 * 60 * 1000;
 const ARCHIVE_SORT_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const DISK_SPACE_SAFETY_FACTOR = 1.1;
 const NESTED_EXTRACT_BLACKLIST_RE = /\.(iso|img|bin|dmg|vhd|vhdx|vmdk|wim)$/i;
-const AUXILIARY_ARCHIVE_DIR_RE = /^(?:subs?|subtitles?|proof|samples?)$/i;
-const AUXILIARY_ARCHIVE_NAME_RE = /(?:^|[._\-\s])(?:subs?|subtitles?|proof|sample)(?:\.part\d+)?\.(?:rar|zip|7z|r\d{2,3}|s\d{2,3})$/i;
+const AUXILIARY_ARCHIVE_DIR_RE = /^(?:subs?(?:[._\-\s](?:ger|de|eng|forced|german|english))?|(?:ger|german|eng|english)[._\-\s]subs?|subtitles?|subpacks?|vobsubs?|proofs?|samples?)$/i;
+const AUXILIARY_ARCHIVE_NAME_RE = /(?:^|[._\-\s])(?:subs?(?:[._\-\s](?:ger|de|eng|forced|german|english))?|(?:ger|german|eng|english)[._\-\s]subs?|subtitles?|subpacks?|vobsubs?|proofs?|samples?)(?:\.part\d+)?\.(?:rar|zip(?:\.\d+)?|7z(?:\.\d+)?|r\d{2,3}|s\d{2,3}|z\d{1,3})$/i;
 const PACKAGE_PASSWORD_CACHE_LIMIT = 256;
 const packageLearnedPasswords = new Map<string, string>();
 const EXTRACTOR_PROBE_TIMEOUT_MS = 8_000;
@@ -727,14 +728,15 @@ export async function cleanupArchives(
     try {
       const parsed = path.parse(filePath);
       const trashDir = path.join(parsed.dir, ".rd-trash");
-      await fs.promises.mkdir(trashDir, { recursive: true });
+      await fs.promises.mkdir(toWindowsLongPathIfNeeded(trashDir), { recursive: true });
       let index = 0;
       while (index <= 10000) {
         const suffix = index === 0 ? "" : `-${index}`;
         const candidate = path.join(trashDir, `${parsed.base}.${Date.now()}${suffix}`);
-        const candidateExists = await fs.promises.access(candidate).then(() => true, () => false);
+        const candidateFs = toWindowsLongPathIfNeeded(candidate);
+        const candidateExists = await fs.promises.access(candidateFs).then(() => true, () => false);
         if (!candidateExists) {
-          await fs.promises.rename(filePath, candidate);
+          await fs.promises.rename(toWindowsLongPathIfNeeded(filePath), candidateFs);
           return true;
         }
         index += 1;
@@ -749,7 +751,7 @@ export async function cleanupArchives(
       return removed;
     }
     try {
-      const fileExists = await fs.promises.access(filePath).then(() => true, () => false);
+      const fileExists = await fs.promises.access(toWindowsLongPathIfNeeded(filePath)).then(() => true, () => false);
       if (!fileExists) {
         continue;
       }
@@ -759,7 +761,7 @@ export async function cleanupArchives(
         }
         continue;
       }
-      await fs.promises.rm(filePath, { force: true });
+      await rmWithRetry(filePath, { force: true, shouldAbort: options.shouldAbort });
       removed += 1;
     } catch {
     }
@@ -767,12 +769,13 @@ export async function cleanupArchives(
   return removed;
 }
 
-export async function hasAnyFilesRecursive(rootDir: string): Promise<boolean> {
-  const rootExists = await fs.promises.access(rootDir).then(() => true, () => false);
+export async function hasAnyFilesRecursive(rootDir: string, options?: { deadlineMs?: number }): Promise<boolean> {
+  const rootExists = await fs.promises.access(toWindowsLongPathIfNeeded(rootDir)).then(() => true, () => false);
   if (!rootExists) {
     return false;
   }
-  const deadline = Date.now() + 220;
+  const deadlineMs = options?.deadlineMs ?? 750;
+  const deadline = Number.isFinite(deadlineMs) && deadlineMs > 0 ? Date.now() + deadlineMs : Number.POSITIVE_INFINITY;
   let inspectedDirs = 0;
   const stack = [rootDir];
   while (stack.length > 0) {
@@ -783,7 +786,7 @@ export async function hasAnyFilesRecursive(rootDir: string): Promise<boolean> {
     const current = stack.pop() as string;
     let entries: fs.Dirent[] = [];
     try {
-      entries = await fs.promises.readdir(current, { withFileTypes: true });
+      entries = await fs.promises.readdir(toWindowsLongPathIfNeeded(current), { withFileTypes: true });
     } catch {
       continue;
     }
@@ -805,12 +808,13 @@ async function hasAnyEntries(rootDir: string): Promise<boolean> {
   if (!rootDir) {
     return false;
   }
-  const rootExists = await fs.promises.access(rootDir).then(() => true, () => false);
+  const rootFs = toWindowsLongPathIfNeeded(rootDir);
+  const rootExists = await fs.promises.access(rootFs).then(() => true, () => false);
   if (!rootExists) {
     return false;
   }
   try {
-    return (await fs.promises.readdir(rootDir)).some((name) =>
+    return (await fs.promises.readdir(rootFs)).some((name) =>
       !isExtractionStagingDirectoryName(name) && !/^\.rd_verified_extraction\.json(?:\..+\.tmp)?$/i.test(name)
     );
   } catch {
@@ -818,8 +822,11 @@ async function hasAnyEntries(rootDir: string): Promise<boolean> {
   }
 }
 
-export async function removeEmptyDirectoryTree(rootDir: string): Promise<number> {
-  const rootExists = await fs.promises.access(rootDir).then(() => true, () => false);
+export async function removeEmptyDirectoryTree(
+  rootDir: string,
+  options: { keepRoot?: boolean | (() => boolean); shouldAbort?: () => boolean } = {}
+): Promise<number> {
+  const rootExists = await fs.promises.access(toWindowsLongPathIfNeeded(rootDir)).then(() => true, () => false);
   if (!rootExists) {
     return 0;
   }
@@ -827,10 +834,13 @@ export async function removeEmptyDirectoryTree(rootDir: string): Promise<number>
   const dirs = [rootDir];
   const stack = [rootDir];
   while (stack.length > 0) {
+    if (options.shouldAbort?.()) {
+      return 0;
+    }
     const current = stack.pop() as string;
     let entries: fs.Dirent[] = [];
     try {
-      entries = await fs.promises.readdir(current, { withFileTypes: true });
+      entries = await fs.promises.readdir(toWindowsLongPathIfNeeded(current), { withFileTypes: true });
     } catch {
       continue;
     }
@@ -843,14 +853,29 @@ export async function removeEmptyDirectoryTree(rootDir: string): Promise<number>
     }
   }
 
+  const rootResolved = path.resolve(rootDir);
+  const rootKey = process.platform === "win32" ? rootResolved.toLowerCase() : rootResolved;
+  const shouldKeepRoot = (): boolean => (typeof options.keepRoot === "function" ? options.keepRoot() : Boolean(options.keepRoot));
   dirs.sort((a, b) => b.length - a.length);
   let removed = 0;
   for (const dirPath of dirs) {
+    if (options.shouldAbort?.()) {
+      return removed;
+    }
+    const dirResolved = path.resolve(dirPath);
+    const isRoot = (process.platform === "win32" ? dirResolved.toLowerCase() : dirResolved) === rootKey;
     try {
-      const entries = await fs.promises.readdir(dirPath);
+      const entries = await fs.promises.readdir(toWindowsLongPathIfNeeded(dirPath));
       if (entries.every((name) => /^\.rd_verified_extraction\.json(?:\..+\.tmp)?$/i.test(name))) {
-        for (const name of entries) await fs.promises.rm(path.join(dirPath, name), { force: true });
-        await fs.promises.rmdir(dirPath);
+        for (const name of entries) {
+          await rmWithRetry(path.join(dirPath, name), { force: true, shouldAbort: options.shouldAbort });
+        }
+        if (isRoot && shouldKeepRoot()) {
+          continue;
+        }
+        await rmdirWithRetry(dirPath, {
+          shouldAbort: () => Boolean(options.shouldAbort?.() || (isRoot && shouldKeepRoot()))
+        });
         removed += 1;
       }
     } catch {
@@ -3887,9 +3912,10 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     }
   } else if (!options.skipPostCleanup) {
     try {
-      const targetExists = await fs.promises.access(options.targetDir).then(() => true, () => false);
-      if (targetExists && (await fs.promises.readdir(options.targetDir)).length === 0) {
-        await fs.promises.rm(options.targetDir, { recursive: true, force: true });
+      const targetFs = toWindowsLongPathIfNeeded(options.targetDir);
+      const targetExists = await fs.promises.access(targetFs).then(() => true, () => false);
+      if (targetExists && (await fs.promises.readdir(targetFs)).length === 0) {
+        await rmWithRetry(options.targetDir, { recursive: true, force: true });
       }
     } catch {
     }
