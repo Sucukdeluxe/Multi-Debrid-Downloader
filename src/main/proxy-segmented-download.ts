@@ -13,8 +13,8 @@ import { runtimePerformance } from "./runtime-performance";
 import { ProxyReadbackLimiter } from "./proxy-readback-limiter";
 import { markFileSparse } from "./sparse-file";
 
-const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
-const DEFAULT_IDLE_TIMEOUT_MS = 45_000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 18_000;
 const DEFAULT_MIN_SEGMENT_BYTES = 8 * 1024 * 1024;
 const DEFAULT_MAX_CHUNK_BYTES = 16 * 1024 * 1024;
 const DEFAULT_CHUNKS_PER_CONNECTION = 8;
@@ -280,6 +280,8 @@ export class SharedProxyCoordinator {
   private activeConnections = 0;
   private readonly activeProxies = new Set<string>();
   private readonly activeConnectionsByGroup = new Map<string, number>();
+  private readonly lastGrantedSeqByGroup = new Map<string, number>();
+  private grantSeq = 0;
   private readonly registeredGroups = new Map<string, number>();
   private readonly cooldownUntil = new Map<string, number>();
   private readonly cursors = new Map<string, number>();
@@ -354,6 +356,7 @@ export class SharedProxyCoordinator {
       } else {
         this.registeredGroups.delete(groupId);
         this.groupOrigins.delete(groupId);
+        this.lastGrantedSeqByGroup.delete(groupId);
       }
       this.drain();
     };
@@ -498,6 +501,8 @@ export class SharedProxyCoordinator {
     this.activeConnections += 1;
     this.activeProxies.add(key);
     this.activeConnectionsByGroup.set(groupId, (this.activeConnectionsByGroup.get(groupId) || 0) + 1);
+    this.grantSeq += 1;
+    this.lastGrantedSeqByGroup.set(groupId, this.grantSeq);
     let slotReleased = false;
     const releaseCapacity = (): void => {
       if (slotReleased) return;
@@ -583,18 +588,28 @@ export class SharedProxyCoordinator {
     if (this.cooldownTimer) clearTimeout(this.cooldownTimer);
     this.cooldownTimer = null;
     this.cooldownWakeAt = null;
+    for (let index = this.waiters.length - 1; index >= 0; index -= 1) {
+      const waiter = this.waiters[index];
+      if (waiter.signal.aborted) {
+        this.waiters.splice(index, 1);
+        waiter.reject(abortError());
+      }
+    }
     let granted = true;
-    while (granted && this.activeConnections < this.adaptiveConnectionLimit) {
+    while (granted && this.activeConnections < this.adaptiveConnectionLimit && this.waiters.length > 0) {
       granted = false;
+      const orderedIndices = this.waiters.map((_, index) => index).sort((leftIndex, rightIndex) => {
+        const leftGroup = this.waiters[leftIndex].groupId;
+        const rightGroup = this.waiters[rightIndex].groupId;
+        const activeDiff = (this.activeConnectionsByGroup.get(leftGroup) || 0) - (this.activeConnectionsByGroup.get(rightGroup) || 0);
+        if (activeDiff !== 0) return activeDiff;
+        const grantDiff = (this.lastGrantedSeqByGroup.get(leftGroup) || 0) - (this.lastGrantedSeqByGroup.get(rightGroup) || 0);
+        if (grantDiff !== 0) return grantDiff;
+        return leftIndex - rightIndex;
+      });
       for (const borrowIdleCapacity of [false, true]) {
-        for (let index = 0; index < this.waiters.length; index += 1) {
+        for (const index of orderedIndices) {
           const waiter = this.waiters[index];
-          if (waiter.signal.aborted) {
-            this.waiters.splice(index, 1);
-            waiter.reject(abortError());
-            granted = true;
-            break;
-          }
           const proxy = this.selectProxy(waiter, borrowIdleCapacity);
           if (!proxy) {
             continue;
