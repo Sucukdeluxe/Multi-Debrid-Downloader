@@ -58,13 +58,14 @@ export interface ProcessVideoOptions {
 export interface ProcessVideoDeps {
   resolveTooling?: () => Promise<{ ffmpeg: string; ffprobe: string } | null>;
   runProcess?: typeof runVideoProcess;
-  // Seam for the atomic-replace rename so its failure/recovery path is testable
-  // without provoking a real OS file lock. Production uses renameWithRetry.
   rename?: (from: string, to: string) => Promise<void>;
+  probeTimeoutRetryDelayMs?: number;
 }
 
 const VIDEO_REMUX_EXTENSIONS = new Set([".mkv", ".mp4"]);
 const PROBE_TIMEOUT_MS = 60_000;
+const PROBE_TIMEOUT_RETRY_DELAY_MS = 1_500;
+const PROBE_TIMEOUT_MAX_RETRIES = 1;
 const STDOUT_CAP = 2 * 1024 * 1024;
 const STDERR_CAP = 64 * 1024;
 
@@ -398,6 +399,26 @@ function delayMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function delayWithSignal(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) {
+    return Promise.resolve(false);
+  }
+  if (ms <= 0) {
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 // Windows file locks from antivirus, the search indexer, or a media scanner are
 // transient: a rename that hits EBUSY/EACCES/EPERM/EEXIST often succeeds a moment
 // later. Retry with backoff before giving up so a momentary lock doesn't abort
@@ -496,11 +517,29 @@ async function processVideoFileWithSlot(filePath: string, opts: ProcessVideoOpti
     return { action: "skipped-no-tool", reason: "ffmpeg/ffprobe nicht gefunden (PATH oder RD_FFMPEG_BIN)" };
   }
 
-  const probe = await run(tooling.ffprobe, buildFfprobeArgs(filePath), { signal: opts.signal, timeoutMs: PROBE_TIMEOUT_MS });
-  if (probe.aborted) {
+  const probeRetryDelayMs = deps.probeTimeoutRetryDelayMs ?? PROBE_TIMEOUT_RETRY_DELAY_MS;
+  const probeArgs = buildFfprobeArgs(filePath);
+  let probe = await run(tooling.ffprobe, probeArgs, { signal: opts.signal, timeoutMs: PROBE_TIMEOUT_MS });
+  for (let retry = 0; probe.timedOut && !probe.aborted && !opts.signal?.aborted && retry < PROBE_TIMEOUT_MAX_RETRIES; retry += 1) {
+    const waited = await delayWithSignal(probeRetryDelayMs, opts.signal);
+    if (!waited || opts.signal?.aborted) {
+      return { action: "aborted", reason: "aborted" };
+    }
+    probe = await run(tooling.ffprobe, probeArgs, { signal: opts.signal, timeoutMs: PROBE_TIMEOUT_MS });
+  }
+  if (probe.aborted || opts.signal?.aborted) {
     return { action: "aborted", reason: "aborted" };
   }
   if (!probe.ok) {
+    if (probe.timedOut) {
+      const timeoutSeconds = Math.round(PROBE_TIMEOUT_MS / 1000);
+      const detail = probe.stderr ? ` (${probe.stderr})` : "";
+      return {
+        action: "error",
+        reason: "ffprobe Timeout",
+        error: `ffprobe Timeout nach ${timeoutSeconds}s${detail}`
+      };
+    }
     return { action: "error", reason: "ffprobe fehlgeschlagen", error: probe.stderr || `exit ${String(probe.exitCode)}` };
   }
 
@@ -539,10 +578,11 @@ async function processVideoFileWithSlot(filePath: string, opts: ProcessVideoOpti
     return { action: "aborted", reason: "aborted" };
   }
 
+  const remuxTimeoutMs = computeRemuxTimeoutMs(originalStat.size);
   const remux = await run(
     tooling.ffmpeg,
     buildFfmpegRemuxArgs({ input: filePath, output: tempPath, audioRelIndex: decision.audioRelIndex, keepSubs: false }),
-    { signal: opts.signal, timeoutMs: computeRemuxTimeoutMs(originalStat.size), cpuPriority: opts.cpuPriority }
+    { signal: opts.signal, timeoutMs: remuxTimeoutMs, cpuPriority: opts.cpuPriority }
   );
   if (remux.aborted) {
     await rmWithRetry(tempPath, { force: true }).catch(() => {});
@@ -550,6 +590,18 @@ async function processVideoFileWithSlot(filePath: string, opts: ProcessVideoOpti
   }
   if (!remux.ok) {
     await rmWithRetry(tempPath, { force: true }).catch(() => {});
+    if (remux.timedOut) {
+      const timeoutSeconds = Math.round(remuxTimeoutMs / 1000);
+      const detail = remux.stderr ? ` (${remux.stderr})` : "";
+      return {
+        action: "error",
+        reason: "ffmpeg remux Timeout",
+        error: `ffmpeg remux Timeout nach ${timeoutSeconds}s${detail}`,
+        totalAudioTracks: streams.length,
+        audioLanguages,
+        keptTrackIndex: decision.audioRelIndex
+      };
+    }
     return { action: "error", reason: "ffmpeg remux fehlgeschlagen", error: remux.stderr || `exit ${String(remux.exitCode)}`, totalAudioTracks: streams.length, audioLanguages, keptTrackIndex: decision.audioRelIndex };
   }
 
