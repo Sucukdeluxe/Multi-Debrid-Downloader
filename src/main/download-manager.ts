@@ -8682,7 +8682,8 @@ export class DownloadManager extends EventEmitter {
       const failed = items.filter((item) => item.status === "failed").length;
       const cancelled = items.filter((item) => item.status === "cancelled").length;
 
-      if (failed > 0) {
+      const hasExtractError = items.some((item) => item.status === "completed" && isExtractErrorLabel(item.fullStatus || ""));
+      if (failed > 0 || hasExtractError) {
         pkg.status = "failed";
       } else if (cancelled > 0) {
         pkg.status = success > 0 ? "completed" : "cancelled";
@@ -10462,10 +10463,15 @@ export class DownloadManager extends EventEmitter {
           }
           changed = true;
           void this.runPackagePostProcessing(packageId).catch((err) => logger.warn(`runPackagePostProcessing Fehler (recoverPostProcessing): ${compactErrorText(err)}`));
-        } else if (pkg.status !== "completed") {
-          pkg.status = "completed";
-          pkg.updatedAt = nowMs();
-          changed = true;
+        } else {
+          const targetStatus = items.some((item) => item.status === "completed" && isExtractErrorLabel(item.fullStatus || ""))
+            ? "failed"
+            : "completed";
+          if (pkg.status !== targetStatus) {
+            pkg.status = targetStatus;
+            pkg.updatedAt = nowMs();
+            changed = true;
+          }
         }
         if (!needsExtraction && this.shouldRecoverDeferredPostProcessingOnStartup(pkg, items)) {
           logger.info(`Deferred Post-Processing via Startup ausgelöst: pkg=${pkg.name}`);
@@ -10476,7 +10482,8 @@ export class DownloadManager extends EventEmitter {
         continue;
       }
 
-      const targetStatus = failed > 0
+      const hasExtractError = items.some((item) => item.status === "completed" && isExtractErrorLabel(item.fullStatus || ""));
+      const targetStatus = (failed > 0 || hasExtractError)
         ? "failed"
         : cancelled > 0
           ? (success > 0 ? "completed" : "cancelled")
@@ -14955,7 +14962,8 @@ export class DownloadManager extends EventEmitter {
       postProcessErrorCategory: pkg.postProcessErrorCategory
     });
     this.finalizedPackageResults.set(key, result);
-    pkg.status = result.status === "partial" ? "failed" : result.status;
+    const hasExtractError = items.some((item) => item.status === "completed" && isExtractErrorLabel(item.fullStatus || ""));
+    pkg.status = (result.status === "partial" || hasExtractError) ? "failed" : result.status;
     pkg.updatedAt = completedAt;
     if (this.onHistoryEntryCallback) {
       this.historyRecordedPackages.add(packageId);
@@ -16425,7 +16433,7 @@ export class DownloadManager extends EventEmitter {
         const fullResolvedItems = new Map<string, DownloadItem[]>();
         const fullStartTimes = new Map<string, number>();
 
-        const pendingSettleItems = completedItems.filter((item) => !isExtractedLabel(item.fullStatus));
+        const pendingSettleItems = completedItems.filter((item) => !isExtractedLabel(item.fullStatus) && !isExtractErrorLabel(item.fullStatus));
         await this.waitForCompletedArchiveFilesToSettle(
           pkg,
           pendingSettleItems,
@@ -16685,6 +16693,7 @@ export class DownloadManager extends EventEmitter {
           );
           pkg.status = "failed";
         } else {
+          const hasExistingExtractError = completedItems.some((entry) => isExtractErrorLabel(entry.fullStatus));
           const hasExtractedOutput = await this.directoryHasAnyFiles(pkg.extractDir);
           const sourceExists = await this.existsAsync(pkg.outputDir);
           let finalStatusText = "";
@@ -16699,13 +16708,32 @@ export class DownloadManager extends EventEmitter {
           }
 
           const finalAt = nowMs();
-          for (const entry of completedItems) {
-            if (!isExtractedLabel(entry.fullStatus)) {
+          if (result.extracted > 0 || !hasExistingExtractError) {
+            for (const entry of completedItems) {
+              if (isExtractedLabel(entry.fullStatus) || isExtractErrorLabel(entry.fullStatus)) {
+                continue;
+              }
+              if (hasExistingExtractError && !fullExtractItemIds.has(entry.id)) {
+                continue;
+              }
               entry.fullStatus = finalStatusText;
               entry.updatedAt = finalAt;
             }
+          } else {
+            for (const entry of completedItems) {
+              if (!isExtractedLabel(entry.fullStatus) && !isExtractErrorLabel(entry.fullStatus)) {
+                const previous = preExtractStatuses.get(entry.id);
+                if (previous) {
+                  entry.fullStatus = previous;
+                  entry.updatedAt = finalAt;
+                } else if (entry.fullStatus === "Entpacken - Ausstehend") {
+                  entry.fullStatus = formatExtractFailureLabel("Archiv unvollständig (Teil fehlt)");
+                  entry.updatedAt = finalAt;
+                }
+              }
+            }
           }
-          pkg.status = "completed";
+          pkg.status = hasExistingExtractError ? "failed" : "completed";
         }
       } catch (error) {
         const reasonRaw = String(error || "");
@@ -16716,7 +16744,7 @@ export class DownloadManager extends EventEmitter {
             const timeoutReason = `Entpacken Timeout nach ${Math.ceil(extractTimeoutMs / 1000)}s`;
             logger.error(`Post-Processing Entpacken Timeout: pkg=${pkg.name}`);
             for (const entry of completedItems) {
-              if (entry.status === "completed" && !isExtractedLabel(entry.fullStatus)) {
+              if (entry.status === "completed" && !isExtractedLabel(entry.fullStatus) && !isExtractErrorLabel(entry.fullStatus)) {
                 entry.fullStatus = formatExtractFailureLabel(timeoutReason);
                 entry.updatedAt = nowMs();
               }
@@ -16741,7 +16769,7 @@ export class DownloadManager extends EventEmitter {
           const reason = compactErrorText(error);
           logger.error(`Post-Processing Entpacken Exception: pkg=${pkg.name}, reason=${reason}`);
           for (const entry of completedItems) {
-            if (entry.status === "completed" && !isExtractedLabel(entry.fullStatus)) {
+            if (entry.status === "completed" && !isExtractedLabel(entry.fullStatus) && !isExtractErrorLabel(entry.fullStatus)) {
               entry.fullStatus = formatExtractFailureLabel(reason);
               entry.updatedAt = nowMs();
             }
