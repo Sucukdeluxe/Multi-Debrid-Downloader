@@ -74,7 +74,7 @@ import { downloadWithProxySegments, type ProxyFallbackReason } from "./proxy-seg
 import { formatSpeed, speedLimitBytesPerSecond } from "../shared/speed-format";
 import { AllDebridWebUnrestrictor, BestDebridWebUnrestrictor, DebridService, MegaWebUnrestrictor, RealDebridWebUnrestrictor, checkDdownloadOnline, checkOneFichierLinks, checkRapidgatorOnline, fetchAllDebridHostInfo, filenameFromDdownloadUrlPath, getAvailableDebridLinkApiKeys, getAvailableMegaDebridAccounts, getAvailableRealDebridAccounts, getMegaDebridAccountCooldownState, getMegaDebridInFlightCountForMode, getRealDebridAccountAttemptTimeoutMs, isDdownloadLink, isOneFichierLink, isRealDebridAccountBlockedForStart, pruneExpiredDebridLinkRuntimeState, pruneExpiredMegaDebridRuntimeState, pruneExpiredRealDebridRuntimeState, releaseRealDebridAccountCooldown, REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS, REAL_DEBRID_FAIR_USAGE_PACING_MAX_WAIT_MS, REAL_DEBRID_FAIR_USAGE_RETRY_MS, type DdownloadCheckResult, type OneFichierCheckResult } from "./debrid";
 import { cleanupArchives, clearExtractResumeState, collectArchiveCleanupTargets, detectArchiveSignature, extractionActivityLabel, extractPackageArchives, findArchiveCandidates, findNestedArchiveCandidates, hasAnyFilesRecursive, isAuxiliaryArchivePath, removeEmptyDirectoryTree, resetExtractorCachesForPasswordChange, type ExtractArchiveFailureInfo, type ExtractProgressUpdate } from "./extractor";
-import { planRarVolumeAliases } from "./archive-volume-names";
+import { canonicalizeArchiveStem, isMultipartSeparatorDriftOnly, planRarVolumeAliases } from "./archive-volume-names";
 import { filesHaveEqualContent, validateFileAgainstManifest } from "./integrity";
 import { forgetVerifiedExtractionOutput, forgetVerifiedExtractionOutputs, isExtractionStagingDirectoryName, isVerifiedExtractionOutput, moveVerifiedExtractionOutput, pruneVerifiedExtractionOutputs, recordVerifiedExtractionOutput } from "./extraction-output";
 import { classifyDiskError } from "./fs-error";
@@ -1861,6 +1861,20 @@ export function resolveArchiveItemsFromList(archiveName: string, items: Download
 
   if (pattern) {
     const matched = items.filter((item) => pattern!.test(itemBaseName(item)));
+    if (multipartMatch) {
+      const canonicalPrefix = canonicalizeArchiveStem(multipartMatch[1]);
+      if (canonicalPrefix) {
+        const seen = new Set(matched.map((item) => item.id));
+        for (const item of items) {
+          if (seen.has(item.id)) continue;
+          const itemMatch = itemBaseName(item).toLowerCase().match(ARCHIVE_MULTIPART_RAR_RE);
+          if (itemMatch && canonicalizeArchiveStem(itemMatch[1]) === canonicalPrefix) {
+            matched.push(item);
+            seen.add(item.id);
+          }
+        }
+      }
+    }
     if (matched.length > 0) return matched;
   }
 
@@ -13573,7 +13587,12 @@ export class DownloadManager extends EventEmitter {
         if (existingBytes === 0) {
           const rawHeaderName = parseContentDispositionFilename(response.headers.get("content-disposition")).trim();
           const fromHeader = rawHeaderName ? sanitizeFilename(rawHeaderName) : "";
-          if (fromHeader && !looksLikeOpaqueFilename(fromHeader) && fromHeader !== item.fileName) {
+          if (
+            fromHeader
+            && !looksLikeOpaqueFilename(fromHeader)
+            && fromHeader !== item.fileName
+            && !isMultipartSeparatorDriftOnly(item.fileName || "", fromHeader)
+          ) {
             const pkg = this.session.packages[item.packageId];
             if (pkg) {
               this.releaseTargetPath(item.id);
@@ -15464,17 +15483,31 @@ export class DownloadManager extends EventEmitter {
       .map((itemId) => this.session.items[itemId])
       .filter(Boolean) as DownloadItem[];
 
+    const KNOWN_PACKAGE_FILE_EXT_RE = /\.(?:rar|r\d{2,3}|zip|z\d{2,3}|7z|\d{3}|rev|sfv|nfo|txt|mkv|mp4|avi|mov|wmv|m4v|ts|iso|srt|sub|idx)$/i;
+    const isNumberedMultipartEntry = (name: string): boolean =>
+      /\.part0*1\.rar$/i.test(name) || /\.(?:zip|7z)\.001$/i.test(name) || /\.001$/i.test(name);
+    const hasUnresolvedPendingItem = packageItems.some((item) => {
+      if (item.status === "completed") return false;
+      const candidateName = path.basename(item.targetPath || item.fileName || "");
+      return !candidateName || looksLikeOpaqueFilename(candidateName) || !KNOWN_PACKAGE_FILE_EXT_RE.test(candidateName);
+    });
+
     for (const candidate of candidates) {
-      const aliases = planRarVolumeAliases(path.basename(candidate), packageItems.map(item => path.basename(item.targetPath || item.fileName || "")));
-      if (aliases.length > 0 && resolveArchiveItemsFromList(path.basename(candidate), packageItems).some(item => item.status !== "completed")) {
+      const candidateBase = path.basename(candidate);
+      const numberedMultipart = isNumberedMultipartEntry(candidateBase);
+      const aliases = planRarVolumeAliases(candidateBase, packageItems.map(item => path.basename(item.targetPath || item.fileName || "")));
+      if (aliases.length > 0 && resolveArchiveItemsFromList(candidateBase, packageItems).some(item => item.status !== "completed")) {
         continue;
       }
       const partsOnDisk = collectArchiveCleanupTargets(candidate, dirFiles);
       const allPartsCompleted = partsOnDisk.every((part) => completedPaths.has(pathKey(part)));
       if (allPartsCompleted) {
+        if (numberedMultipart && pendingPaths.size > 0 && (partsOnDisk.length < 2 || hasUnresolvedPendingItem)) {
+          continue;
+        }
         const hasUnstartedParts = [...pendingPaths].some((pendingPath) => {
           const pendingName = path.basename(pendingPath).toLowerCase();
-          const candidateStem = path.basename(candidate).toLowerCase();
+          const candidateStem = candidateBase.toLowerCase();
           return this.looksLikeArchivePart(pendingName, candidateStem);
         });
         if (hasUnstartedParts) {
@@ -15484,7 +15517,11 @@ export class DownloadManager extends EventEmitter {
         continue;
       }
 
-      const archiveItems = resolveArchiveItemsFromList(path.basename(candidate), packageItems);
+      if (numberedMultipart && pendingPaths.size > 0 && (partsOnDisk.length < 2 || hasUnresolvedPendingItem)) {
+        continue;
+      }
+
+      const archiveItems = resolveArchiveItemsFromList(candidateBase, packageItems);
       if (archiveItems.length === 0) {
         continue;
       }
@@ -15522,12 +15559,28 @@ export class DownloadManager extends EventEmitter {
     const multipartMatch = entryPointName.match(/^(.*)\.part0*1\.rar$/i);
     if (multipartMatch) {
       const prefix = multipartMatch[1].toLowerCase();
-      return new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.part\\d+\\.rar$`, "i").test(fileName);
+      if (new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.part\\d+\\.rar$`, "i").test(fileName)) {
+        return true;
+      }
+      const filePart = fileName.match(/^(.*)\.part\d+\.rar$/i);
+      if (filePart) {
+        const canonEntry = canonicalizeArchiveStem(multipartMatch[1]);
+        return canonEntry.length > 0 && canonicalizeArchiveStem(filePart[1]) === canonEntry;
+      }
+      return false;
     }
     if (/\.rar$/i.test(entryPointName) && !/\.part\d+\.rar$/i.test(entryPointName)) {
       const stem = entryPointName.replace(/\.rar$/i, "").toLowerCase();
       const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return new RegExp(`^${escaped}\\.r(ar|\\d{2,3})$`, "i").test(fileName);
+      if (new RegExp(`^${escaped}\\.r(ar|\\d{2,3})$`, "i").test(fileName)) {
+        return true;
+      }
+      const fileRar = fileName.match(/^(.*)\.r(?:ar|\d{2,3})$/i);
+      if (fileRar) {
+        const canonEntry = canonicalizeArchiveStem(stem);
+        return canonEntry.length > 0 && canonicalizeArchiveStem(fileRar[1]) === canonEntry;
+      }
+      return false;
     }
     if (/\.zip\.001$/i.test(entryPointName)) {
       const stem = entryPointName.replace(/\.zip\.001$/i, "").toLowerCase();

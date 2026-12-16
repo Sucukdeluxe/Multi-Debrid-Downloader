@@ -2665,9 +2665,10 @@ export function buildExternalExtractArgs(
     return [extractCmd, overwrite, pass, "-y", ...perfArgs, archivePath, `${targetDir}${path.sep}`];
   }
 
+  const extractCmd = flatMode ? "e" : "x";
   const overwrite = mode === "overwrite" ? "-aoa" : mode === "rename" ? "-aou" : "-aos";
   const pass = password ? `-p${password}` : "-p";
-  return ["x", "-y", overwrite, pass, archivePath, `-o${targetDir}`];
+  return [extractCmd, "-y", overwrite, pass, archivePath, `-o${targetDir}`];
 }
 
 async function runExternalExtractInner(
@@ -2877,6 +2878,14 @@ async function runExternalExtractInner(
       if (passwordAttempt < passwords.length) {
         logger.info(`Fehlende Archivteile erkannt: weitere Passwortversuche übersprungen (${passwordAttempt}/${passwords.length}): ${path.basename(archivePath)}`);
         onLog?.("INFO", `Fehlende Archivteile erkannt: weitere Passwortversuche übersprungen (${passwordAttempt}/${passwords.length}): ${path.basename(archivePath)}`);
+      }
+      break;
+    }
+
+    if (createErrorText && !ENCRYPTED_OR_PASSWORD_ERROR_RE.test(result.errorText) && attemptCategory !== "wrong_password") {
+      if (passwordAttempt < passwords.length) {
+        logger.info(`Entpack-Pfadfehler erkannt: weitere Passwortversuche übersprungen (${passwordAttempt}/${passwords.length}): ${path.basename(archivePath)}`);
+        onLog?.("INFO", `Entpack-Pfadfehler erkannt: weitere Passwortversuche übersprungen (${passwordAttempt}/${passwords.length}): ${path.basename(archivePath)}`);
       }
       break;
     }
