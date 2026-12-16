@@ -199,4 +199,64 @@ describe("extraction failure reproductions (separator drift, premature hybrid, p
     )).toBe(false);
     expect(canonicalizeArchiveStem("Example.-.Series_Title - S11E19")).toBe("example.series.title.s11e19");
   });
+
+  it("preserves extract-failure status and keeps failed package visible when post-processing finds only orphaned part2.rar", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "mdd-orphan-part2-postprocess-"));
+    roots.push(root);
+    const pkgDir = path.join(root, "pkg");
+    const outDir = path.join(root, "out");
+    await fs.mkdir(pkgDir, { recursive: true });
+    await fs.mkdir(outDir, { recursive: true });
+
+    const part1Name = "Example.-.Series.Special.E43.720p-GRP.part1.rar";
+    const part2Name = "Example.Series.Special.E43.720p-GRP.part2.rar";
+    const part2Path = path.join(pkgDir, part2Name);
+    const part2Buf = Buffer.alloc(1024);
+    Buffer.from("526172211a070000007301000d00", "hex").copy(part2Buf);
+    await fs.writeFile(part2Path, part2Buf);
+
+    const session = emptySession();
+    const settings = { ...defaultSettings(), autoExtract: true, completedCleanupPolicy: "package_done" as const };
+    const manager = new DownloadManager(settings, session, createStoragePaths(path.join(root, "state")));
+    const pkg = {
+      id: "pkg-orphan",
+      name: "pkg-orphan",
+      outputDir: pkgDir,
+      extractDir: outDir,
+      itemIds: ["i1", "i2"],
+      enabled: true,
+      status: "failed",
+      createdAt: 1,
+      updatedAt: 1
+    } as PackageEntry;
+    session.packages["pkg-orphan"] = pkg;
+    session.items.i1 = {
+      id: "i1",
+      packageId: "pkg-orphan",
+      fileName: part1Name,
+      targetPath: path.join(pkgDir, part1Name),
+      status: "completed",
+      fullStatus: "Entpack-Fehler - gelöscht",
+      updatedAt: 1
+    } as DownloadItem;
+    session.items.i2 = {
+      id: "i2",
+      packageId: "pkg-orphan",
+      fileName: part2Name,
+      targetPath: part2Path,
+      status: "completed",
+      fullStatus: "Entpacken - Ausstehend",
+      updatedAt: 1
+    } as DownloadItem;
+
+    await (manager as any).runPackagePostProcessing("pkg-orphan");
+    const deferredTasks = Array.from((manager as any).packageDeferredPostProcessTasks.get("pkg-orphan") || []) as Promise<void>[];
+    await Promise.allSettled(deferredTasks);
+
+    expect(session.packages["pkg-orphan"]).toBeDefined();
+    expect(pkg.status).toBe("failed");
+    expect(session.items.i1.fullStatus).toBe("Entpack-Fehler - gelöscht");
+    expect(session.items.i2.fullStatus).not.toMatch(/^Entpackt\b/i);
+    expect(session.items.i2.fullStatus).toMatch(/^Entpack-Fehler/i);
+  }, 15000);
 });
