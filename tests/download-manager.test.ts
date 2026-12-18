@@ -12579,6 +12579,7 @@ describe("download manager", () => {
     const expectedPath = path.join(extractDir, expectedFileName);
     await waitFor(() => fs.existsSync(expectedPath), 12000);
     await new Promise((resolve) => setTimeout(resolve, 350));
+    await flushItemLogs();
 
     const renameLogPath = getRenameLogPath();
     expect(renameLogPath).not.toBeNull();

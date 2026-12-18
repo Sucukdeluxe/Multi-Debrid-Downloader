@@ -668,8 +668,10 @@ export function loadStatisticsLedger(filePath: string, now = Date.now()): Statis
   }
 }
 
+export const STATISTICS_PERSIST_INTERVAL_MS = 30_000;
+
 function statisticsPayload(ledger: StatisticsLedger): string {
-  return runtimePerformance.measureSync("statistics.encode", () => JSON.stringify(normalizeStatisticsLedger(ledger), null, 2));
+  return runtimePerformance.measureSync("statistics.encode", () => JSON.stringify(normalizeStatisticsLedger(ledger)));
 }
 
 function renameErrorCode(error: unknown): string {
