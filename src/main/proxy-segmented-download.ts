@@ -19,7 +19,22 @@ const DEFAULT_MIN_SEGMENT_BYTES = 8 * 1024 * 1024;
 const DEFAULT_MAX_CHUNK_BYTES = 16 * 1024 * 1024;
 const DEFAULT_CHUNKS_PER_CONNECTION = 8;
 const DEFAULT_PROXY_ATTEMPTS = 3;
-const MIN_ATTEMPTS_WITH_SPARE_PROXIES = 8;
+const MIN_ATTEMPTS_WITH_SPARE_PROXIES = 16;
+const PROXY_QUARANTINE_STEPS_MS = [30_000, 60_000, 180_000, 600_000];
+const GLOBAL_429_RECOVERY_SUCCESSES = 5;
+const ORIGIN_AFFINITY_BONUS = 2 * 1024 * 1024;
+
+function parseRetryAfterHeaderMs(value: string | string[] | undefined, now = Date.now()): number {
+  const raw = Array.isArray(value) ? value[0] : value;
+  const text = String(raw || "").trim();
+  if (!text) return 0;
+  if (/^\d+(?:\.\d+)?$/.test(text)) {
+    const ms = Number(text) * 1000;
+    return Number.isFinite(ms) ? Math.min(86_400_000, Math.max(0, Math.floor(ms))) : 0;
+  }
+  const parsed = Date.parse(text);
+  return Number.isFinite(parsed) ? Math.min(86_400_000, Math.max(0, parsed - now)) : 0;
+}
 
 function proxyAttemptBudget(configured: number, availableProxies: number): number {
   return Math.max(1, Math.min(availableProxies, Math.max(configured, MIN_ATTEMPTS_WITH_SPARE_PROXIES)));
@@ -145,6 +160,8 @@ export interface ProxySegmentedDownloadOptions {
   onValidationRetry?: (event: ProxySegmentValidationRetry) => void;
   onRepresentationRetry?: (sizes?: ProxyRepresentationSizes) => void;
   onDiskActivity?: (active: boolean) => void;
+  onWaitingOnOriginBackoff?: (waiting: boolean) => void;
+  verifyDiskReadback?: boolean;
 }
 
 type DiskOperation = <T>(operation: () => Promise<T>) => Promise<T>;
@@ -163,7 +180,7 @@ export interface ProxyTransferStats {
 
 export type ProxySegmentedDownloadResult =
   | { status: "completed"; totalBytes: number; connections: number; stats?: ProxyTransferStats }
-  | { status: "fallback"; reason: ProxyFallbackReason; httpStatus?: number; errorCode?: string; representation?: ProxyRepresentationSizes };
+  | { status: "fallback"; reason: ProxyFallbackReason; httpStatus?: number; retryAfterMs?: number; errorCode?: string; representation?: ProxyRepresentationSizes };
 
 export type ProxyFallbackReason =
   | "proxy_file_unavailable"
@@ -194,7 +211,7 @@ function proxyEndpointKey(proxy: ProxyEndpoint): string {
 }
 
 class OriginHttpError extends Error {
-  public constructor(public readonly statusCode: number) {
+  public constructor(public readonly statusCode: number, public readonly retryAfterMs = 0) {
     super(`origin_http_${statusCode}`);
   }
 }
@@ -259,6 +276,7 @@ interface ProxyLeaseWaiter {
 interface ProxyPerformance {
   ewmaBytesPerSecond: number;
   failures: number;
+  consecutiveFailures: number;
   samples: number;
 }
 
@@ -293,6 +311,7 @@ export class SharedProxyCoordinator {
   private cooldownTimer: NodeJS.Timeout | null = null;
   private cooldownWakeAt: number | null = null;
   private readonly groupOrigins = new Map<string, string>();
+  private readonly lastOriginByProxy = new Map<string, string>();
   private readonly originThrottle = new Map<string, { limit: number; lastThrottleAt: number; successes: number }>();
   private readonly failureReasons = new Map<string, number>();
   private readonly originResponses = new Map<string, number>();
@@ -391,10 +410,13 @@ export class SharedProxyCoordinator {
   public reportContentMismatch(proxy: ProxyEndpoint): void {
     const key = proxyEndpointKey(proxy);
     const previous = this.performance.get(key);
-    this.cooldownUntil.set(key, Date.now() + 30_000);
+    const consecutiveFailures = (previous?.consecutiveFailures || 0) + 1;
+    const quarantineMs = PROXY_QUARANTINE_STEPS_MS[Math.min(consecutiveFailures, PROXY_QUARANTINE_STEPS_MS.length) - 1];
+    this.cooldownUntil.set(key, Date.now() + quarantineMs);
     this.performance.set(key, {
       ewmaBytesPerSecond: (previous?.ewmaBytesPerSecond || 0) * 0.5,
       failures: (previous?.failures || 0) + 1,
+      consecutiveFailures,
       samples: previous?.samples || 0
     });
     this.drain();
@@ -454,6 +476,7 @@ export class SharedProxyCoordinator {
       return null;
     }
     const now = Date.now();
+    const targetOrigin = origin ? overloadOrigin(origin) : "";
     const start = (this.cursors.get(waiter.poolKey) || 0) % waiter.proxies.length;
     const select = (allowCooldown: boolean): ProxyEndpoint | null => {
       let candidateCount = 0;
@@ -475,9 +498,14 @@ export class SharedProxyCoordinator {
           unknownCount += 1;
           if (firstUnknownIndex < 0) firstUnknownIndex = index;
         }
-        const score = metric
-          ? (metric.ewmaBytesPerSecond / (1 + metric.failures)) - (metric.failures * 1024 * 1024)
+        const affinityBonus = targetOrigin
+          && this.lastOriginByProxy.get(key) === targetOrigin
+          && (!metric || metric.consecutiveFailures === 0)
+          ? ORIGIN_AFFINITY_BONUS
           : 0;
+        const score = (metric
+          ? (metric.ewmaBytesPerSecond / (1 + metric.failures)) - (metric.failures * 1024 * 1024)
+          : 0) + affinityBonus;
         if (score > bestScore) {
           bestIndex = index;
           bestScore = score;
@@ -530,27 +558,40 @@ export class SharedProxyCoordinator {
         if (outcome.succeeded) {
           this.leaseSuccesses += 1;
           this.cooldownUntil.delete(key);
+          const groupOrigin = this.groupOrigins.get(groupId);
+          if (groupOrigin) {
+            this.lastOriginByProxy.set(key, overloadOrigin(groupOrigin));
+          }
+          const previous = this.performance.get(key);
           if ((outcome.transferredBytes || 0) > 0 && (outcome.durationMs || 0) > 0) {
             const sample = ((outcome.transferredBytes || 0) * 1_000) / Math.max(1, outcome.durationMs || 1);
-            const previous = this.performance.get(key);
             this.performance.set(key, {
               ewmaBytesPerSecond: previous && previous.samples > 0
                 ? (previous.ewmaBytesPerSecond * 0.7) + (sample * 0.3)
                 : sample,
               failures: Math.max(0, (previous?.failures || 0) - 1),
+              consecutiveFailures: 0,
               samples: (previous?.samples || 0) + 1
             });
-            this.restoreAdaptiveCapacity(this.groupOrigins.get(groupId));
+            this.restoreAdaptiveCapacity(groupOrigin);
+          } else if (previous && previous.consecutiveFailures > 0) {
+            this.performance.set(key, {
+              ...previous,
+              consecutiveFailures: 0
+            });
           }
         } else {
           this.leaseFailures += 1;
           const reason = String(outcome.reason || "unknown").slice(0, 60);
           if (this.failureReasons.has(reason) || this.failureReasons.size < 40) this.failureReasons.set(reason, (this.failureReasons.get(reason) || 0) + 1);
-          this.cooldownUntil.set(key, Date.now() + 30_000);
           const previous = this.performance.get(key);
+          const consecutiveFailures = (previous?.consecutiveFailures || 0) + 1;
+          const quarantineMs = PROXY_QUARANTINE_STEPS_MS[Math.min(consecutiveFailures, PROXY_QUARANTINE_STEPS_MS.length) - 1];
+          this.cooldownUntil.set(key, Date.now() + quarantineMs);
           this.performance.set(key, {
             ewmaBytesPerSecond: (previous?.ewmaBytesPerSecond || 0) * 0.5,
             failures: (previous?.failures || 0) + 1,
+            consecutiveFailures,
             samples: previous?.samples || 0
           });
         }
@@ -579,8 +620,9 @@ export class SharedProxyCoordinator {
     }
     if (this.adaptiveConnectionLimit >= this.configuredConnectionLimit) return;
     this.successfulTransfersSinceThrottle += 1;
-    if (Date.now() - this.lastThrottleAt < 5_000 || this.successfulTransfersSinceThrottle < 24) return;
-    this.adaptiveConnectionLimit = Math.min(this.configuredConnectionLimit, this.adaptiveConnectionLimit + 1);
+    if (Date.now() - this.lastThrottleAt < 5_000 || this.successfulTransfersSinceThrottle < GLOBAL_429_RECOVERY_SUCCESSES) return;
+    const step = Math.max(1, Math.min(2, Math.ceil((this.configuredConnectionLimit - this.adaptiveConnectionLimit) / 16)));
+    this.adaptiveConnectionLimit = Math.min(this.configuredConnectionLimit, this.adaptiveConnectionLimit + step);
     this.successfulTransfersSinceThrottle = 0;
   }
 
@@ -666,6 +708,15 @@ class ProxyConnectionPool {
   private readonly entries = new Map<string, ProxyConnectionEntry>();
   private references = 0;
   private limit = DEFAULT_CONNECTION_LIMIT;
+  private destroyedAgents = 0;
+
+  public stats() {
+    return { entries: this.entries.size, destroyedAgents: this.destroyedAgents };
+  }
+
+  private maxEntries(): number {
+    return Math.max(this.limit * 3, 64);
+  }
 
   public retain(limit: number): () => void {
     this.references += 1;
@@ -681,20 +732,15 @@ class ProxyConnectionPool {
   }
 
   public acquire(proxy: ProxyEndpoint, target: URL, skipTlsVerify: boolean): { agent: HttpsProxyAgent<string>; release: () => void } {
-    const key = proxyEndpointKey(proxy);
+    const key = `${proxyEndpointKey(proxy)}\0${target.origin}\0${skipTlsVerify ? "1" : "0"}`;
     let entry = this.entries.get(key);
-    if (entry && (entry.origin !== target.origin || entry.skipTlsVerify !== skipTlsVerify)) {
-      entry.agent.destroy();
-      this.entries.delete(key);
-      entry = undefined;
-    }
     if (!entry) {
       entry = {
         agent: new HttpsProxyAgent(proxy.url, {
           keepAlive: true,
+          keepAliveMsecs: 15_000,
           maxSockets: 1,
           maxFreeSockets: 1,
-          timeout: DEFAULT_CONNECT_TIMEOUT_MS,
           headers: proxy.authorization ? { "Proxy-Authorization": proxy.authorization } : {}
         }),
         origin: target.origin,
@@ -720,16 +766,22 @@ class ProxyConnectionPool {
   }
 
   private evictIdle(): void {
+    const cap = this.maxEntries();
     for (const [key, entry] of this.entries) {
-      if (this.entries.size <= this.limit) break;
+      if (this.entries.size <= cap) break;
       if (entry.active > 0) continue;
       entry.agent.destroy();
+      this.destroyedAgents += 1;
       this.entries.delete(key);
     }
   }
 }
 
 const sharedProxyConnections = new ProxyConnectionPool();
+
+export function getProxyConnectionPoolStats() {
+  return sharedProxyConnections.stats();
+}
 
 function parseProxyLine(rawLine: string, id: number): ProxyEndpoint | null {
   const value = rawLine.trim();
@@ -985,13 +1037,17 @@ async function openRangeResponse(
         return;
       }
       settled = true;
+      let responseEnded = false;
+      response.once("end", () => { responseEnded = true; });
       response.setTimeout(idleTimeoutMs, () => response.destroy(new Error("proxy_idle_timeout")));
       response.once("close", cleanup);
       resolve({
         response,
         dispose: () => {
           cleanup();
-          response.destroy();
+          if (!responseEnded) {
+            response.destroy();
+          }
         }
       });
     });
@@ -1039,16 +1095,18 @@ async function probeRangeSupport(
   signal: AbortSignal,
   options: Required<Pick<ProxySegmentedDownloadOptions, "skipTlsVerify" | "connectTimeoutMs" | "idleTimeoutMs" | "proxyAttempts">>,
   onTrafficBytes?: (bytes: number) => void,
-  placeholderTotal?: number
+  placeholderTotal?: number,
+  withOriginBackoffWait?: DiskOperation
 ): Promise<
   { status: "ok"; totalBytes: number }
   | { status: "unsupported" }
   | { status: "unavailable"; errorCode?: string }
-  | { status: "origin_error"; httpStatus: number }
+  | { status: "origin_error"; httpStatus: number; retryAfterMs?: number }
 > {
   const attempts = proxyAttemptBudget(options.proxyAttempts, proxies.length);
   const excluded = new Set<string>();
   let lastHttpStatus = 0;
+  let lastRetryAfterMs = 0;
   let originFailures = 0;
   let lastErrorCode: string | undefined;
   let placeholderSeen = false;
@@ -1081,11 +1139,20 @@ async function probeRangeSupport(
       }
       if (status >= 400) {
         lastHttpStatus = status;
+        const retryAfterMs = parseRetryAfterHeaderMs(opened.response.headers["retry-after"]);
+        if (retryAfterMs > 0) {
+          lastRetryAfterMs = Math.max(lastRetryAfterMs, retryAfterMs);
+        }
         originFailures += 1;
         opened.dispose();
         opened = null;
         lease.release({ succeeded: true });
         lease = null;
+        if ((status === 429 || status === 503) && originFailures < options.proxyAttempts && !signal.aborted) {
+          const jitterDelayMs = 200 + Math.floor(Math.random() * 400);
+          const waitOp = () => waitWithSignal(jitterDelayMs, signal);
+          await (withOriginBackoffWait ? withOriginBackoffWait(waitOp) : waitOp());
+        }
         continue;
       }
       if (status === 200) {
@@ -1150,7 +1217,7 @@ async function probeRangeSupport(
   }
   if (lastHttpStatus > 0) {
     sharedProxyCoordinator.reportOriginStatus(lastHttpStatus, overloadKey(target));
-    return { status: "origin_error", httpStatus: lastHttpStatus };
+    return { status: "origin_error", httpStatus: lastHttpStatus, ...(lastRetryAfterMs > 0 ? { retryAfterMs: lastRetryAfterMs } : {}) };
   }
   return { status: "unavailable", ...(lastErrorCode ? { errorCode: lastErrorCode } : {}) };
 }
@@ -1281,8 +1348,9 @@ async function readRangeOnce(
   const response = opened.response;
   const status = response.statusCode || 0;
   if (status >= 400) {
+    const retryAfterMs = parseRetryAfterHeaderMs(response.headers["retry-after"]);
     opened.dispose();
-    throw new OriginHttpError(status);
+    throw new OriginHttpError(status, retryAfterMs);
   }
   const expectedBytes = range.end - range.start + 1;
   const contentRange = parseContentRange(response.headers["content-range"]);
@@ -1332,7 +1400,7 @@ async function downloadSegmentOnce(
   segment: Segment,
   proxy: ProxyEndpoint,
   signal: AbortSignal,
-  options: Required<Pick<ProxySegmentedDownloadOptions, "skipTlsVerify" | "connectTimeoutMs" | "idleTimeoutMs">>,
+  options: Required<Pick<ProxySegmentedDownloadOptions, "skipTlsVerify" | "connectTimeoutMs" | "idleTimeoutMs" | "verifyDiskReadback">>,
   callbacks: Pick<ProxySegmentedDownloadOptions, "waitWhilePaused" | "throttle" | "onTrafficBytes" | "onProgress"> & { onTransferWritten?: () => void; withDiskActivity: DiskOperation },
   totalBytes: number,
   currentProgress: () => number
@@ -1350,8 +1418,9 @@ async function downloadSegmentOnce(
   const response = opened.response;
   const status = response.statusCode || 0;
   if (status >= 400) {
+    const retryAfterMs = parseRetryAfterHeaderMs(response.headers["retry-after"]);
     opened.dispose();
-    throw new OriginHttpError(status);
+    throw new OriginHttpError(status, retryAfterMs);
   }
   const expectedBytes = segment.end - segment.start + 1;
   const range = parseContentRange(response.headers["content-range"]);
@@ -1462,16 +1531,18 @@ async function downloadSegmentOnce(
     writeBuffer = Buffer.alloc(0);
   }
   callbacks.onTransferWritten?.();
-  const writtenChecksum = await callbacks.withDiskActivity(async () => {
-    const releaseReadback = await runtimePerformance.measure("proxy.readback.wait", () => sharedReadbackLimiter.acquire(signal));
-    try {
-      return await runtimePerformance.measure("proxy.readback", () => checksumFileRange(handle, segment.start, expectedBytes, signal));
-    } finally {
-      releaseReadback();
+  if (options.verifyDiskReadback) {
+    const writtenChecksum = await callbacks.withDiskActivity(async () => {
+      const releaseReadback = await runtimePerformance.measure("proxy.readback.wait", () => sharedReadbackLimiter.acquire(signal));
+      try {
+        return await runtimePerformance.measure("proxy.readback", () => checksumFileRange(handle, segment.start, expectedBytes, signal));
+      } finally {
+        releaseReadback();
+      }
+    });
+    if (receivedChecksum !== writtenChecksum) {
+      throw new SegmentValidationError("readback_mismatch", segment.start, segment.end, segment);
     }
-  });
-  if (receivedChecksum !== writtenChecksum) {
-    throw new SegmentValidationError("readback_mismatch", segment.start, segment.end, segment);
   }
   return { bytes: received, suspiciousZeroRanges };
 }
@@ -1532,13 +1603,20 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
   try {
   const normalized = {
     skipTlsVerify: Boolean(options.skipTlsVerify),
+    verifyDiskReadback: Boolean(options.verifyDiskReadback),
     connectTimeoutMs: Math.max(1_000, Math.floor(options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS)),
     idleTimeoutMs: Math.max(2_000, Math.floor(options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS)),
     proxyAttempts: Math.max(1, Math.min(10, Math.floor(options.proxyAttempts ?? DEFAULT_PROXY_ATTEMPTS))),
     originRetryBaseMs: Math.max(1, Math.floor(options.originRetryBaseMs ?? 1_000)),
     originRetryBudgetMs: Math.max(0, Math.floor(options.originRetryBudgetMs ?? DEFAULT_ORIGIN_THROTTLE_RETRY_BUDGET_MS))
   };
-  const probe = await probeRangeSupport(target, poolKey, groupId, segmentProxies, options.signal, normalized, options.onTrafficBytes, placeholderTotal);
+  let pendingBackoffWaits = 0;
+  const withOriginBackoffWait: DiskOperation = async (operation) => {
+    if (++pendingBackoffWaits === 1) options.onWaitingOnOriginBackoff?.(true);
+    try { return await operation(); }
+    finally { if (--pendingBackoffWaits === 0) options.onWaitingOnOriginBackoff?.(false); }
+  };
+  const probe = await probeRangeSupport(target, poolKey, groupId, segmentProxies, options.signal, normalized, options.onTrafficBytes, placeholderTotal, withOriginBackoffWait);
   const announcedTotal = placeholderTotalFor(options.announcedTotalBytes);
   if (probe.status === "unsupported") {
     return { status: "fallback", reason: "range_unsupported" };
@@ -1547,7 +1625,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
     return { status: "fallback", reason: "proxy_unavailable", ...(probe.errorCode ? { errorCode: probe.errorCode } : {}) };
   }
   if (probe.status === "origin_error") {
-    return { status: "fallback", reason: "origin_http_error", httpStatus: probe.httpStatus };
+    return { status: "fallback", reason: "origin_http_error", httpStatus: probe.httpStatus, ...(probe.retryAfterMs ? { retryAfterMs: probe.retryAfterMs } : {}) };
   }
 
   const minSegmentBytes = Math.max(1, Math.floor(options.minSegmentBytes ?? DEFAULT_MIN_SEGMENT_BYTES));
@@ -1725,15 +1803,17 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
           if (originError) {
             sharedProxyCoordinator.reportOriginStatus(error.statusCode, overloadKey(target), startedAt);
             const now = Date.now();
-            if ((error.statusCode === 503 || error.statusCode === 429) && !options.signal.aborted) {
+            if ((error.statusCode === 503 || error.statusCode === 429 || error.statusCode === 502 || error.statusCode === 504) && !options.signal.aborted) {
               throttledSince ||= now;
               if (now - throttledSince < normalized.originRetryBudgetMs) {
                 throttleRetries += 1;
                 excluded.delete(proxyEndpointKey(primaryProxy));
                 attempt -= 1;
                 lastError = error;
-                const delayMs = Math.min(ORIGIN_THROTTLE_MAX_DELAY_MS, normalized.originRetryBaseMs * 2 ** Math.min(throttleRetries - 1, 6));
-                await waitWithSignal(delayMs + Math.floor(Math.random() * Math.min(500, delayMs)), signal);
+                const expDelayMs = Math.min(ORIGIN_THROTTLE_MAX_DELAY_MS, normalized.originRetryBaseMs * 2 ** Math.min(throttleRetries - 1, 6));
+                const serverDelayMs = error.retryAfterMs > 0 ? Math.min(ORIGIN_THROTTLE_MAX_DELAY_MS, error.retryAfterMs) : 0;
+                const delayMs = Math.max(expDelayMs, serverDelayMs);
+                await withOriginBackoffWait(() => waitWithSignal(delayMs + Math.floor(Math.random() * Math.min(500, delayMs)), signal));
                 continue;
               }
             }
@@ -1755,6 +1835,9 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
             }
           }
           lastError = error;
+          if (!originError && attempt >= 2 && attempt + 1 < attempts && !signal.aborted) {
+            await withOriginBackoffWait(() => waitWithSignal(150 + Math.floor(Math.random() * 350), signal));
+          }
         }
       }
       throw lastError || new Error("proxy_segment_failed");
@@ -1791,10 +1874,12 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
         result.status === "rejected" && result.reason instanceof OriginHttpError
       ));
       if (originFailure) {
+        const originErr = originFailure.reason as OriginHttpError;
         return {
           status: "fallback",
           reason: "origin_http_error",
-          httpStatus: (originFailure.reason as OriginHttpError).statusCode
+          httpStatus: originErr.statusCode,
+          ...(originErr.retryAfterMs > 0 ? { retryAfterMs: originErr.retryAfterMs } : {})
         };
       }
       const primaryFailure = settled.find((result): result is PromiseRejectedResult => (
@@ -1808,14 +1893,23 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
       };
     }
 
+    if (options.signal.aborted) {
+      throw abortError();
+    }
+
     return await withDiskActivity(async () => {
-    await runtimePerformance.measure("proxy.flush", () => fileHandle!.datasync());
+    if (normalized.verifyDiskReadback) {
+      await runtimePerformance.measure("proxy.flush", () => fileHandle!.datasync());
+    }
     const finalStat = await fileHandle!.stat();
     if (finalStat.size !== probe.totalBytes) {
       return { status: "fallback", reason: "segment_failed" } as const;
     }
     await runtimePerformance.measure("proxy.close", () => fileHandle!.close());
     fileHandle = null;
+    if (options.signal.aborted) {
+      throw abortError();
+    }
     await runtimePerformance.measure("proxy.commit", () => fs.promises.rename(tempPath, options.targetPath));
     tempCreated = false;
     return { status: "completed", totalBytes: probe.totalBytes, connections, stats } as const;

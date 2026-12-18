@@ -4,7 +4,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { appendDiagnosticLog, finishDiagnosticLog, flushDiagnosticLogWrites } from "./diagnostic-log-writer";
 
-const PACKAGE_LOG_FLUSH_INTERVAL_MS = 200;
+const PACKAGE_LOG_FLUSH_INTERVAL_MS = 1000;
 const PACKAGE_LOG_RETENTION_DAYS = 30;
 const PACKAGE_LOG_MAX_FILE_BYTES = 8 * 1024 * 1024;
 
@@ -19,6 +19,7 @@ export interface PackageLogMeta {
 
 let packageLogsDir: string | null = null;
 const knownLogPaths = new Map<string, string>();
+const normalizedPackageIds = new Map<string, string>();
 const pendingLinesByPackage = new Map<string, string[]>();
 const initializedThisProcess = new Set<string>();
 let flushTimer: NodeJS.Timeout | null = null;
@@ -28,13 +29,19 @@ function normalizePackageId(packageId: string): string {
   if (!trimmed) {
     return "";
   }
+  const cached = normalizedPackageIds.get(trimmed);
+  if (cached) {
+    return cached;
+  }
   const safePrefix = trimmed
     .replace(/[^a-zA-Z0-9._-]/g, "_")
     .replace(/_+/g, "_")
     .slice(0, 64)
     .replace(/^_+|_+$/g, "");
   const hash = crypto.createHash("sha1").update(trimmed).digest("hex").slice(0, 12);
-  return `${safePrefix || "pkg"}_${hash}`;
+  const normalized = `${safePrefix || "pkg"}_${hash}`;
+  normalizedPackageIds.set(trimmed, normalized);
+  return normalized;
 }
 
 function sanitizeFieldValue(value: unknown): string {
@@ -82,7 +89,9 @@ function getPackageLogFilePath(packageId: string): string | null {
 }
 
 function flushPending(asynchronous = false): void {
-  for (const [packageId, lines] of pendingLinesByPackage.entries()) {
+  const entries = [...pendingLinesByPackage.entries()];
+  pendingLinesByPackage.clear();
+  for (const [packageId, lines] of entries) {
     if (lines.length === 0) {
       continue;
     }
@@ -91,7 +100,6 @@ function flushPending(asynchronous = false): void {
       continue;
     }
     const chunk = lines.join("");
-    pendingLinesByPackage.set(packageId, []);
     try {
       if (asynchronous) void appendDiagnosticLog(logPath, chunk, PACKAGE_LOG_MAX_FILE_BYTES);
       else void finishDiagnosticLog(logPath, chunk);
@@ -220,6 +228,7 @@ export function shutdownPackageLogs(): Promise<void> {
   }
   pendingLinesByPackage.clear();
   knownLogPaths.clear();
+  normalizedPackageIds.clear();
   initializedThisProcess.clear();
   packageLogsDir = null;
   return flushDiagnosticLogWrites();

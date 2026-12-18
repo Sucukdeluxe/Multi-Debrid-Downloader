@@ -18,10 +18,10 @@ export const DLC_AES_IV = Buffer.from("9bc24cb995cb8db3", "utf8");
 export const REQUEST_RETRIES = 3;
 export const CHUNK_SIZE = 512 * 1024;
 
-export const WRITE_BUFFER_SIZE = 512 * 1024;
+export const WRITE_BUFFER_SIZE = 2 * 1024 * 1024;
 export const WRITE_FLUSH_TIMEOUT_MS = 2000;
 export const ALLOCATION_UNIT_SIZE = 4096;
-export const STREAM_HIGH_WATER_MARK = 512 * 1024;
+export const STREAM_HIGH_WATER_MARK = 2 * 1024 * 1024;
 export const DISK_BUSY_THRESHOLD_MS = 300;
 export const DISK_BUSY_STATUS_THRESHOLD_MS = 500;
 
