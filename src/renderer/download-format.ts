@@ -49,8 +49,20 @@ export function formatDateTime(timestamp: number): string {
   return `${day}.${month}.${date.getFullYear()} - ${hours}:${minutes}`;
 }
 
+const HOSTER_CACHE_LIMIT = 20_000;
+const hosterByUrlCache = new Map<string, string>();
+
 export function extractHoster(url: string): string {
-  return extractHosterFromUrl(url);
+  const key = String(url || "");
+  if (!key) return "";
+  const cached = hosterByUrlCache.get(key);
+  if (cached !== undefined) return cached;
+  const hoster = extractHosterFromUrl(key);
+  if (hosterByUrlCache.size >= HOSTER_CACHE_LIMIT) {
+    hosterByUrlCache.clear();
+  }
+  hosterByUrlCache.set(key, hoster);
+  return hoster;
 }
 
 export function formatHosterLabel(hoster: string): { compact: string; title: string; iconSrc?: string } {

@@ -360,7 +360,10 @@ export function areItemRowPropsEqual(previous: ItemRowProps, next: ItemRowProps)
 
 export const ItemRow = memo(ItemRowContent, areItemRowPropsEqual);
 
-export function getPackageProgress(row: DownloadPackageRow): { done: number; failed: number; offline: number; cancelled: number; total: number; value: number } {
+export function getPackageProgress(
+  row: DownloadPackageRow,
+  precomputedSizeProgress?: { downloaded: number; total: number; value: number }
+): { done: number; failed: number; offline: number; cancelled: number; total: number; value: number } {
   let done = Math.max(0, Number(row.package.cleanedCompletedItemCount || 0));
   let failed = 0;
   let offline = 0;
@@ -391,7 +394,7 @@ export function getPackageProgress(row: DownloadPackageRow): { done: number; fai
   const allDownloaded = done + failed + cancelled >= total;
   const allExtracted = extracted >= total;
   const useExtractSplit = extracting || row.package.status === "extracting" || (allDownloaded && !allExtracted && done > 0 && extracted > 0 && failed === 0 && cancelled === 0);
-  const sizeProgress = getPackageSizeProgress(row);
+  const sizeProgress = precomputedSizeProgress ?? getPackageSizeProgress(row);
   const downloadRatio = sizeProgress.total > 0
     ? Math.max(0, Math.min(1, sizeProgress.downloaded / sizeProgress.total))
     : Math.max(0, Math.min(1, (done + activeProgress) / total));
@@ -402,16 +405,27 @@ export function getPackageProgress(row: DownloadPackageRow): { done: number; fai
 }
 
 export function getPackageSizeProgress(row: DownloadPackageRow): { downloaded: number; total: number; value: number } {
-  const downloaded = Math.max(0, Number(row.package.cleanedDownloadedBytes || 0))
-    + row.allItems.reduce((sum, item) => sum + item.downloadedBytes, 0);
-  const total = Math.max(0, Number(row.package.cleanedTotalBytes || 0))
-    + row.allItems.reduce((sum, item) => sum + (item.totalBytes || item.downloadedBytes || 0), 0);
+  let downloaded = Math.max(0, Number(row.package.cleanedDownloadedBytes || 0));
+  let total = Math.max(0, Number(row.package.cleanedTotalBytes || 0));
+  for (const item of row.allItems) {
+    downloaded += item.downloadedBytes;
+    total += item.totalBytes || item.downloadedBytes || 0;
+  }
   return { downloaded, total, value: total > 0 ? progress((downloaded / total) * 100) : 0 };
 }
 
-function packageCell(row: DownloadPackageRow, column: string, packageSpeedBps: number, editing: boolean, editingName: string, actions: DownloadsTableActions, finishRename: (value: string) => void): ReactElement | null {
+function packageCell(
+  row: DownloadPackageRow,
+  column: string,
+  packageSpeedBps: number,
+  editing: boolean,
+  editingName: string,
+  actions: DownloadsTableActions,
+  finishRename: (value: string) => void,
+  stats: ReturnType<typeof getPackageProgress>,
+  sizeProgress: ReturnType<typeof getPackageSizeProgress>
+): ReactElement | null {
   const entry = row.package;
-  const stats = getPackageProgress(row);
   if (column === "name") {
     return (
       <span className="downloads-cell downloads-name-cell">
@@ -432,7 +446,7 @@ function packageCell(row: DownloadPackageRow, column: string, packageSpeedBps: n
     );
   }
   if (column === "size") {
-    const { downloaded, total, value } = getPackageSizeProgress(row);
+    const { downloaded, total, value } = sizeProgress;
     const text = `${humanSize(downloaded)} / ${humanSize(total)}`;
     return <span className="downloads-cell downloads-size-cell">{total > 0 ? <DownloadMeter text={text} value={value} /> : null}</span>;
   }
@@ -493,6 +507,8 @@ export interface PackageCardProps {
 
 export function PackageCardContent({ row, selectedIds, editing, editingName, packageSpeedBps, sessionRunning = true, columnOrder, gridTemplate, actions }: PackageCardProps): ReactElement {
   const entry = row.package;
+  const sizeProgress = getPackageSizeProgress(row);
+  const stats = getPackageProgress(row, sizeProgress);
   let renameFinished = false;
   const finishRename = (value: string): void => {
     if (renameFinished) return;
@@ -529,7 +545,7 @@ export function PackageCardContent({ row, selectedIds, editing, editingName, pac
         onMouseEnter={() => actions.onSelectionMouseEnter(entry.id)}
       >
         <span className="downloads-selection-cell" role="cell"><input aria-label={`${entry.name} auswählen`} checked={selectedIds.has(entry.id)} onChange={() => {}} onClick={(event) => { event.stopPropagation(); actions.onToggleSelection(entry.id, true, event.shiftKey); }} type="checkbox" /></span>
-        {columnOrder.map((column) => <span className="downloads-cell-slot" data-download-column={column} key={column} role="cell">{packageCell(row, column, packageSpeedBps, editing, editingName, actions, finishRename)}</span>)}
+        {columnOrder.map((column) => <span className="downloads-cell-slot" data-download-column={column} key={column} role="cell">{packageCell(row, column, packageSpeedBps, editing, editingName, actions, finishRename, stats, sizeProgress)}</span>)}
         <span className="downloads-action-cell" role="cell"><button aria-label={`${entry.name} Aktionen`} onClick={(event) => { event.stopPropagation(); actions.onOpenContextMenu(entry.id, event.clientX, event.clientY, entry.id); }} type="button">⋮</button></span>
       </div>
     </article>
@@ -541,7 +557,8 @@ export function arePackageCardPropsEqual(previous: PackageCardProps, next: Packa
   const b = next.row.package;
   if (a.id !== b.id || a.updatedAt !== b.updatedAt || a.status !== b.status || a.enabled !== b.enabled || a.name !== b.name || a.priority !== b.priority || a.createdAt !== b.createdAt) return false;
   if (previous.packageSpeedBps !== next.packageSpeedBps || previous.editing !== next.editing || previous.editingName !== next.editingName || previous.row.collapsed !== next.row.collapsed || previous.sessionRunning !== next.sessionRunning || previous.columnOrder !== next.columnOrder || previous.gridTemplate !== next.gridTemplate || previous.actions !== next.actions) return false;
-  if (previous.selectedVersion !== next.selectedVersion || previous.selectedIds !== next.selectedIds) {
+  const sameSelectedSet = previous.selectedVersion === next.selectedVersion && previous.selectedIds === next.selectedIds;
+  if (!sameSelectedSet) {
     if (previous.selectedIds.has(a.id) !== next.selectedIds.has(a.id)) return false;
     for (const itemId of b.itemIds) {
       if (previous.selectedIds.has(itemId) !== next.selectedIds.has(itemId)) return false;
@@ -551,7 +568,9 @@ export function arePackageCardPropsEqual(previous: PackageCardProps, next: Packa
   for (let index = 0; index < previous.row.items.length; index += 1) {
     const oldItem = previous.row.items[index];
     const newItem = next.row.items[index];
-    if (!oldItem || !newItem || !areItemRowPropsEqual({ actions: previous.actions, columnOrder: previous.columnOrder, gridTemplate: previous.gridTemplate, item: oldItem, selected: previous.selectedIds.has(oldItem.id), sessionRunning: previous.sessionRunning }, { actions: next.actions, columnOrder: next.columnOrder, gridTemplate: next.gridTemplate, item: newItem, selected: next.selectedIds.has(newItem.id), sessionRunning: next.sessionRunning })) return false;
+    if (!oldItem || !newItem) return false;
+    if (oldItem === newItem && (sameSelectedSet || previous.selectedIds.has(oldItem.id) === next.selectedIds.has(newItem.id))) continue;
+    if (!areItemRowPropsEqual({ actions: previous.actions, columnOrder: previous.columnOrder, gridTemplate: previous.gridTemplate, item: oldItem, selected: previous.selectedIds.has(oldItem.id), sessionRunning: previous.sessionRunning }, { actions: next.actions, columnOrder: next.columnOrder, gridTemplate: next.gridTemplate, item: newItem, selected: next.selectedIds.has(newItem.id), sessionRunning: next.sessionRunning })) return false;
   }
   return true;
 }

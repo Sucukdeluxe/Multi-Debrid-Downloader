@@ -1,14 +1,19 @@
 export class RealDebridDownloadBackoffError extends Error {
   readonly retryAfterMs: number;
 
-  constructor(readonly status: number, retryAfter: string | null, now = Date.now()) {
+  constructor(readonly status: number, retryAfter: string | number | null, now = Date.now()) {
     super(`Real-Debrid Downloadserver: HTTP ${status}`);
     this.name = "RealDebridDownloadBackoffError";
-    const value = retryAfter?.trim() || "";
-    const delay = /^\d+(?:\.\d+)?$/.test(value)
-      ? Number(value) * 1000
-      : value ? Date.parse(value) - now : 0;
-    this.retryAfterMs = Number.isFinite(delay) ? Math.min(86_400_000, Math.max(0, delay)) : 0;
+    let delay = 0;
+    if (typeof retryAfter === "number") {
+      delay = Number.isFinite(retryAfter) ? retryAfter : 0;
+    } else {
+      const value = retryAfter?.trim() || "";
+      delay = /^\d+(?:\.\d+)?$/.test(value)
+        ? Number(value) * 1000
+        : value ? Date.parse(value) - now : 0;
+    }
+    this.retryAfterMs = Number.isFinite(delay) ? Math.min(86_400_000, Math.max(0, Math.floor(delay))) : 0;
   }
 }
 
@@ -25,8 +30,15 @@ export function shouldRelinkAfterRepresentationChange(provider: string | null | 
   return provider === "realdebrid" && errorCode === "proxy_representation_changed" && relinksUsed < MAX_REPRESENTATION_RELINKS;
 }
 
-export function getRealDebridDownloadRetryDelay(error: RealDebridDownloadBackoffError, attempt: number): number {
+export function getRealDebridDownloadRetryDelay(
+  error: RealDebridDownloadBackoffError,
+  attempt: number,
+  jitterFraction = Math.random()
+): number {
   const base = error.status === 429 ? 30_000 : 5_000;
   const backoff = Math.min(60_000, base * 2 ** Math.max(0, Math.min(4, attempt - 1)));
-  return Math.max(backoff, error.retryAfterMs);
+  const floorMs = Math.max(backoff, error.retryAfterMs);
+  const clampedJitter = Number.isFinite(jitterFraction) ? Math.max(0, Math.min(1, jitterFraction)) : 0;
+  const jitterWindowMs = Math.min(5_000, Math.floor(floorMs * 0.2));
+  return floorMs + Math.floor(jitterWindowMs * clampedJitter);
 }

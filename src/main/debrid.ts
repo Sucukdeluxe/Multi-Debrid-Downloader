@@ -827,6 +827,10 @@ function isUsableRealDebridLinkStatus(status: number): boolean {
   return (status >= 200 && status < 300) || status === 429 || status === 503;
 }
 
+function isInconclusiveRealDebridLinkCheckStatus(status: number): boolean {
+  return status === 0 || status === 502 || status === 504;
+}
+
 class RealDebridUnlockedLinkError extends Error {
   public constructor(status: number) {
     super(`freigegebener Link noch nicht ladbar (${status > 0 ? `HTTP ${status}` : "keine Antwort"})`);
@@ -858,6 +862,89 @@ async function checkRealDebridDownloadLink(directUrl: string, signal?: AbortSign
   }
 }
 
+function realDebridDailyResetMs(now = Date.now()): number {
+  const midnight = new Date(now);
+  midnight.setHours(24, 0, 0, 0);
+  return Math.max(60_000, midnight.getTime() - now);
+}
+
+export interface RealDebridPoolLimitStatus {
+  blocked: boolean;
+  reason: "cooldown" | "daily_limit" | "disabled" | "none";
+  retryMs: number;
+  message: string;
+  availableCount: number;
+  enabledCount: number;
+}
+
+export function getRealDebridPoolLimitStatus(settings: AppSettings, now = Date.now()): RealDebridPoolLimitStatus {
+  const enabled = getConfiguredRealDebridAccounts(settings).filter((account) => account.enabled);
+  const enabledCount = enabled.length;
+  if (enabledCount === 0) {
+    return { blocked: false, reason: "disabled", retryMs: 0, message: "", availableCount: 0, enabledCount: 0 };
+  }
+  if (isProviderDailyLimitReached(settings, "realdebrid")) {
+    return {
+      blocked: true,
+      reason: "daily_limit",
+      retryMs: realDebridDailyResetMs(now),
+      message: "Real-Debrid: Tageslimit erreicht",
+      availableCount: 0,
+      enabledCount
+    };
+  }
+  let availableCount = 0;
+  let dailyLimitedCount = 0;
+  let earliestCooldown = Number.POSITIVE_INFINITY;
+  let allFairUse = true;
+  for (const account of enabled) {
+    if (isRealDebridAccountDailyLimitReached(settings, account.id, now)) {
+      dailyLimitedCount += 1;
+      continue;
+    }
+    const cooldown = getRealDebridAccountCooldown(account.id, now);
+    if (cooldown) {
+      earliestCooldown = Math.min(earliestCooldown, cooldown.until);
+      if (!/fair[ _-]?use/i.test(cooldown.message)) allFairUse = false;
+      continue;
+    }
+    availableCount += 1;
+  }
+  if (availableCount > 0) {
+    return { blocked: false, reason: "none", retryMs: 0, message: "", availableCount, enabledCount };
+  }
+  if (dailyLimitedCount === enabledCount) {
+    return {
+      blocked: true,
+      reason: "daily_limit",
+      retryMs: realDebridDailyResetMs(now),
+      message: "Real-Debrid: Tageslimit aller Accounts ausgeschöpft",
+      availableCount: 0,
+      enabledCount
+    };
+  }
+  if (Number.isFinite(earliestCooldown)) {
+    return {
+      blocked: true,
+      reason: "cooldown",
+      retryMs: Math.max(1000, Math.ceil(earliestCooldown - now)),
+      message: allFairUse
+        ? "Real-Debrid: Tageslimit aller Accounts erreicht (Fair Use)"
+        : "Real-Debrid: alle Accounts pausiert",
+      availableCount: 0,
+      enabledCount
+    };
+  }
+  return {
+    blocked: true,
+    reason: "daily_limit",
+    retryMs: realDebridDailyResetMs(now),
+    message: "Real-Debrid: Tageslimit aller Accounts ausgeschöpft",
+    availableCount: 0,
+    enabledCount
+  };
+}
+
 function realDebridPoolCooldown(accounts: RealDebridAccountEntry[], now = Date.now()): { retryMs: number; dailyLimit: boolean } | null {
   const enabled = accounts.filter((account) => account.enabled);
   if (enabled.length === 0) return null;
@@ -872,11 +959,17 @@ function realDebridPoolCooldown(accounts: RealDebridAccountEntry[], now = Date.n
   return { retryMs: Math.max(1000, Math.ceil(earliest - now)), dailyLimit };
 }
 
-function realDebridUnavailableError(accounts: RealDebridAccountEntry[], failures: string[] = []): Error {
+function realDebridUnavailableError(accounts: RealDebridAccountEntry[], failures: string[] = [], settings?: AppSettings): Error {
   const pool = realDebridPoolCooldown(accounts);
   if (pool) {
     const detail = pool.dailyLimit ? "Real-Debrid: Tageslimit aller Accounts erreicht (Fair Use)" : "Real-Debrid: alle Accounts pausiert";
     return new Error(`real_debrid_cooldown:${pool.retryMs}:${detail}${failures.length > 0 ? ` | ${failures.join(" | ")}` : ""}`);
+  }
+  if (settings) {
+    const limitStatus = getRealDebridPoolLimitStatus(settings);
+    if (limitStatus.blocked) {
+      return new Error(`real_debrid_cooldown:${limitStatus.retryMs}:${limitStatus.message}${failures.length > 0 ? ` | ${failures.join(" | ")}` : ""}`);
+    }
   }
   if (failures.length > 0) {
     return new Error(`Real-Debrid Account-Pool fehlgeschlagen: ${failures.join(" | ")}`);
@@ -994,7 +1087,8 @@ function shouldRetryStatus(status: number): boolean {
 }
 
 function retryDelay(attempt: number): number {
-  return Math.min(5000, 400 * 2 ** attempt);
+  const base = Math.min(5000, 400 * 2 ** attempt);
+  return Math.floor(base * (0.75 + Math.random() * 0.5));
 }
 
 function parseRetryAfterMs(value: string | null): number {
@@ -1022,7 +1116,9 @@ function retryDelayForResponse(response: Response, attempt: number): number {
     return retryDelay(attempt);
   }
   const fromHeader = parseRetryAfterMs(response.headers.get("retry-after"));
-  return fromHeader > 0 ? fromHeader : retryDelay(attempt);
+  return fromHeader > 0
+    ? fromHeader + Math.floor(Math.random() * Math.min(1000, Math.max(100, Math.floor(fromHeader * 0.15))))
+    : retryDelay(attempt);
 }
 
 function readHttpStatusFromErrorText(text: string): number {
@@ -4480,7 +4576,7 @@ export class DebridService {
     if (effectiveProvider === "realdebrid"
       && this.getConfiguredRealDebridAccounts(settings).some((account) => account.enabled)
       && this.getAvailableRealDebridAccounts(settings).length === 0) {
-      return realDebridUnavailableError(this.getConfiguredRealDebridAccounts(settings)).message;
+      return realDebridUnavailableError(this.getConfiguredRealDebridAccounts(settings), [], settings).message;
     }
     if (effectiveProvider === "debridlink" && parseDebridLinkApiKeys(settings.debridLinkApiKeys).length > 0 && getAvailableDebridLinkApiKeys(settings).length === 0) {
       return "Debrid-Link nicht verfuegbar (alle aktiven API-Keys deaktiviert oder ausgeschopft)";
@@ -4735,14 +4831,22 @@ export class DebridService {
     if (status === 429 || /^(too_many_requests|slow_down)$/.test(apiError) || /HTTP\s*429|rate.?limit|too[ _-]?many[ _-]?requests/i.test(message)) {
       return { rotateAccount: true, cooldownMs: 15 * 60 * 1000, category: "rate_limit", message };
     }
-    if (/^(file_unavailable|invalid_link|bad_link|unsupported_hoster|hoster_unsupported|hoster_not_supported|hoster_unavailable|hoster_maintenance|hoster_temporarily_unavailable|service_unavailable)$/.test(apiError)
-      || /file[ _-]?unavailable|invalid[ _-]?link|bad[ _-]?link|unsupported[ _-]?hoster|hoster.*not.*supported|hoster[ _-]?(unavailable|maintenance|temporarily[ _-]?unavailable)|service[ _-]?unavailable/i.test(message)) {
+    if (status === 509
+      || /^(bandwidth_limit|bandwidth_exceeded|traffic_limit)$/.test(apiError)
+      || /HTTP\s*509|bandwidth[ _-]?limit/i.test(message)) {
+      return { rotateAccount: true, cooldownMs: 30 * 60 * 1000, category: "quota", message };
+    }
+    if (/^(file_unavailable|invalid_link|bad_link|unsupported_hoster|hoster_unsupported|hoster_not_supported|hoster_unavailable|hoster_maintenance|hoster_temporarily_unavailable)$/.test(apiError)
+      || /file[ _-]?unavailable|invalid[ _-]?link|bad[ _-]?link|unsupported[ _-]?hoster|hoster.*not.*supported|hoster[ _-]?(unavailable|maintenance|temporarily[ _-]?unavailable)/i.test(message)) {
       return { rotateAccount: false, cooldownMs: 0, category: "provider_or_link", message };
     }
     if (status === 403
       || /^(permission_denied|traffic_exhausted|account_locked|account_not_activated|invalid_login|invalid_password|hoster_limit_reached|too_many_active_downloads|ip_not_allowed)$/.test(apiError)
       || /HTTP\s*403|traffic|quota|premium/i.test(message)) {
       return { rotateAccount: true, cooldownMs: 30 * 60 * 1000, category: "quota", message };
+    }
+    if (status === 503 || status === 502 || status === 504 || apiError === "service_unavailable") {
+      return { rotateAccount: true, cooldownMs: 2 * 60 * 1000, category: "temporary", message };
     }
     if (status === 400
       || status === 404
@@ -4763,7 +4867,11 @@ export class DebridService {
     const failures: string[] = [];
     const attempted = new Set<string>();
     const fairUsage = { attempts: 0 };
-    if (this.getAvailableRealDebridAccounts(settings).length > 0) {
+    let lastFairUsageError: unknown = null;
+    let lastFairUsageAccountLabel = "";
+    const initialAvailableCount = this.getAvailableRealDebridAccounts(settings).length;
+    const totalFairUsageBudget = Math.max(REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS, initialAvailableCount > 1 ? initialAvailableCount + 1 : REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS);
+    if (initialAvailableCount > 0) {
       const pacingWaitMs = reserveRealDebridFairUsePacingWait();
       if (pacingWaitMs > 0) {
         await sleepWithSignal(pacingWaitMs, signal);
@@ -4781,10 +4889,21 @@ export class DebridService {
         ? orderAccountsByRule(available, settings.accountUsageRules.realdebrid)[0]
         : this.selectRealDebridAccount(available);
       attempted.add(account.id);
+      const hasOtherAccounts = available.length > 1;
+      const perAccountFairUsageLimit = hasOtherAccounts
+        ? (attempted.size === 1 ? 2 : 1)
+        : Math.max(1, totalFairUsageBudget - fairUsage.attempts);
       realDebridInFlight.set(account.id, (realDebridInFlight.get(account.id) || 0) + 1);
       recordAccountRuntimeAttempt("realdebrid", account.id);
       try {
-        const result = await this.unrestrictWithRealDebridFairUsageRetry(account, link, fairUsage, signal);
+        const result = await this.unrestrictWithRealDebridFairUsageRetry(
+          account,
+          link,
+          fairUsage,
+          perAccountFairUsageLimit,
+          totalFairUsageBudget,
+          signal
+        );
         realDebridAccountCooldowns.delete(account.id);
         const lockedBefore = noteRealDebridUnlockedFile(link);
         if (lockedBefore > 0 || fairUsage.attempts > 0) {
@@ -4813,14 +4932,21 @@ export class DebridService {
         }
         recordAccountRuntimeFailure("realdebrid", account.id);
         if (isRealDebridFairUsageError(error)) {
-          const reason = error instanceof RealDebridUnlockedLinkError ? `, ${error.message}` : "";
-          const parkMs = noteRealDebridLockedFile(link);
+          lastFairUsageError = error;
+          lastFairUsageAccountLabel = account.label;
           realDebridStickyAccountId = "";
           realDebridStickyCount = 0;
           const lockedIndex = available.findIndex((candidate) => candidate.id === account.id);
           if (lockedIndex >= 0) {
             realDebridRotationCursor = (lockedIndex + 1) % available.length;
           }
+          const remainingUntried = this.getAvailableRealDebridAccounts(settings).filter((candidate) => !attempted.has(candidate.id));
+          if (remainingUntried.length > 0 && fairUsage.attempts < totalFairUsageBudget) {
+            await sleepWithSignal(REAL_DEBRID_FAIR_USAGE_RETRY_MS, signal);
+            continue;
+          }
+          const reason = error instanceof RealDebridUnlockedLinkError ? `, ${error.message}` : "";
+          const parkMs = noteRealDebridLockedFile(link);
           logger.info(`Real-Debrid ${account.label}: Fair Use, ${fairUsage.attempts} Versuche ohne Freigabe${reason}, neuer Versuch in ${Math.round(parkMs / 60_000)} min: ${filenameFromUrl(link) || link}`);
           throw new Error(`real_debrid_file_cooldown:${parkMs}:Real-Debrid: Datei derzeit nicht freigegeben (Fair Use)`);
         }
@@ -4848,16 +4974,25 @@ export class DebridService {
         }
       }
     }
-    throw realDebridUnavailableError(this.getConfiguredRealDebridAccounts(settings), failures);
+    if (lastFairUsageError) {
+      const reason = lastFairUsageError instanceof RealDebridUnlockedLinkError ? `, ${lastFairUsageError.message}` : "";
+      const parkMs = noteRealDebridLockedFile(link);
+      logger.info(`Real-Debrid ${lastFairUsageAccountLabel || "Pool"}: Fair Use, ${fairUsage.attempts} Versuche ohne Freigabe${reason}, neuer Versuch in ${Math.round(parkMs / 60_000)} min: ${filenameFromUrl(link) || link}`);
+      throw new Error(`real_debrid_file_cooldown:${parkMs}:Real-Debrid: Datei derzeit nicht freigegeben (Fair Use)`);
+    }
+    throw realDebridUnavailableError(this.getConfiguredRealDebridAccounts(settings), failures, settings);
   }
 
   private async unrestrictWithRealDebridFairUsageRetry(
     account: RealDebridAccountEntry,
     link: string,
     fairUsage: { attempts: number },
+    perAccountMaxAttempts: number,
+    totalMaxAttempts: number,
     signal?: AbortSignal
   ): Promise<UnrestrictedLink> {
     const requestLink = canonicalRealDebridLink(link);
+    let accountAttempts = 0;
     while (true) {
       const timeoutSignal = AbortSignal.timeout(getRealDebridAccountAttemptTimeoutMs());
       const accountSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
@@ -4870,7 +5005,7 @@ export class DebridService {
         }
         if (fairUsage.attempts > 0) {
           const linkStatus = await checkRealDebridDownloadLink(result.directUrl, signal);
-          if (!isUsableRealDebridLinkStatus(linkStatus)) {
+          if (!isUsableRealDebridLinkStatus(linkStatus) && !isInconclusiveRealDebridLinkCheckStatus(linkStatus)) {
             throw new RealDebridUnlockedLinkError(linkStatus);
           }
         }
@@ -4880,8 +5015,9 @@ export class DebridService {
           throw error;
         }
         fairUsage.attempts += 1;
+        accountAttempts += 1;
         realDebridFairUsePacing.lastFairUseAt = Date.now();
-        if (fairUsage.attempts >= REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS) {
+        if (accountAttempts >= perAccountMaxAttempts || fairUsage.attempts >= totalMaxAttempts) {
           throw error;
         }
         await sleepWithSignal(REAL_DEBRID_FAIR_USAGE_RETRY_MS, signal);
