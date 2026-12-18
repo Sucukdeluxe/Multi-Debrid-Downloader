@@ -55,6 +55,7 @@ export interface DownloadsViewModel extends DownloadsViewModelCore {
   sortDirection?: "asc" | "desc";
   packageOrderSortRevision?: number;
   queueItems?: Readonly<Record<string, unknown>>;
+  removedRevision?: number;
   disclosureRevision: number;
   animationsEnabled: boolean;
   status: DownloadsStatusModel;

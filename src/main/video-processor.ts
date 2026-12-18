@@ -282,7 +282,7 @@ function applyChildPriority(pid: number | undefined, cpuPriority?: string): void
     return;
   }
   try {
-    const level = cpuPriority === "high" ? os.constants.priority.PRIORITY_NORMAL : os.constants.priority.PRIORITY_BELOW_NORMAL;
+    const level = cpuPriority === "low" ? os.constants.priority.PRIORITY_LOW : os.constants.priority.PRIORITY_BELOW_NORMAL;
     os.setPriority(numeric, level);
   } catch {
   }
@@ -519,13 +519,13 @@ async function processVideoFileWithSlot(filePath: string, opts: ProcessVideoOpti
 
   const probeRetryDelayMs = deps.probeTimeoutRetryDelayMs ?? PROBE_TIMEOUT_RETRY_DELAY_MS;
   const probeArgs = buildFfprobeArgs(filePath);
-  let probe = await run(tooling.ffprobe, probeArgs, { signal: opts.signal, timeoutMs: PROBE_TIMEOUT_MS });
+  let probe = await run(tooling.ffprobe, probeArgs, { signal: opts.signal, timeoutMs: PROBE_TIMEOUT_MS, cpuPriority: opts.cpuPriority });
   for (let retry = 0; probe.timedOut && !probe.aborted && !opts.signal?.aborted && retry < PROBE_TIMEOUT_MAX_RETRIES; retry += 1) {
     const waited = await delayWithSignal(probeRetryDelayMs, opts.signal);
     if (!waited || opts.signal?.aborted) {
       return { action: "aborted", reason: "aborted" };
     }
-    probe = await run(tooling.ffprobe, probeArgs, { signal: opts.signal, timeoutMs: PROBE_TIMEOUT_MS });
+    probe = await run(tooling.ffprobe, probeArgs, { signal: opts.signal, timeoutMs: PROBE_TIMEOUT_MS, cpuPriority: opts.cpuPriority });
   }
   if (probe.aborted || opts.signal?.aborted) {
     return { action: "aborted", reason: "aborted" };
@@ -573,7 +573,9 @@ async function processVideoFileWithSlot(filePath: string, opts: ProcessVideoOpti
   const tempPath = uniqueTempPath(filePath);
   await rmWithRetry(tempPath, { force: true }).catch(() => {});
 
-  await warmFilePageCache(filePath, originalStat.size, { signal: opts.signal });
+  if (process.env.RD_REMUX_WARM_PAGE_CACHE === "1") {
+    await warmFilePageCache(filePath, originalStat.size, { signal: opts.signal });
+  }
   if (opts.signal?.aborted) {
     return { action: "aborted", reason: "aborted" };
   }

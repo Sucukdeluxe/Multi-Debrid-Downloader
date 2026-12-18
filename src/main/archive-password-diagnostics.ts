@@ -32,6 +32,9 @@ type Context = {
   store: Store;
   loaded: boolean;
   pending: Pending[];
+  dirty: boolean;
+  attemptKeyToCandidateId: Map<string, string>;
+  debounceTimer?: NodeJS.Timeout;
   processing?: Promise<void>;
   storageState: "available" | "empty" | "read_failed" | "write_failed" | "unsafe_path";
 };
@@ -40,6 +43,7 @@ const MAX_EVENTS = 5000;
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_PASSWORD_BYTES = 8192;
 const MAX_ENVELOPE_BYTES = 32 * 1024;
+const PERSIST_DEBOUNCE_MS = 3000;
 const DIRECTORY_NAME = "archive-password-diagnostics";
 const FILE_NAME = "attempts.json";
 const outcomes = new Set(["success", "wrong_password", "crc_error", "error", "aborted", "timeout"]);
@@ -56,11 +60,30 @@ function emptyStore(): Store {
   return { version: 1, events: [], candidates: Object.create(null), droppedEvents: 0 };
 }
 
+function attemptKey(event: Pick<AttemptMetadata, "attemptId" | "archivePath" | "backend">): string {
+  return `${event.attemptId}\0${event.archivePath}\0${event.backend}`;
+}
+
+function rebuildAttemptKeyIndex(context: Context): void {
+  context.attemptKeyToCandidateId.clear();
+  for (const event of context.store.events) {
+    context.attemptKeyToCandidateId.set(attemptKey(event), event.candidateId);
+  }
+}
+
 function contextFor(baseDir: string): Context {
   const key = pathKey(baseDir);
   let context = contexts.get(key);
   if (!context) {
-    context = { baseDir: path.resolve(baseDir), store: emptyStore(), loaded: false, pending: [], storageState: "empty" };
+    context = {
+      baseDir: path.resolve(baseDir),
+      store: emptyStore(),
+      loaded: false,
+      pending: [],
+      dirty: false,
+      attemptKeyToCandidateId: new Map(),
+      storageState: "empty"
+    };
     contexts.set(key, context);
   }
   return context;
@@ -175,6 +198,7 @@ async function load(context: Context): Promise<void> {
       trimStore(store);
       store.droppedEvents += context.store.droppedEvents;
       context.store = store;
+      rebuildAttemptKeyIndex(context);
       context.storageState = "available";
     } finally {
       await handle.close();
@@ -217,27 +241,59 @@ async function persist(context: Context): Promise<void> {
   }
 }
 
-function schedule(context: Context): void {
+function applyPendingToStore(context: Context): boolean {
+  if (!context.pending.length) return false;
+  const batch = context.pending.splice(0);
+  for (const pending of batch) {
+    const key = attemptKey(pending.event);
+    const previous = context.attemptKeyToCandidateId.get(key);
+    if (previous) pending.event.candidateId = previous;
+    context.attemptKeyToCandidateId.set(key, pending.event.candidateId);
+    context.store.events.push(pending.event);
+    if (pending.envelope) context.store.candidates[pending.event.candidateId] = pending.envelope;
+  }
+  const previousLength = context.store.events.length;
+  trimStore(context.store);
+  if (context.store.events.length !== previousLength) {
+    rebuildAttemptKeyIndex(context);
+  }
+  context.dirty = true;
+  return true;
+}
+
+function clearDebounceTimer(context: Context): void {
+  if (!context.debounceTimer) return;
+  clearTimeout(context.debounceTimer);
+  context.debounceTimer = undefined;
+}
+
+function schedule(context: Context, immediate = false): void {
+  if (!immediate) {
+    if (!context.debounceTimer && !context.processing) {
+      context.debounceTimer = setTimeout(() => {
+        context.debounceTimer = undefined;
+        schedule(context, true);
+      }, PERSIST_DEBOUNCE_MS);
+      context.debounceTimer.unref?.();
+    }
+    return;
+  }
+  clearDebounceTimer(context);
   if (context.processing) return;
   const processing = (async () => {
     await load(context);
-    while (context.pending.length) {
-      const attemptKey = (event: AttemptMetadata): string => JSON.stringify([event.attemptId, event.archivePath, event.backend]);
-      const candidates = new Map(context.store.events.map(event => [attemptKey(event), event.candidateId]));
-      for (const pending of context.pending.splice(0)) {
-        const key = attemptKey(pending.event);
-        const previous = candidates.get(key);
-        if (previous) pending.event.candidateId = previous;
-        candidates.set(key, pending.event.candidateId);
-        context.store.events.push(pending.event);
-        if (pending.envelope) context.store.candidates[pending.event.candidateId] = pending.envelope;
-      }
-      trimStore(context.store);
+    while (context.pending.length || context.dirty) {
+      applyPendingToStore(context);
+      if (!context.dirty) break;
+      context.dirty = false;
       await persist(context);
+      if (context.store.events.length < context.attemptKeyToCandidateId.size) {
+        rebuildAttemptKeyIndex(context);
+      }
     }
   })().catch(() => { context.storageState = "write_failed"; }).finally(() => {
     if (context.processing === processing) context.processing = undefined;
-    if (context.pending.length) schedule(context);
+    if (context.pending.length || context.dirty) schedule(context, false);
   });
   context.processing = processing;
 }
@@ -246,7 +302,7 @@ export function configureArchivePasswordDiagnostics(baseDir: string, protector: 
   try {
     activeContext = contextFor(baseDir);
     activeContext.protector = protector;
-    schedule(activeContext);
+    schedule(activeContext, true);
   } catch {
     activeContext = undefined;
   }
@@ -287,7 +343,19 @@ export function recordArchivePasswordAttempt(event: ArchivePasswordAttemptEvent)
 
 export async function flushArchivePasswordDiagnostics(): Promise<void> {
   try {
-    await Promise.all([...contexts.values()].map(context => context.processing));
+    for (const context of contexts.values()) {
+      if (context.debounceTimer || context.pending.length || context.dirty || !context.loaded) {
+        schedule(context, true);
+      }
+    }
+    while ([...contexts.values()].some((context) => Boolean(context.processing || context.debounceTimer || context.pending.length || context.dirty))) {
+      for (const context of contexts.values()) {
+        if (context.debounceTimer || context.pending.length || context.dirty) {
+          schedule(context, true);
+        }
+      }
+      await Promise.all([...contexts.values()].map(context => context.processing));
+    }
   } catch {
   }
 }
@@ -295,8 +363,13 @@ export async function flushArchivePasswordDiagnostics(): Promise<void> {
 export async function readArchivePasswordDiagnostics(baseDir: string, includePasswords = false): Promise<object> {
   try {
     const context = contextFor(baseDir);
-    schedule(context);
-    await context.processing;
+    schedule(context, true);
+    while (context.processing || context.debounceTimer || context.pending.length || context.dirty) {
+      if (context.debounceTimer || context.pending.length || context.dirty) {
+        schedule(context, true);
+      }
+      await context.processing;
+    }
     let unavailablePasswords = 0;
     const events = context.store.events.map(event => {
       const result: AttemptMetadata & { password?: string; passwordDisclosure?: string } = { ...event };

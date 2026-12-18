@@ -83,12 +83,22 @@ function parseLegacyCredentials(raw: string): RealDebridApiCredential[] {
   return result;
 }
 
+let cachedApiTokensRaw: string | null = null;
+let cachedApiAccounts: readonly RealDebridApiAccountEntry[] = [];
+let cachedAccountsRaw: string | null = null;
+let cachedAccountsWebIds: readonly string[] | undefined;
+let cachedAccountsDisabledIds: readonly string[] | undefined;
+let cachedAccountsResult: readonly RealDebridAccountEntry[] = [];
+
 export function parseRealDebridApiAccounts(raw: string): RealDebridApiAccountEntry[] {
   const normalizedRaw = String(raw || "").trim();
+  if (normalizedRaw === cachedApiTokensRaw) {
+    return cachedApiAccounts.map((entry) => ({ ...entry }));
+  }
   const credentials = normalizedRaw
     ? parsePersistedCredentials(normalizedRaw) ?? parseLegacyCredentials(normalizedRaw)
     : [];
-  return credentials.map((entry, index) => ({
+  const parsed: RealDebridApiAccountEntry[] = credentials.map((entry, index) => ({
     ...entry,
     kind: "api",
     index,
@@ -96,6 +106,9 @@ export function parseRealDebridApiAccounts(raw: string): RealDebridApiAccountEnt
     maskedLogin: "Geschützter API-Token",
     enabled: true
   }));
+  cachedApiTokensRaw = normalizedRaw;
+  cachedApiAccounts = parsed;
+  return parsed.map((entry) => ({ ...entry }));
 }
 
 export function serializeRealDebridApiAccounts(accounts: readonly RealDebridApiCredential[]): string {
@@ -121,12 +134,22 @@ export function normalizeRealDebridWebAccountIds(raw: unknown): string[] {
 }
 
 export function getRealDebridAccounts(settings: RealDebridAccountSettings): RealDebridAccountEntry[] {
-  const disabled = new Set(Array.isArray(settings.realDebridDisabledAccountIds) ? settings.realDebridDisabledAccountIds : []);
-  const apiAccounts = parseRealDebridApiAccounts(settings.realDebridApiTokens || "").map((entry) => ({
+  const rawTokens = settings.realDebridApiTokens || "";
+  const webIds = settings.realDebridWebAccountIds;
+  const disabledIds = settings.realDebridDisabledAccountIds;
+  if (
+    rawTokens === cachedAccountsRaw
+    && webIds === cachedAccountsWebIds
+    && disabledIds === cachedAccountsDisabledIds
+  ) {
+    return cachedAccountsResult as RealDebridAccountEntry[];
+  }
+  const disabled = new Set(Array.isArray(disabledIds) ? disabledIds : []);
+  const apiAccounts = parseRealDebridApiAccounts(rawTokens).map((entry) => ({
     ...entry,
     enabled: !disabled.has(entry.id)
   }));
-  const webAccounts = normalizeRealDebridWebAccountIds(settings.realDebridWebAccountIds).map((id, index) => ({
+  const webAccounts = normalizeRealDebridWebAccountIds(webIds).map((id, index) => ({
     id,
     kind: "web" as const,
     index,
@@ -134,7 +157,12 @@ export function getRealDebridAccounts(settings: RealDebridAccountSettings): Real
     maskedLogin: "Geschützter Browser-Login",
     enabled: !disabled.has(id)
   }));
-  return [...apiAccounts, ...webAccounts];
+  const result = [...apiAccounts, ...webAccounts];
+  cachedAccountsRaw = rawTokens;
+  cachedAccountsWebIds = webIds;
+  cachedAccountsDisabledIds = disabledIds;
+  cachedAccountsResult = result;
+  return result;
 }
 
 export function getRealDebridAccountIds(settings: RealDebridAccountSettings): string[] {

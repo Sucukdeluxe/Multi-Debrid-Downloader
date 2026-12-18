@@ -36,6 +36,23 @@ export interface DownloadPackageRow {
   collapsed: boolean;
 }
 
+export interface DownloadByteSummary {
+  bytes: number;
+  unknownItems: number;
+}
+
+export interface DownloadQueueStatusMetrics {
+  packageCount: number;
+  pendingItemCount: number;
+  total: DownloadByteSummary;
+  remaining: { bytes: number; unknownItems: number };
+  hosterCount: number;
+}
+
+export type DownloadLogicalRow =
+  | (DownloadVirtualRowInput & { type: "package"; packageId: string; packageRow: DownloadPackageRow })
+  | (DownloadVirtualRowInput & { type: "item"; packageId: string; item: DownloadItem });
+
 export interface DownloadsViewModelCore {
   displayMode: DownloadDisplayMode;
   filter: DownloadSidebarFilter;
@@ -45,6 +62,8 @@ export interface DownloadsViewModelCore {
   counts: DownloadFilterCounts;
   eligibleItems: DownloadItem[];
   eligiblePackageCount: number;
+  queueMetrics: DownloadQueueStatusMetrics;
+  logicalRows: DownloadLogicalRow[];
   packageRows: DownloadPackageRow[];
   fileRows: DownloadItem[];
   visibleItemIds: string[];
@@ -62,17 +81,10 @@ export interface DownloadsViewModelCore {
   filteredEmpty: boolean;
 }
 
-export interface DownloadByteSummary {
-  bytes: number;
-  unknownItems: number;
-}
-
-export type DownloadLogicalRow =
-  | (DownloadVirtualRowInput & { type: "package"; packageId: string; packageRow: DownloadPackageRow })
-  | (DownloadVirtualRowInput & { type: "item"; packageId: string; item: DownloadItem });
-
 const activeStatuses = new Set<DownloadStatus>(["downloading", "validating", "extracting", "integrity_check"]);
 const queuedStatuses = new Set<DownloadStatus>(["queued", "reconnect_wait"]);
+const EXTRACTED_STATUS_RE = /^\s*entpackt/i;
+const DOWNLOAD_ITEM_ERROR_RE = /^(?:Entpack(?:-|\s*)Fehler\b|Entpacken\b.*(?:\bFehler\b|\bError\b|fehlgeschlagen)|Extraction\b.*(?:\bError\b|failed))/i;
 
 export function classifyDownloadStatus(status: DownloadStatus): DownloadSidebarFilter {
   if (activeStatuses.has(status)) return "active";
@@ -131,19 +143,41 @@ export function getRemainingDownloadBytes(items: Iterable<DownloadItem>): { byte
   return { bytes, unknownItems };
 }
 
-export function getDownloadQueueStatusMetrics(items: readonly DownloadItem[]): {
-  packageCount: number;
-  pendingItemCount: number;
-  total: DownloadByteSummary;
-  remaining: { bytes: number; unknownItems: number };
-  hosterCount: number;
-} {
+export function getDownloadQueueStatusMetrics(items: readonly DownloadItem[]): DownloadQueueStatusMetrics {
+  const packageIds = new Set<string>();
+  const hosters = new Set<string>();
+  let pendingItemCount = 0;
+  let totalBytes = 0;
+  let totalUnknownItems = 0;
+  let remainingBytes = 0;
+  let remainingUnknownItems = 0;
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    packageIds.add(item.packageId);
+    const hoster = extractHoster(item.url);
+    if (hoster) hosters.add(hoster);
+    const knownTotal = Boolean(item.totalBytes && item.totalBytes > 0);
+    if (knownTotal) {
+      totalBytes += item.totalBytes as number;
+    } else {
+      totalBytes += Math.max(0, item.downloadedBytes || 0);
+      totalUnknownItems += 1;
+    }
+    if (isPendingDownloadItem(item)) {
+      pendingItemCount += 1;
+      if (knownTotal) {
+        remainingBytes += Math.max(0, (item.totalBytes as number) - Math.max(0, item.downloadedBytes));
+      } else {
+        remainingUnknownItems += 1;
+      }
+    }
+  }
   return {
-    packageCount: new Set(items.map((item) => item.packageId)).size,
-    pendingItemCount: getPendingDownloadItemCount(items),
-    total: getDownloadQueueTotalBytes(items),
-    remaining: getRemainingDownloadBytes(items),
-    hosterCount: new Set(items.map((item) => extractHoster(item.url)).filter(Boolean)).size
+    packageCount: packageIds.size,
+    pendingItemCount,
+    total: { bytes: totalBytes, unknownItems: totalUnknownItems },
+    remaining: { bytes: remainingBytes, unknownItems: remainingUnknownItems },
+    hosterCount: hosters.size
   };
 }
 
@@ -191,20 +225,7 @@ export function getDownloadSpeedBps(packageSpeeds: Record<string, number>): numb
 }
 
 function isExtracted(item: DownloadItem): boolean {
-  return item.fullStatus.trim().toLocaleLowerCase("de-DE").startsWith("entpackt");
-}
-
-function isPostProcessingExtractedPackage(pkg: PackageEntry, packageItems: readonly DownloadItem[]): boolean {
-  return Boolean(pkg.postProcessLabel?.trim()) && packageItems.length > 0 && packageItems.every(isExtracted);
-}
-
-function getVisiblePackageItems(pkg: PackageEntry, packageItems: DownloadItem[], hideExtractedItems: boolean): DownloadItem[] {
-  if (!hideExtractedItems || isPostProcessingExtractedPackage(pkg, packageItems)) return packageItems;
-  return packageItems.filter((item) => !isExtracted(item));
-}
-
-function getPackageItems(pkg: PackageEntry, items: Record<string, DownloadItem>): DownloadItem[] {
-  return pkg.itemIds.map((id) => items[id]).filter((item): item is DownloadItem => Boolean(item));
+  return EXTRACTED_STATUS_RE.test(item.fullStatus);
 }
 
 function matchesQuery(value: string | undefined, query: string): boolean {
@@ -212,9 +233,9 @@ function matchesQuery(value: string | undefined, query: string): boolean {
 }
 
 export function isDownloadItemError(item: DownloadItem): boolean {
+  if (item.status === "failed") return true;
   const status = item.fullStatus.trim();
-  return item.status === "failed"
-    || /^(?:Entpack(?:-|\s*)Fehler\b|Entpacken\b.*(?:\bFehler\b|\bError\b|fehlgeschlagen)|Extraction\b.*(?:\bError\b|failed))/i.test(status);
+  return Boolean(status) && DOWNLOAD_ITEM_ERROR_RE.test(status);
 }
 
 export function getPackageErrorItemIds(
@@ -245,28 +266,6 @@ function classifyDownloadItem(item: DownloadItem, pkg: PackageEntry, postProcess
   return classifyDownloadStatus(item.status);
 }
 
-function buildDownloadLifecycleCounts(packages: readonly PackageEntry[], items: Record<string, DownloadItem>, hideExtractedItems: boolean): DownloadFilterCounts {
-  const counts: DownloadFilterCounts = { all: 0, active: 0, queued: 0, paused: 0, completed: 0, failed: 0 };
-  for (const pkg of packages) {
-    const packageItems = getPackageItems(pkg, items);
-    const postProcessing = isPostProcessingExtractedPackage(pkg, packageItems);
-    for (const item of getVisiblePackageItems(pkg, packageItems, hideExtractedItems)) {
-      counts.all += 1;
-      const category = classifyDownloadItem(item, pkg, postProcessing);
-      if (category !== "all") counts[category] += 1;
-    }
-  }
-  return counts;
-}
-
-function matchesFilter(item: DownloadItem, pkg: PackageEntry, filter: DownloadSidebarFilter, postProcessing = false): boolean {
-  return filter === "all" || classifyDownloadItem(item, pkg, postProcessing) === filter;
-}
-
-function matchesProvider(item: DownloadItem, providerFilter: string): boolean {
-  return providerFilter === "all" || item.provider === providerFilter;
-}
-
 function paginationLabel(visible: number, total: number): string {
   if (visible === 0 || total === 0) return "0 von 0";
   return `1–${visible} von ${total}`;
@@ -274,56 +273,155 @@ function paginationLabel(visible: number, total: number): string {
 
 export function buildDownloadLogicalRows(model: Pick<DownloadsViewModelCore, "displayMode" | "packageRows" | "fileRows">): DownloadLogicalRow[] {
   if (model.displayMode === "files") {
-    return model.fileRows.map((item) => ({ type: "item", id: item.id, packageId: item.packageId, item, height: DOWNLOAD_FILE_ROW_HEIGHT }));
+    const rows = new Array<DownloadLogicalRow>(model.fileRows.length);
+    for (let i = 0; i < model.fileRows.length; i += 1) {
+      const item = model.fileRows[i];
+      rows[i] = { type: "item", id: item.id, packageId: item.packageId, item, height: DOWNLOAD_FILE_ROW_HEIGHT };
+    }
+    return rows;
   }
-  return model.packageRows.flatMap((row): DownloadLogicalRow[] => {
-    const packageRow: DownloadLogicalRow = { type: "package", id: row.package.id, packageId: row.package.id, packageRow: row, height: DOWNLOAD_PACKAGE_ROW_HEIGHT };
-    if (row.collapsed) return [packageRow];
-    return [packageRow, ...row.items.map((item): DownloadLogicalRow => ({ type: "item", id: item.id, packageId: item.packageId, item, height: DOWNLOAD_FILE_ROW_HEIGHT }))];
-  });
+  const rows: DownloadLogicalRow[] = [];
+  for (let pIdx = 0; pIdx < model.packageRows.length; pIdx += 1) {
+    const row = model.packageRows[pIdx];
+    rows.push({ type: "package", id: row.package.id, packageId: row.package.id, packageRow: row, height: DOWNLOAD_PACKAGE_ROW_HEIGHT });
+    if (!row.collapsed) {
+      for (let iIdx = 0; iIdx < row.items.length; iIdx += 1) {
+        const item = row.items[iIdx];
+        rows.push({ type: "item", id: item.id, packageId: item.packageId, item, height: DOWNLOAD_FILE_ROW_HEIGHT });
+      }
+    }
+  }
+  return rows;
 }
 
 export function buildDownloadsViewModel(input: DownloadsModelInput): DownloadsViewModelCore {
-  const allPackages = input.packageOrder
-    .map((id) => input.packages[id])
-    .filter((entry): entry is PackageEntry => Boolean(entry));
-  const allItems = allPackages.flatMap((entry) => getPackageItems(entry, input.items));
-  const eligibleItems = allPackages.flatMap((entry) => getVisiblePackageItems(entry, getPackageItems(entry, input.items), input.hideExtractedItems));
-  const eligiblePackageCount = new Set(eligibleItems.map((item) => item.packageId)).size;
-  const counts = buildDownloadLifecycleCounts(allPackages, input.items, input.hideExtractedItems);
+  const counts: DownloadFilterCounts = { all: 0, active: 0, queued: 0, paused: 0, completed: 0, failed: 0 };
   const providerMap = new Map<string, string>();
-  for (const entry of eligibleItems) {
-    if (entry.provider) providerMap.set(entry.provider, entry.providerLabel?.trim() || entry.provider);
-  }
-  const providerFilter = input.providerFilter === "all" || providerMap.has(input.providerFilter) ? input.providerFilter : "all";
+  const eligibleItems: DownloadItem[] = [];
+  const eligibleHosters = new Set<string>();
+  let eligiblePackageCount = 0;
+  let totalAllItems = 0;
+  let pendingItemCount = 0;
+  let totalBytes = 0;
+  let totalUnknownItems = 0;
+  let remainingBytes = 0;
+  let remainingUnknownItems = 0;
 
   const query = input.query.trim().toLocaleLowerCase("de-DE");
+  const hasQuery = query !== "";
   const collapsed = new Set(input.collapsedPackageIds);
   const selectedIds = new Set(input.selectedIds);
-  const packageRows = allPackages.flatMap((entry): DownloadPackageRow[] => {
-    const allPackageItems = getPackageItems(entry, input.items);
-    const postProcessing = isPostProcessingExtractedPackage(entry, allPackageItems);
-    const items = getVisiblePackageItems(entry, allPackageItems, input.hideExtractedItems);
-    const packageMatchesQuery = query === "" || matchesQuery(entry.name, query) || matchesQuery(entry.status, query);
-    const matchingItems = items.filter((item) => {
-      const itemMatchesQuery = query === ""
-        || matchesQuery(item.fileName, query)
-        || matchesQuery(item.targetPath, query)
-        || matchesQuery(item.providerLabel, query)
-        || matchesQuery(item.providerAccountLabel, query)
-        || matchesQuery(item.fullStatus, query)
-        || matchesQuery(item.lastError, query);
-      return matchesFilter(item, entry, input.filter, postProcessing) && matchesProvider(item, providerFilter) && (packageMatchesQuery || itemMatchesQuery);
-    });
-    if (matchingItems.length === 0) return [];
-    const visibleItems = packageMatchesQuery && query !== ""
-      ? items.filter((item) => matchesFilter(item, entry, input.filter, postProcessing) && matchesProvider(item, providerFilter))
-      : matchingItems;
-    return [{ package: entry, items: visibleItems, allItems: allPackageItems, collapsed: collapsed.has(entry.id) }];
-  });
+  const requestedProvider = input.providerFilter;
+
+  const preparedPackages: Array<{
+    entry: PackageEntry;
+    allItems: DownloadItem[];
+    visibleSourceItems: DownloadItem[];
+    postProcessing: boolean;
+  }> = [];
+
+  for (let pIdx = 0; pIdx < input.packageOrder.length; pIdx += 1) {
+    const entry = input.packages[input.packageOrder[pIdx]];
+    if (!entry) continue;
+    const allPackageItems: DownloadItem[] = [];
+    let allItemsExtracted = true;
+    const hasPostProcessLabel = Boolean(entry.postProcessLabel?.trim());
+    for (let iIdx = 0; iIdx < entry.itemIds.length; iIdx += 1) {
+      const item = input.items[entry.itemIds[iIdx]];
+      if (!item) continue;
+      allPackageItems.push(item);
+      if (allItemsExtracted && !isExtracted(item)) {
+        allItemsExtracted = false;
+      }
+    }
+    const itemLen = allPackageItems.length;
+    totalAllItems += itemLen;
+    if (itemLen === 0) continue;
+
+    const postProcessing = hasPostProcessLabel && allItemsExtracted;
+    const hideExtracted = input.hideExtractedItems && !postProcessing;
+    const visibleSourceItems: DownloadItem[] = hideExtracted ? [] : allPackageItems;
+    let packageHasEligible = false;
+
+    for (let iIdx = 0; iIdx < itemLen; iIdx += 1) {
+      const item = allPackageItems[iIdx];
+      if (hideExtracted && isExtracted(item)) continue;
+      if (hideExtracted) visibleSourceItems.push(item);
+      packageHasEligible = true;
+      eligibleItems.push(item);
+      counts.all += 1;
+      const category = classifyDownloadItem(item, entry, postProcessing);
+      if (category !== "all") counts[category] += 1;
+      if (item.provider) {
+        const label = item.providerLabel?.trim() || item.provider;
+        providerMap.set(item.provider, label);
+      }
+      const hoster = extractHoster(item.url);
+      if (hoster) eligibleHosters.add(hoster);
+      const knownTotal = Boolean(item.totalBytes && item.totalBytes > 0);
+      if (knownTotal) {
+        totalBytes += item.totalBytes as number;
+      } else {
+        totalBytes += Math.max(0, item.downloadedBytes || 0);
+        totalUnknownItems += 1;
+      }
+      if (isPendingDownloadItem(item)) {
+        pendingItemCount += 1;
+        if (knownTotal) {
+          remainingBytes += Math.max(0, (item.totalBytes as number) - Math.max(0, item.downloadedBytes));
+        } else {
+          remainingUnknownItems += 1;
+        }
+      }
+    }
+
+    if (packageHasEligible) {
+      eligiblePackageCount += 1;
+      preparedPackages.push({ entry, allItems: allPackageItems, visibleSourceItems, postProcessing });
+    }
+  }
+
+  const providerFilter = requestedProvider === "all" || providerMap.has(requestedProvider) ? requestedProvider : "all";
+  const packageRows: DownloadPackageRow[] = [];
+  const allMatchingFileRows: DownloadItem[] = [];
+  const filter = input.filter;
+  const isAllFilter = filter === "all";
+  const isAllProvider = providerFilter === "all";
+
+  for (let pIdx = 0; pIdx < preparedPackages.length; pIdx += 1) {
+    const { entry, allItems, visibleSourceItems, postProcessing } = preparedPackages[pIdx];
+    const packageMatchesQuery = !hasQuery || matchesQuery(entry.name, query) || matchesQuery(entry.status, query);
+    let visibleItems: DownloadItem[];
+    if (isAllFilter && isAllProvider && !hasQuery) {
+      visibleItems = visibleSourceItems;
+    } else {
+      visibleItems = [];
+      for (let iIdx = 0; iIdx < visibleSourceItems.length; iIdx += 1) {
+        const item = visibleSourceItems[iIdx];
+        if (!isAllFilter && classifyDownloadItem(item, entry, postProcessing) !== filter) continue;
+        if (!isAllProvider && item.provider !== providerFilter) continue;
+        if (hasQuery && !packageMatchesQuery) {
+          const itemMatches = matchesQuery(item.fileName, query)
+            || matchesQuery(item.targetPath, query)
+            || matchesQuery(item.providerLabel, query)
+            || matchesQuery(item.providerAccountLabel, query)
+            || matchesQuery(item.fullStatus, query)
+            || matchesQuery(item.lastError, query);
+          if (!itemMatches) continue;
+        }
+        visibleItems.push(item);
+      }
+    }
+    if (visibleItems.length === 0) continue;
+    packageRows.push({ package: entry, items: visibleItems, allItems, collapsed: collapsed.has(entry.id) });
+    if (input.displayMode === "files") {
+      for (let iIdx = 0; iIdx < visibleItems.length; iIdx += 1) {
+        allMatchingFileRows.push(visibleItems[iIdx]);
+      }
+    }
+  }
 
   const totalPackageRows = packageRows.length;
-  const allMatchingFileRows = packageRows.flatMap((row) => row.items);
   const fileRows = input.displayMode === "files" ? allMatchingFileRows : [];
   const displayedPackages = input.displayMode === "packages" ? packageRows : [];
   const logicalRows = buildDownloadLogicalRows({
@@ -331,18 +429,30 @@ export function buildDownloadsViewModel(input: DownloadsModelInput): DownloadsVi
     packageRows: displayedPackages,
     fileRows
   });
-  const visibleItemIds = logicalRows.filter((row): row is Extract<DownloadLogicalRow, { type: "item" }> => row.type === "item").map((row) => row.item.id);
-  const visibleRowIds = logicalRows.map((row) => row.id);
-  const visibleRowSet = new Set(visibleRowIds);
-  const actionableSelectedIds = [...selectedIds].filter((id) => visibleRowSet.has(id));
-  const visiblePackageSet = new Set(displayedPackages.map((row) => row.package.id));
+  const visibleItemIds: string[] = [];
+  const visibleRowIds = new Array<string>(logicalRows.length);
+  const visibleRowSet = new Set<string>();
+  for (let rIdx = 0; rIdx < logicalRows.length; rIdx += 1) {
+    const row = logicalRows[rIdx];
+    visibleRowIds[rIdx] = row.id;
+    visibleRowSet.add(row.id);
+    if (row.type === "item") visibleItemIds.push(row.item.id);
+  }
+  const actionableSelectedIds: string[] = [];
+  for (const id of selectedIds) {
+    if (visibleRowSet.has(id)) actionableSelectedIds.push(id);
+  }
+  const visiblePackageSet = new Set<string>();
+  for (let pIdx = 0; pIdx < displayedPackages.length; pIdx += 1) {
+    visiblePackageSet.add(displayedPackages[pIdx].package.id);
+  }
   const actionableSelectedPackageIds = actionableSelectedIds.filter((id) => visiblePackageSet.has(id));
   const mainRowCount = input.displayMode === "files" ? fileRows.length : displayedPackages.length;
   const totalMainRowCount = input.displayMode === "files"
     ? fileRows.length
     : totalPackageRows;
 
-  const sourceEmpty = allItems.length === 0;
+  const sourceEmpty = totalAllItems === 0;
   const presentationEmpty = eligibleItems.length === 0;
 
   return {
@@ -354,6 +464,14 @@ export function buildDownloadsViewModel(input: DownloadsModelInput): DownloadsVi
     counts,
     eligibleItems,
     eligiblePackageCount,
+    queueMetrics: {
+      packageCount: eligiblePackageCount,
+      pendingItemCount,
+      total: { bytes: totalBytes, unknownItems: totalUnknownItems },
+      remaining: { bytes: remainingBytes, unknownItems: remainingUnknownItems },
+      hosterCount: eligibleHosters.size
+    },
+    logicalRows,
     packageRows: displayedPackages,
     fileRows,
     visibleItemIds,
