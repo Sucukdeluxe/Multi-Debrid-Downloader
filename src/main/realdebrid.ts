@@ -14,12 +14,35 @@ export interface UnrestrictedLink {
   sourceAccountLabel?: string;
 }
 
-function shouldRetryStatus(status: number): boolean {
+const NON_RETRYABLE_API_ERRORS = new Set([
+  "fair_usage_limit",
+  "bandwidth_limit",
+  "bandwidth_exceeded",
+  "traffic_exhausted",
+  "file_unavailable",
+  "invalid_link",
+  "bad_link",
+  "unsupported_hoster",
+  "hoster_unsupported",
+  "hoster_not_supported",
+  "hoster_unavailable",
+  "hoster_maintenance",
+  "hoster_temporarily_unavailable"
+]);
+
+function shouldRetryStatus(status: number, apiError = ""): boolean {
+  if (status === 509) {
+    return false;
+  }
+  if (apiError && NON_RETRYABLE_API_ERRORS.has(apiError.toLowerCase())) {
+    return false;
+  }
   return status === 429 || status >= 500;
 }
 
 function retryDelay(attempt: number): number {
-  return Math.min(5000, 400 * 2 ** attempt);
+  const base = Math.min(5000, 400 * 2 ** attempt);
+  return Math.floor(base * (0.75 + Math.random() * 0.5));
 }
 
 function parseRetryAfterMs(value: string | null): number {
@@ -46,7 +69,10 @@ function retryDelayForResponse(response: Response, attempt: number): number {
     return retryDelay(attempt);
   }
   const fromHeader = parseRetryAfterMs(response.headers.get("retry-after"));
-  return fromHeader > 0 ? fromHeader : retryDelay(attempt);
+  if (fromHeader > 0) {
+    return fromHeader + Math.floor(Math.random() * Math.min(1000, Math.max(100, Math.floor(fromHeader * 0.15))));
+  }
+  return retryDelay(attempt);
 }
 
 function readHttpStatusFromErrorText(text: string): number {
@@ -56,6 +82,9 @@ function readHttpStatusFromErrorText(text: string): number {
 
 function isRetryableErrorText(text: string): boolean {
   const status = readHttpStatusFromErrorText(text);
+  if (status === 509) {
+    return false;
+  }
   if (status === 429 || status >= 500) {
     return true;
   }
@@ -176,7 +205,7 @@ export class RealDebridClient {
         const contentType = String(response.headers.get("content-type") || "");
         if (!response.ok) {
           const parsed = parseErrorBody(response.status, text, contentType);
-          if (shouldRetryStatus(response.status) && attempt < REQUEST_RETRIES) {
+          if (shouldRetryStatus(response.status, parsed.apiError) && attempt < REQUEST_RETRIES) {
             await sleepWithSignal(retryDelayForResponse(response, attempt), signal);
             continue;
           }
@@ -219,6 +248,9 @@ export class RealDebridClient {
         lastError = error;
         const lastErrorText = compactErrorText(error);
         if (signal?.aborted || (/aborted/i.test(lastErrorText) && !/timeout/i.test(lastErrorText))) {
+          break;
+        }
+        if (error instanceof RealDebridApiError && !shouldRetryStatus(error.status, error.apiError)) {
           break;
         }
         if (attempt >= REQUEST_RETRIES || !isRetryableErrorText(lastErrorText)) {

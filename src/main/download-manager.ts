@@ -50,7 +50,7 @@ import {
 } from "../shared/provider-daily-limits";
 import { REQUEST_RETRIES, SAMPLE_VIDEO_EXTENSIONS, SPEED_WINDOW_SECONDS, WRITE_BUFFER_SIZE, WRITE_FLUSH_TIMEOUT_MS, ALLOCATION_UNIT_SIZE, STREAM_HIGH_WATER_MARK, DISK_BUSY_THRESHOLD_MS, DISK_BUSY_STATUS_THRESHOLD_MS } from "./constants";
 import { parseCollectorInput } from "./link-parser";
-import { choosePackageCandidate } from "./package-spread";
+import { chooseFocusedPackageCandidate, choosePackageCandidate, type PackageFocusCandidate } from "./package-spread";
 import { RealDebridDownloadBackoffError, RealDebridRepresentationChangedError, getRealDebridDownloadRetryDelay, shouldRelinkAfterRepresentationChange } from "./download-server-backoff";
 import { getProcessingBudget } from "./processing-budget";
 
@@ -72,7 +72,7 @@ import { cleanupCancelledPackageArtifactsAsync, removeDownloadLinkArtifacts, rem
 import { planDownloadCompletion, reconcileFinalizedSize, validateDownloadedFileCompletion } from "./download-completion";
 import { downloadWithProxySegments, type ProxyFallbackReason } from "./proxy-segmented-download";
 import { formatSpeed, speedLimitBytesPerSecond } from "../shared/speed-format";
-import { AllDebridWebUnrestrictor, BestDebridWebUnrestrictor, DebridService, MegaWebUnrestrictor, RealDebridWebUnrestrictor, checkDdownloadOnline, checkOneFichierLinks, checkRapidgatorOnline, fetchAllDebridHostInfo, filenameFromDdownloadUrlPath, getAvailableDebridLinkApiKeys, getAvailableMegaDebridAccounts, getAvailableRealDebridAccounts, getMegaDebridAccountCooldownState, getMegaDebridInFlightCountForMode, getRealDebridAccountAttemptTimeoutMs, isDdownloadLink, isOneFichierLink, isRealDebridAccountBlockedForStart, pruneExpiredDebridLinkRuntimeState, pruneExpiredMegaDebridRuntimeState, pruneExpiredRealDebridRuntimeState, releaseRealDebridAccountCooldown, REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS, REAL_DEBRID_FAIR_USAGE_PACING_MAX_WAIT_MS, REAL_DEBRID_FAIR_USAGE_RETRY_MS, type DdownloadCheckResult, type OneFichierCheckResult } from "./debrid";
+import { AllDebridWebUnrestrictor, BestDebridWebUnrestrictor, DebridService, MegaWebUnrestrictor, RealDebridWebUnrestrictor, checkDdownloadOnline, checkOneFichierLinks, checkRapidgatorOnline, fetchAllDebridHostInfo, filenameFromDdownloadUrlPath, getAvailableDebridLinkApiKeys, getAvailableMegaDebridAccounts, getAvailableRealDebridAccounts, getMegaDebridAccountCooldownState, getMegaDebridInFlightCountForMode, getRealDebridAccountAttemptTimeoutMs, getRealDebridPoolLimitStatus, isDdownloadLink, isOneFichierLink, isRealDebridAccountBlockedForStart, pruneExpiredDebridLinkRuntimeState, pruneExpiredMegaDebridRuntimeState, pruneExpiredRealDebridRuntimeState, releaseRealDebridAccountCooldown, REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS, REAL_DEBRID_FAIR_USAGE_PACING_MAX_WAIT_MS, REAL_DEBRID_FAIR_USAGE_RETRY_MS, type DdownloadCheckResult, type OneFichierCheckResult } from "./debrid";
 import { cleanupArchives, clearExtractResumeState, collectArchiveCleanupTargets, detectArchiveSignature, extractionActivityLabel, extractPackageArchives, findArchiveCandidates, findNestedArchiveCandidates, hasAnyFilesRecursive, isAuxiliaryArchivePath, removeEmptyDirectoryTree, resetExtractorCachesForPasswordChange, type ExtractArchiveFailureInfo, type ExtractProgressUpdate } from "./extractor";
 import { canonicalizeArchiveStem, isMultipartSeparatorDriftOnly, planRarVolumeAliases } from "./archive-volume-names";
 import { filesHaveEqualContent, validateFileAgainstManifest } from "./integrity";
@@ -141,6 +141,7 @@ type ActiveTask = {
   blockedOnDiskWrite?: boolean;
   blockedOnDiskSince?: number;
   blockedOnThrottleUntil?: number;
+  waitingOnOriginBackoff?: boolean;
   phase?: "validating" | "downloading" | "integrity_check";
   phaseStartedAt?: number;
   phaseDeadlineAt?: number;
@@ -176,7 +177,7 @@ type HybridFailedArchiveState = {
   updatedAt: number;
 };
 
-const DEFAULT_DOWNLOAD_STALL_TIMEOUT_MS = 10000;
+const DEFAULT_DOWNLOAD_STALL_TIMEOUT_MS = 25000;
 
 const GLOBAL_SPEED_LIMIT_BURST_MS = 100;
 
@@ -861,12 +862,24 @@ function isPermanentLinkError(errorText: string): boolean {
 export function isProviderUnrestrictFailure(errorText: string): boolean {
   const text = String(errorText || "").toLowerCase();
   return text.includes("unrestrict") || text.includes("debrid-link") || text.includes("debrid_link_")
+    || text.includes("real-debrid") || text.includes("realdebrid")
     || text.includes("mega-web") || text.includes("mega-debrid")
     || text.includes("bestdebrid") || text.includes("alldebrid") || text.includes("deepbrid") || text.includes("kein debrid")
     || text.includes("session-cookie") || text.includes("session cookie") || text.includes("session blockiert")
     || text.includes("session expired") || text.includes("invalid session")
     || text.includes("login ungültig") || text.includes("login liefert")
     || text.includes("login required") || text.includes("login failed");
+}
+
+function isProviderDailyLimitError(errorText: string): boolean {
+  const text = String(errorText || "").toLowerCase();
+  return /tageslimit.*erreicht|daily[ _-]?limit|alle aktiven accounts deaktiviert, im cooldown oder ausgesch/i.test(text);
+}
+
+function msUntilNextLocalMidnight(now = nowMs()): number {
+  const next = new Date(now);
+  next.setHours(24, 0, 5, 0);
+  return Math.max(60_000, next.getTime() - now);
 }
 
 function parseDebridLinkCooldownRetry(errorText: string): { delayMs: number; detail: string } | null {
@@ -2101,18 +2114,65 @@ export class DownloadManager extends EventEmitter {
   private statisticsActivityWasActive = false;
 
   private settingsSnapshotCache: ReturnType<typeof createRendererState> | null = null;
-  private settingsSnapshotCacheAt = 0;
+  private settingsSnapshotVersion = 0;
+  private settingsSnapshotCacheVersion = -1;
+  private settingsSnapshotBuiltAt = 0;
+  private settingsUsageDirty = false;
   private invalidateSettingsSnapshotCache(): void {
+    this.settingsSnapshotVersion += 1;
     this.settingsSnapshotCache = null;
-    this.settingsSnapshotCacheAt = 0;
+    this.settingsSnapshotCacheVersion = -1;
+    this.settingsSnapshotBuiltAt = 0;
+    this.settingsUsageDirty = false;
+    this.cachedRealDebridAccountKey = "";
   }
 
   private lastEmittedItemHashes = new Map<string, string>();
   private lastEmittedPackageHashes = new Map<string, string>();
+  private lastEmittedItemVersions = new Map<string, {
+    updatedAt: number;
+    status: string;
+    progressPercent: number;
+    speedBps: number;
+    downloadedBytes: number;
+    totalBytes: number | null;
+    retries: number;
+    fullStatus: string;
+    fileName: string;
+    providerLabel: string;
+    provider: string;
+    onlineStatus: string;
+    lastError: string;
+  }>();
+  private lastEmittedPackageVersions = new Map<string, {
+    updatedAt: number;
+    status: string;
+    name: string;
+    enabled: boolean;
+    cancelled: boolean;
+    priority: string;
+    itemCount: number;
+    postProcessLabel: string;
+    audioStripAt: number;
+  }>();
+  private dirtyItemIds = new Set<string>();
+  private dirtyPackageIds = new Set<string>();
+  private lastEmittedActiveItemIds = new Set<string>();
+  private lastDeltaSweepAt = 0;
+  private lastEmittedItemCount = -1;
+  private lastEmittedPackageCount = -1;
+  private cachedUsageDayKey = "";
+  private cachedUsageDayNextMidnightMs = 0;
+  private cachedRealDebridAccountKey = "";
+  private cachedRealDebridAccountIds = new Set<string>();
+  private schedulerWakeResolve: (() => void) | null = null;
+  private lastSchedulerBlockedWakeAt = 0;
+  private hadRealDebridFairUseOrCooldown = false;
+  private lastRealDebridRecoveryReleaseAt = 0;
   private snapshotRevision = 0;
   private firstEmitDone = false;
   private lastFullEmitAt = 0;
-  private static readonly FULL_RESYNC_INTERVAL_MS = 30000;
+  private static readonly FULL_RESYNC_INTERVAL_MS = 180000;
 
   private lastPersistAt = 0;
   private lastSettingsPersistAt = 0;
@@ -2767,6 +2827,7 @@ export class DownloadManager extends EventEmitter {
       logger.info(`Settings-Update: ${released} ${label} wegen geänderter Provider-Einstellungen freigegeben`);
       this.persistSoon();
       if (this.session.running) {
+        this.notifyScheduler();
         void this.ensureScheduler().catch((error) => logger.error(`Scheduler nach Account-Update fehlgeschlagen: ${compactErrorText(error)}`));
       }
     }
@@ -2913,95 +2974,184 @@ export class DownloadManager extends EventEmitter {
     this.emitState();
   }
 
-  private buildItemHash(item: DownloadItem): string {
-    return `${item.updatedAt}|${item.status}|${item.progressPercent}|${item.speedBps}|${item.downloadedBytes}|${item.totalBytes}|${item.retries}|${item.fullStatus || ""}|${item.fileName}|${item.providerLabel || ""}|${item.provider || ""}|${item.onlineStatus || ""}|${item.lastError || ""}`;
+  private markItemDirty(itemId: string, packageId?: string): void {
+    this.dirtyItemIds.add(itemId);
+    if (packageId) {
+      this.dirtyPackageIds.add(packageId);
+    }
   }
 
-  private buildPackageHash(pkg: PackageEntry): string {
-    return `${pkg.updatedAt}|${pkg.status}|${pkg.name}|${pkg.enabled ? 1 : 0}|${pkg.cancelled ? 1 : 0}|${pkg.priority || ""}|${pkg.itemIds.length}|${pkg.postProcessLabel || ""}|${pkg.audioStripSummary?.at || 0}`;
+  private markPackageDirty(packageId: string): void {
+    this.dirtyPackageIds.add(packageId);
   }
 
-  public getSnapshotForEmit(forceFull = false): UiSnapshot {
-    const base = this.getSnapshot();
-    const now = nowMs();
-    const needsFullResync = !this.firstEmitDone || forceFull
-      || (now - this.lastFullEmitAt) > DownloadManager.FULL_RESYNC_INTERVAL_MS;
+  private getCachedUsageDayKey(now = nowMs()): string {
+    if (!this.cachedUsageDayKey || now >= this.cachedUsageDayNextMidnightMs) {
+      this.cachedUsageDayKey = getProviderUsageDayKey(now);
+      const nextMidnight = new Date(now);
+      nextMidnight.setHours(24, 0, 0, 0);
+      this.cachedUsageDayNextMidnightMs = nextMidnight.getTime();
+    }
+    return this.cachedUsageDayKey;
+  }
 
-    if (needsFullResync) {
-      this.lastEmittedItemHashes.clear();
-      this.lastEmittedPackageHashes.clear();
-      for (const id in base.session.items) {
-        this.lastEmittedItemHashes.set(id, this.buildItemHash(base.session.items[id]));
+  private getCachedRealDebridAccountIds(): Set<string> {
+    const webIds = this.settings.realDebridWebAccountIds || [];
+    const key = `${this.settings.realDebridApiTokens || ""}|${webIds.join(",")}|${this.settings.token || ""}|${this.settings.realDebridUseWebLogin ? 1 : 0}`;
+    if (this.cachedRealDebridAccountKey !== key) {
+      this.cachedRealDebridAccountKey = key;
+      const accounts = getRealDebridAccounts(this.settings);
+      const ids = new Set<string>();
+      for (const account of accounts) {
+        ids.add(account.id);
       }
-      for (const id in base.session.packages) {
-        this.lastEmittedPackageHashes.set(id, this.buildPackageHash(base.session.packages[id]));
+      if (accounts.length === 0 && Boolean(this.settings.token.trim())) {
+        ids.add("rda_legacy_1");
       }
-      this.firstEmitDone = true;
-      this.lastFullEmitAt = now;
-      return { ...base, payloadKind: "full" };
+      if (accounts.length === 0 && this.settings.realDebridUseWebLogin) {
+        ids.add("rdw_legacy");
+      }
+      this.cachedRealDebridAccountIds = ids;
     }
+    return this.cachedRealDebridAccountIds;
+  }
 
-    const changedItems: Record<string, DownloadItem> = {};
-    const removedItemIds: string[] = [];
-    const seenItemIds = new Set<string>();
-    let itemChangeCount = 0;
-    for (const id in base.session.items) {
-      seenItemIds.add(id);
-      const item = base.session.items[id];
-      const newHash = this.buildItemHash(item);
-      const oldHash = this.lastEmittedItemHashes.get(id);
-      if (oldHash !== newHash) {
-        changedItems[id] = item;
-        this.lastEmittedItemHashes.set(id, newHash);
-        itemChangeCount += 1;
-      }
+  private getRendererStateSnapshot(now: number): ReturnType<typeof createRendererState> {
+    const usageRefreshNeeded = this.settingsUsageDirty && (!this.session.running || now - this.settingsSnapshotBuiltAt >= 5000);
+    if (
+      this.settingsSnapshotCache
+      && this.settingsSnapshotCacheVersion === this.settingsSnapshotVersion
+      && !usageRefreshNeeded
+    ) {
+      return this.settingsSnapshotCache;
     }
-    for (const id of this.lastEmittedItemHashes.keys()) {
-      if (!seenItemIds.has(id)) {
-        removedItemIds.push(id);
-      }
-    }
-    for (const id of removedItemIds) {
-      this.lastEmittedItemHashes.delete(id);
-    }
+    const next = createRendererState(this.settings);
+    this.settingsSnapshotCache = next;
+    this.settingsSnapshotCacheVersion = this.settingsSnapshotVersion;
+    this.settingsSnapshotBuiltAt = now;
+    this.settingsUsageDirty = false;
+    return next;
+  }
 
-    const changedPackages: Record<string, PackageEntry> = {};
-    const removedPackageIds: string[] = [];
-    const seenPackageIds = new Set<string>();
-    for (const id in base.session.packages) {
-      seenPackageIds.add(id);
-      const pkg = base.session.packages[id];
-      const newHash = this.buildPackageHash(pkg);
-      const oldHash = this.lastEmittedPackageHashes.get(id);
-      if (oldHash !== newHash) {
-        changedPackages[id] = pkg;
-        this.lastEmittedPackageHashes.set(id, newHash);
+  private collectActiveItemsForRuntime(): DownloadItem[] {
+    const paused = this.session.running && this.session.paused;
+    if (!paused && !this.reconnectActive()) {
+      const items: DownloadItem[] = [];
+      for (const itemId of this.activeTasks.keys()) {
+        const item = this.session.items[itemId];
+        if (item) items.push(item);
+      }
+      return items;
+    }
+    const items: DownloadItem[] = [];
+    for (const id in this.session.items) {
+      const item = this.session.items[id];
+      if (
+        item.status === "validating"
+        || item.status === "downloading"
+        || item.status === "paused"
+        || item.status === "reconnect_wait"
+      ) {
+        items.push(item);
       }
     }
-    for (const id of this.lastEmittedPackageHashes.keys()) {
-      if (!seenPackageIds.has(id)) {
-        removedPackageIds.push(id);
-      }
-    }
-    for (const id of removedPackageIds) {
-      this.lastEmittedPackageHashes.delete(id);
-    }
+    return items;
+  }
 
+  private snapshotItemVersion(item: DownloadItem, speedBps: number) {
     return {
-      ...base,
-      session: {
-        ...base.session,
-        items: changedItems,
-        packages: changedPackages,
-      },
-      payloadKind: "delta",
-      removedItemIds,
-      removedPackageIds,
+      updatedAt: item.updatedAt,
+      status: item.status,
+      progressPercent: item.progressPercent,
+      speedBps,
+      downloadedBytes: item.downloadedBytes,
+      totalBytes: item.totalBytes,
+      retries: item.retries,
+      fullStatus: item.fullStatus || "",
+      fileName: item.fileName,
+      providerLabel: item.providerLabel || "",
+      provider: item.provider || "",
+      onlineStatus: item.onlineStatus || "",
+      lastError: item.lastError || ""
     };
   }
 
-  public getSnapshot(): UiSnapshot {
-    const now = nowMs();
+  private isItemVersionChanged(
+    prev: {
+      updatedAt: number;
+      status: string;
+      progressPercent: number;
+      speedBps: number;
+      downloadedBytes: number;
+      totalBytes: number | null;
+      retries: number;
+      fullStatus: string;
+      fileName: string;
+      providerLabel: string;
+      provider: string;
+      onlineStatus: string;
+      lastError: string;
+    } | undefined,
+    item: DownloadItem,
+    speedBps: number
+  ): boolean {
+    if (!prev) return true;
+    return prev.updatedAt !== item.updatedAt
+      || prev.status !== item.status
+      || prev.progressPercent !== item.progressPercent
+      || prev.speedBps !== speedBps
+      || prev.downloadedBytes !== item.downloadedBytes
+      || prev.totalBytes !== item.totalBytes
+      || prev.retries !== item.retries
+      || prev.fullStatus !== (item.fullStatus || "")
+      || prev.fileName !== item.fileName
+      || prev.providerLabel !== (item.providerLabel || "")
+      || prev.provider !== (item.provider || "")
+      || prev.onlineStatus !== (item.onlineStatus || "")
+      || prev.lastError !== (item.lastError || "");
+  }
+
+  private snapshotPackageVersion(pkg: PackageEntry) {
+    return {
+      updatedAt: pkg.updatedAt,
+      status: pkg.status,
+      name: pkg.name,
+      enabled: Boolean(pkg.enabled),
+      cancelled: Boolean(pkg.cancelled),
+      priority: pkg.priority || "",
+      itemCount: pkg.itemIds.length,
+      postProcessLabel: pkg.postProcessLabel || "",
+      audioStripAt: pkg.audioStripSummary?.at || 0
+    };
+  }
+
+  private isPackageVersionChanged(
+    prev: {
+      updatedAt: number;
+      status: string;
+      name: string;
+      enabled: boolean;
+      cancelled: boolean;
+      priority: string;
+      itemCount: number;
+      postProcessLabel: string;
+      audioStripAt: number;
+    } | undefined,
+    pkg: PackageEntry
+  ): boolean {
+    if (!prev) return true;
+    return prev.updatedAt !== pkg.updatedAt
+      || prev.status !== pkg.status
+      || prev.name !== pkg.name
+      || prev.enabled !== Boolean(pkg.enabled)
+      || prev.cancelled !== Boolean(pkg.cancelled)
+      || prev.priority !== (pkg.priority || "")
+      || prev.itemCount !== pkg.itemIds.length
+      || prev.postProcessLabel !== (pkg.postProcessLabel || "")
+      || prev.audioStripAt !== (pkg.audioStripSummary?.at || 0);
+  }
+
+  private buildSnapshotHeader(now: number) {
     this.ensureProviderDailyUsageFresh(now, true);
     this.pruneSpeedEvents(now);
     const paused = this.session.running && this.session.paused;
@@ -3009,6 +3159,8 @@ export class DownloadManager extends EventEmitter {
 
     let totalItems = 0;
     let doneItems = 0;
+    let runRemainingBytes = 0;
+    let runRemainingUnknownItems = 0;
     if (this.session.running && this.runItemIds.size > 0) {
       totalItems = this.runItemIds.size;
       for (const itemId of this.runItemIds) {
@@ -3017,15 +3169,21 @@ export class DownloadManager extends EventEmitter {
           continue;
         }
         const item = this.session.items[itemId];
-        if (item && isFinishedStatus(item.status)) {
+        if (!item) continue;
+        if (isFinishedStatus(item.status)) {
           doneItems += 1;
+          continue;
+        }
+        if (item.totalBytes && item.totalBytes > 0) {
+          runRemainingBytes += Math.max(0, item.totalBytes - Math.max(0, item.downloadedBytes));
+        } else {
+          runRemainingUnknownItems += 1;
         }
       }
     } else {
-      const sessionItems = Object.values(this.session.items);
-      totalItems = sessionItems.length;
-      for (const item of sessionItems) {
-        if (isFinishedStatus(item.status)) {
+      for (const id in this.session.items) {
+        totalItems += 1;
+        if (isFinishedStatus(this.session.items[id].status)) {
           doneItems += 1;
         }
       }
@@ -3034,71 +3192,246 @@ export class DownloadManager extends EventEmitter {
     const rate = doneItems > 0 && elapsed > 0 ? doneItems / elapsed : 0;
     const remaining = totalItems - doneItems;
     const eta = remaining > 0 && rate > 0 ? remaining / rate : -1;
-    let runRemainingBytes = 0;
-    let runRemainingUnknownItems = 0;
-    if (this.session.running) {
-      for (const itemId of this.runItemIds) {
-        const item = this.session.items[itemId];
-        if (!item || isFinishedStatus(item.status)) continue;
-        if (item.totalBytes && item.totalBytes > 0) {
-          runRemainingBytes += Math.max(0, item.totalBytes - Math.max(0, item.downloadedBytes));
-        } else {
-          runRemainingUnknownItems += 1;
+    const reconnectMs = Math.max(0, this.session.reconnectUntil - now);
+    const rendererState = this.getRendererStateSnapshot(now);
+    const snapshotSummary = this.summary ? { ...this.summary } : null;
+    const packageSpeedBps = !this.session.running || paused
+      ? EMPTY_PACKAGE_SPEED_BPS
+      : (() => {
+        const out: Record<string, number> = {};
+        for (const [pid, bytes] of this.speedBytesPerPackage) {
+          out[pid] = Math.floor(bytes / SPEED_WINDOW_SECONDS);
+        }
+        return out;
+      })();
+
+    return {
+      paused,
+      speedBps,
+      eta,
+      reconnectMs,
+      rendererState,
+      snapshotSummary,
+      packageSpeedBps,
+      runRemainingBytes,
+      runRemainingUnknownItems
+    };
+  }
+
+  public getSnapshotForEmit(forceFull = false): UiSnapshot {
+    const now = nowMs();
+    const needsFullResync = !this.firstEmitDone || forceFull
+      || (now - this.lastFullEmitAt) > DownloadManager.FULL_RESYNC_INTERVAL_MS;
+
+    if (needsFullResync) {
+      const base = this.getSnapshot();
+      this.lastEmittedItemVersions.clear();
+      this.lastEmittedPackageVersions.clear();
+      this.lastEmittedActiveItemIds.clear();
+      let itemCount = 0;
+      for (const id in base.session.items) {
+        itemCount += 1;
+        const item = base.session.items[id];
+        this.lastEmittedItemVersions.set(id, this.snapshotItemVersion(item, item.speedBps));
+        if (item.status === "downloading" || item.speedBps > 0) {
+          this.lastEmittedActiveItemIds.add(id);
         }
       }
+      let packageCount = 0;
+      for (const id in base.session.packages) {
+        packageCount += 1;
+        this.lastEmittedPackageVersions.set(id, this.snapshotPackageVersion(base.session.packages[id]));
+      }
+      this.dirtyItemIds.clear();
+      this.dirtyPackageIds.clear();
+      this.lastEmittedItemCount = itemCount;
+      this.lastEmittedPackageCount = packageCount;
+      this.lastDeltaSweepAt = now;
+      this.firstEmitDone = true;
+      this.lastFullEmitAt = now;
+      return { ...base, payloadKind: "full" };
     }
 
-    const reconnectMs = Math.max(0, this.session.reconnectUntil - now);
+    const header = this.buildSnapshotHeader(now);
+    const changedItems: Record<string, DownloadItem> = {};
+    const removedItemIds: string[] = [];
+    const changedPackages: Record<string, PackageEntry> = {};
+    const removedPackageIds: string[] = [];
+    const currentItemKeysCount = Object.keys(this.session.items).length;
+    const currentPackageKeysCount = Object.keys(this.session.packages).length;
+    const needFullItemSweep = !this.session.running
+      || currentItemKeysCount !== this.lastEmittedItemCount
+      || (now - this.lastDeltaSweepAt >= 5000);
+    const needFullPackageSweep = !this.session.running
+      || currentPackageKeysCount !== this.lastEmittedPackageCount
+      || (now - this.lastDeltaSweepAt >= 5000);
 
+    const nextActiveItemIds = new Set<string>();
+    const inspectItem = (id: string): void => {
+      const item = this.session.items[id];
+      if (!item) {
+        if (this.lastEmittedItemVersions.delete(id)) {
+          removedItemIds.push(id);
+        }
+        return;
+      }
+      const liveSpeedBps = this.session.running && !header.paused && item.status === "downloading"
+        ? Math.floor((this.speedBytesPerItem.get(item.id) ?? 0) / SPEED_WINDOW_SECONDS)
+        : 0;
+      if (item.status === "downloading" || liveSpeedBps > 0) {
+        nextActiveItemIds.add(id);
+      }
+      const prev = this.lastEmittedItemVersions.get(id);
+      if (this.isItemVersionChanged(prev, item, liveSpeedBps)) {
+        changedItems[id] = item.speedBps === liveSpeedBps ? { ...item } : { ...item, speedBps: liveSpeedBps };
+        this.lastEmittedItemVersions.set(id, this.snapshotItemVersion(item, liveSpeedBps));
+      }
+    };
+
+    if (needFullItemSweep) {
+      for (const id in this.session.items) {
+        inspectItem(id);
+      }
+      if (this.lastEmittedItemVersions.size > currentItemKeysCount) {
+        for (const id of this.lastEmittedItemVersions.keys()) {
+          if (!this.session.items[id]) {
+            removedItemIds.push(id);
+          }
+        }
+        for (const id of removedItemIds) {
+          this.lastEmittedItemVersions.delete(id);
+        }
+      }
+      this.lastDeltaSweepAt = now;
+    } else {
+      const candidates = new Set<string>();
+      for (const id of this.dirtyItemIds) candidates.add(id);
+      for (const id of this.activeTasks.keys()) candidates.add(id);
+      for (const id of this.lastEmittedActiveItemIds) candidates.add(id);
+      for (const id of candidates) {
+        inspectItem(id);
+      }
+    }
+    this.dirtyItemIds.clear();
+    this.lastEmittedActiveItemIds = nextActiveItemIds;
+    this.lastEmittedItemCount = currentItemKeysCount;
+
+    const inspectPackage = (id: string): void => {
+      const pkg = this.session.packages[id];
+      if (!pkg) {
+        if (this.lastEmittedPackageVersions.delete(id)) {
+          removedPackageIds.push(id);
+        }
+        return;
+      }
+      const prev = this.lastEmittedPackageVersions.get(id);
+      if (this.isPackageVersionChanged(prev, pkg)) {
+        changedPackages[id] = {
+          ...pkg,
+          itemIds: [...pkg.itemIds],
+          ...(pkg.cleanedUrls ? { cleanedUrls: [...pkg.cleanedUrls] } : {}),
+          ...(pkg.cleanedProviders ? { cleanedProviders: [...pkg.cleanedProviders] } : {}),
+          ...(pkg.archiveOperations ? { archiveOperations: pkg.archiveOperations.map((op) => ({ ...op })) } : {}),
+          ...(pkg.remuxOperations ? { remuxOperations: pkg.remuxOperations.map((op) => ({ ...op })) } : {}),
+          ...(pkg.outputBaselineSignatures ? { outputBaselineSignatures: { ...pkg.outputBaselineSignatures } } : {})
+        };
+        this.lastEmittedPackageVersions.set(id, this.snapshotPackageVersion(pkg));
+      }
+    };
+
+    if (needFullPackageSweep) {
+      for (const id in this.session.packages) {
+        inspectPackage(id);
+      }
+      if (this.lastEmittedPackageVersions.size > currentPackageKeysCount) {
+        for (const id of this.lastEmittedPackageVersions.keys()) {
+          if (!this.session.packages[id]) {
+            removedPackageIds.push(id);
+          }
+        }
+        for (const id of removedPackageIds) {
+          this.lastEmittedPackageVersions.delete(id);
+        }
+      }
+    } else {
+      const pkgCandidates = new Set<string>(this.dirtyPackageIds);
+      for (const active of this.activeTasks.values()) pkgCandidates.add(active.packageId);
+      for (const pkgId of this.packagePostProcessTasks.keys()) pkgCandidates.add(pkgId);
+      for (const id of pkgCandidates) {
+        inspectPackage(id);
+      }
+    }
+    this.dirtyPackageIds.clear();
+    this.lastEmittedPackageCount = currentPackageKeysCount;
+
+    return {
+      snapshotRevision: ++this.snapshotRevision,
+      rotationEvents: getRecentRotationEvents(40),
+      accountRuntime: createAccountRuntimeEntries(
+        header.rendererState.accounts,
+        this.session.running ? this.collectActiveItemsForRuntime() : Object.values(this.session.items),
+        now
+      ),
+      settings: header.rendererState.settings,
+      accounts: header.rendererState.accounts,
+      session: {
+        ...this.session,
+        packageOrder: [...this.session.packageOrder],
+        items: changedItems,
+        packages: changedPackages
+      },
+      summary: header.snapshotSummary,
+      stats: this.getStats(now),
+      speedText: `Geschwindigkeit: ${formatSpeed(header.speedBps)}`,
+      etaText: header.paused || !this.session.running ? "ETA: --" : `ETA: ${formatEta(header.eta)}`,
+      canStart: (!this.session.running || header.paused) && this.hasUsableDownloadAccount(),
+      canStop: this.session.running,
+      canPause: this.session.running,
+      clipboardActive: this.settings.clipboardWatch,
+      reconnectSeconds: Math.ceil(header.reconnectMs / 1000),
+      diskWaitEvents: this.diskWaitEvents,
+      packageSpeedBps: header.packageSpeedBps,
+      runRemainingBytes: header.runRemainingBytes,
+      runRemainingUnknownItems: header.runRemainingUnknownItems,
+      payloadKind: "delta",
+      removedItemIds,
+      removedPackageIds
+    };
+  }
+
+  public getSnapshot(): UiSnapshot {
+    const now = nowMs();
+    const header = this.buildSnapshotHeader(now);
     const snapshotSession = cloneSession(this.session);
     for (const [itemId, item] of Object.entries(snapshotSession.items)) {
-      const speedBps = this.session.running && !paused && item.status === "downloading"
+      const speedBps = this.session.running && !header.paused && item.status === "downloading"
         ? Math.floor((this.speedBytesPerItem.get(item.id) ?? 0) / SPEED_WINDOW_SECONDS)
         : 0;
       if (item.speedBps !== speedBps) {
         snapshotSession.items[itemId] = { ...item, speedBps };
       }
     }
-    let rendererState: ReturnType<typeof createRendererState>;
-    if (this.settingsSnapshotCache && now - this.settingsSnapshotCacheAt < 400) {
-      rendererState = this.settingsSnapshotCache;
-    } else {
-      rendererState = createRendererState(this.settings);
-      this.settingsSnapshotCache = rendererState;
-      this.settingsSnapshotCacheAt = now;
-    }
-    const snapshotSummary = this.summary
-      ? { ...this.summary }
-      : null;
 
     return {
       snapshotRevision: ++this.snapshotRevision,
       rotationEvents: getRecentRotationEvents(40),
-      accountRuntime: createAccountRuntimeEntries(rendererState.accounts, Object.values(snapshotSession.items), now),
-      settings: rendererState.settings,
-      accounts: rendererState.accounts,
+      accountRuntime: createAccountRuntimeEntries(header.rendererState.accounts, Object.values(snapshotSession.items), now),
+      settings: header.rendererState.settings,
+      accounts: header.rendererState.accounts,
       session: snapshotSession,
-      summary: snapshotSummary,
+      summary: header.snapshotSummary,
       stats: this.getStats(now),
-      speedText: `Geschwindigkeit: ${formatSpeed(speedBps)}`,
-      etaText: paused || !this.session.running ? "ETA: --" : `ETA: ${formatEta(eta)}`,
-      canStart: (!this.session.running || paused) && this.hasUsableDownloadAccount(),
+      speedText: `Geschwindigkeit: ${formatSpeed(header.speedBps)}`,
+      etaText: header.paused || !this.session.running ? "ETA: --" : `ETA: ${formatEta(header.eta)}`,
+      canStart: (!this.session.running || header.paused) && this.hasUsableDownloadAccount(),
       canStop: this.session.running,
       canPause: this.session.running,
       clipboardActive: this.settings.clipboardWatch,
-      reconnectSeconds: Math.ceil(reconnectMs / 1000),
+      reconnectSeconds: Math.ceil(header.reconnectMs / 1000),
       diskWaitEvents: this.diskWaitEvents,
-      packageSpeedBps: !this.session.running || paused
-        ? EMPTY_PACKAGE_SPEED_BPS
-        : (() => {
-          const out: Record<string, number> = {};
-          for (const [pid, bytes] of this.speedBytesPerPackage) {
-            out[pid] = Math.floor(bytes / SPEED_WINDOW_SECONDS);
-          }
-          return out;
-        })(),
-      runRemainingBytes,
-      runRemainingUnknownItems
+      packageSpeedBps: header.packageSpeedBps,
+      runRemainingBytes: header.runRemainingBytes,
+      runRemainingUnknownItems: header.runRemainingUnknownItems
     };
   }
 
@@ -7918,7 +8251,8 @@ export class DownloadManager extends EventEmitter {
     }
 
     this.persistSoon();
-    this.emitState();
+    this.markPackageDirty(packageId);
+    this.emitState(true);
   }
 
   public skipItems(itemIds: string[]): void {
@@ -8354,6 +8688,7 @@ export class DownloadManager extends EventEmitter {
       : null;
     this.suppressStandalonePackageResults();
     this.schedulerGeneration += 1;
+    this.notifyScheduler();
     this.session.running = false;
     this.session.paused = false;
     this.session.reconnectUntil = 0;
@@ -8815,13 +9150,15 @@ export class DownloadManager extends EventEmitter {
 
     const itemCount = this.itemCount;
     const minGapMs = this.session.running
-      ? itemCount >= 1500
-        ? 3000
-        : itemCount >= 700
-          ? 2200
-          : itemCount >= 250
-            ? 1500
-            : 700
+      ? itemCount >= 5000
+        ? 15000
+        : itemCount >= 1500
+          ? 12000
+          : itemCount >= 700
+            ? 4000
+            : itemCount >= 250
+              ? 2000
+              : 800
       : 300;
     const sinceLastPersist = nowMs() - this.lastPersistAt;
     const delay = Math.max(120, minGapMs - sinceLastPersist);
@@ -8855,12 +9192,12 @@ export class DownloadManager extends EventEmitter {
     if (!this.guardBlocksSessionSave()) {
       void saveSessionAsync(this.storagePaths, this.session).catch((err) => logger.warn(`saveSessionAsync Fehler: ${compactErrorText(err)}`));
     }
-    if (now - this.lastSettingsPersistAt >= 30000) {
+    if (now - this.lastSettingsPersistAt >= 60000) {
       this.foldRuntimeIntoSettings(now);
       this.lastSettingsPersistAt = now;
       void saveSettingsAsync(this.storagePaths, this.settings).catch((err) => logger.warn(`saveSettingsAsync Fehler: ${compactErrorText(err as Error)}`));
     }
-    if (this.statisticsDirty && (this.statisticsUrgent || now - this.lastStatisticsPersistAt >= 10000)) {
+    if (this.statisticsDirty && (this.statisticsUrgent || now - this.lastStatisticsPersistAt >= 30000)) {
       this.lastStatisticsPersistAt = now;
       this.statisticsDirty = false;
       this.statisticsUrgent = false;
@@ -8894,10 +9231,10 @@ export class DownloadManager extends EventEmitter {
   }
 
   private emitState(force = false): void {
-    this.evaluateRemainingNotification();
     const now = nowMs();
     const MIN_FORCE_GAP_MS = 120;
     if (force) {
+      this.evaluateRemainingNotification();
       const sinceLastEmit = now - this.lastStateEmitAt;
       if (sinceLastEmit >= MIN_FORCE_GAP_MS) {
         if (this.stateEmitTimer) {
@@ -8915,6 +9252,7 @@ export class DownloadManager extends EventEmitter {
       this.stateEmitTimer = setTimeout(() => {
         this.stateEmitTimer = null;
         this.lastStateEmitAt = nowMs();
+        this.evaluateRemainingNotification();
         this.emit("state", this.getSnapshotForEmit());
       }, MIN_FORCE_GAP_MS - sinceLastEmit);
       return;
@@ -8926,6 +9264,7 @@ export class DownloadManager extends EventEmitter {
     this.stateEmitTimer = setTimeout(() => {
       this.stateEmitTimer = null;
       this.lastStateEmitAt = nowMs();
+      this.evaluateRemainingNotification();
       this.emit("state", this.getSnapshotForEmit());
     }, emitDelay);
   }
@@ -10168,14 +10507,23 @@ export class DownloadManager extends EventEmitter {
     const maxConcurrent = this.effectivePostProcessConcurrency();
     while (this.packagePostProcessActive < maxConcurrent && this.packagePostProcessWaiters.length > 0) {
       const order = this.session.packageOrder;
+      const waiterScore = (packageId: string): { allDone: number; prio: number; pos: number } => {
+        const pkg = this.session.packages[packageId];
+        const allDone = pkg && this.areAllPackageItemRefsFinished(pkg) ? 1 : 0;
+        const prio = pkg?.priority === "high" ? 2 : pkg?.priority === "low" ? 0 : 1;
+        const rawPos = order.indexOf(packageId);
+        return { allDone, prio, pos: rawPos === -1 ? Infinity : rawPos };
+      };
       let bestIdx = 0;
-      let bestOrder = order.indexOf(this.packagePostProcessWaiters[0].packageId);
-      if (bestOrder === -1) bestOrder = Infinity;
+      let best = waiterScore(this.packagePostProcessWaiters[0].packageId);
       for (let i = 1; i < this.packagePostProcessWaiters.length; i++) {
-        let pos = order.indexOf(this.packagePostProcessWaiters[i].packageId);
-        if (pos === -1) pos = Infinity;
-        if (pos < bestOrder) {
-          bestOrder = pos;
+        const cand = waiterScore(this.packagePostProcessWaiters[i].packageId);
+        if (
+          cand.allDone > best.allDone
+          || (cand.allDone === best.allDone && cand.prio > best.prio)
+          || (cand.allDone === best.allDone && cand.prio === best.prio && cand.pos < best.pos)
+        ) {
+          best = cand;
           bestIdx = i;
         }
       }
@@ -10526,7 +10874,7 @@ export class DownloadManager extends EventEmitter {
       if (!item) {
         continue;
       }
-      if (item.status === "completed" && !isListCleanupDoneLabel(item.fullStatus || "")) {
+      if (item.status === "completed") {
         return true;
       }
       if ((item.status === "queued" || item.status === "reconnect_wait") && (item.downloadedBytes || 0) > 0) {
@@ -10534,6 +10882,153 @@ export class DownloadManager extends EventEmitter {
       }
     }
     return false;
+  }
+
+  private getPackageProgressInfo(pkg: PackageEntry): {
+    hasPendingOrActive: boolean;
+    hasProgress: boolean;
+    hasActiveWork: boolean;
+    activeCount: number;
+    completionRatio: number;
+  } {
+    let totalCount = 0;
+    let completedCount = 0;
+    let partialCount = 0;
+    let partialRatioSum = 0;
+    let activeCount = 0;
+    let hasPendingOrActive = false;
+    for (const itemId of pkg.itemIds) {
+      const isActive = this.activeTasks.has(itemId);
+      if (isActive) {
+        activeCount += 1;
+        hasPendingOrActive = true;
+      }
+      const item = this.session.items[itemId];
+      if (!item) {
+        continue;
+      }
+      if (item.status !== "cancelled") {
+        totalCount += 1;
+      }
+      if (item.status === "completed") {
+        completedCount += 1;
+      } else {
+        if (item.status === "queued" || item.status === "reconnect_wait" || item.status === "downloading") {
+          hasPendingOrActive = true;
+        }
+        const downloaded = Math.max(0, Number(item.downloadedBytes) || 0);
+        if (downloaded > 0) {
+          partialCount += 1;
+          const total = Number(item.totalBytes) || 0;
+          partialRatioSum += total > 0 ? Math.min(0.99, downloaded / total) : 0.05;
+        }
+      }
+    }
+    return {
+      hasPendingOrActive,
+      hasProgress: completedCount > 0 || partialCount > 0,
+      hasActiveWork: activeCount > 0 || this.packagePostProcessTasks.has(pkg.id),
+      activeCount,
+      completionRatio: totalCount > 0 ? (completedCount + partialRatioSum) / totalCount : 0
+    };
+  }
+
+  private notifyScheduler(): void {
+    const resolve = this.schedulerWakeResolve;
+    if (resolve) {
+      this.schedulerWakeResolve = null;
+      resolve();
+    }
+  }
+
+  private sleepScheduler(ms: number): Promise<void> {
+    const delay = Math.max(10, Math.floor(ms));
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (this.schedulerWakeResolve === done) {
+          this.schedulerWakeResolve = null;
+        }
+        resolve();
+      };
+      const timer = setTimeout(done, delay);
+      timer.unref?.();
+      this.schedulerWakeResolve = done;
+    });
+  }
+
+  private releaseStartedPackageRealDebridParks(now = nowMs()): number {
+    if (!this.hadRealDebridFairUseOrCooldown) {
+      return 0;
+    }
+    if (now - this.lastRealDebridRecoveryReleaseAt < 15_000) {
+      return 0;
+    }
+    const rdParkPattern = /^(?:Real-Debrid: (?:Tageslimit aller Accounts erreicht|alle Accounts pausiert|Datei derzeit nicht freigegeben)|Provider-Cooldown)/i;
+    const startedPackages: Array<{ pkg: PackageEntry; prio: number; ratio: number; orderIndex: number }> = [];
+    let anyParkedAnywhere = false;
+    for (let orderIndex = 0; orderIndex < this.session.packageOrder.length; orderIndex += 1) {
+      const packageId = this.session.packageOrder[orderIndex];
+      const pkg = this.session.packages[packageId];
+      if (!pkg || pkg.cancelled || !pkg.enabled) continue;
+      if (this.runPackageIds.size > 0 && !this.runPackageIds.has(packageId)) continue;
+      const progress = this.getPackageProgressInfo(pkg);
+      let pkgHasParked = false;
+      for (const itemId of pkg.itemIds) {
+        const retryAt = this.retryAfterByItem.get(itemId) || 0;
+        if (retryAt <= now) continue;
+        const item = this.session.items[itemId];
+        if (!item || (item.status !== "queued" && item.status !== "reconnect_wait")) continue;
+        if (rdParkPattern.test(item.fullStatus || "")) {
+          anyParkedAnywhere = true;
+          pkgHasParked = true;
+          break;
+        }
+      }
+      if (pkgHasParked && progress.hasProgress) {
+        const prio = pkg.priority === "high" ? 2 : pkg.priority === "low" ? 0 : 1;
+        startedPackages.push({ pkg, prio, ratio: progress.completionRatio, orderIndex });
+      }
+    }
+    if (!anyParkedAnywhere) {
+      this.hadRealDebridFairUseOrCooldown = false;
+      return 0;
+    }
+    startedPackages.sort((a, b) => {
+      if (b.prio !== a.prio) return b.prio - a.prio;
+      if (b.ratio !== a.ratio) return b.ratio - a.ratio;
+      return a.orderIndex - b.orderIndex;
+    });
+    const maxRelease = Math.max(2, Number(this.settings.maxParallel) || 4);
+    let released = 0;
+    for (const entry of startedPackages) {
+      for (const itemId of entry.pkg.itemIds) {
+        if (released >= maxRelease) break;
+        if (this.activeTasks.has(itemId)) continue;
+        const retryAt = this.retryAfterByItem.get(itemId) || 0;
+        if (retryAt <= now) continue;
+        const item = this.session.items[itemId];
+        if (!item || (item.status !== "queued" && item.status !== "reconnect_wait")) continue;
+        if (!rdParkPattern.test(item.fullStatus || "")) continue;
+        this.retryAfterByItem.delete(itemId);
+        item.status = "queued";
+        item.fullStatus = "Wartet";
+        item.lastError = "";
+        item.updatedAt = now;
+        this.markItemDirty(item.id, entry.pkg.id);
+        released += 1;
+      }
+      if (released >= maxRelease) break;
+    }
+    if (released > 0) {
+      this.lastRealDebridRecoveryReleaseAt = now;
+      logger.info(`Real-Debrid Recovery: ${released} geparkte(s) Item(s) angefangener Pakete freigegeben`);
+      this.notifyScheduler();
+    }
+    return released;
   }
 
   private probeDownloadDiskHeadroom(now = nowMs()): void {
@@ -10585,6 +11080,7 @@ export class DownloadManager extends EventEmitter {
   private retryDiskWaitingPackages(now = nowMs(), immediate = false): void {
     if (immediate) {
       this.downloadDiskBlockedUntil = 0;
+      this.notifyScheduler();
     }
     if (!this.settings.autoExtract || this.packageDiskRetryAfterByPackage.size === 0) {
       return;
@@ -10938,7 +11434,7 @@ export class DownloadManager extends EventEmitter {
   }
 
   private ensureProviderDailyUsageFresh(now = nowMs(), persist = false): void {
-    const currentDay = getProviderUsageDayKey(now);
+    const currentDay = this.getCachedUsageDayKey(now);
     if (this.settings.providerDailyUsageDay === currentDay) {
       return;
     }
@@ -10949,6 +11445,7 @@ export class DownloadManager extends EventEmitter {
     this.settings.realDebridAccountDailyUsageBytes = {};
     this.statsCache = null;
     this.statsCacheAt = 0;
+    this.invalidateSettingsSnapshotCache();
     if (persist) {
       this.lastSettingsPersistAt = now;
       void saveSettingsAsync(this.storagePaths, this.settings).catch((err) => logger.warn(`saveSettingsAsync Fehler: ${compactErrorText(err as Error)}`));
@@ -10964,6 +11461,7 @@ export class DownloadManager extends EventEmitter {
     if (!provider) {
       return;
     }
+    const increment = Number.isFinite(byteDelta) && byteDelta > 0 ? Math.floor(byteDelta) : 0;
     const recordedAt = nowMs();
     const effectiveProvider = resolveMegaDebridProvider(this.settings, provider) || provider;
     const accountStatus = providerAccountId ? this.settings.debridAccountStatuses[providerAccountId] : undefined;
@@ -10979,38 +11477,33 @@ export class DownloadManager extends EventEmitter {
       recordedAt
     );
     this.statisticsDirty = true;
-    const nextUsage = addProviderDailyUsageBytes(this.settings, effectiveProvider, byteDelta);
-    const nextTotalUsage = addProviderTotalUsageBytes(this.settings, effectiveProvider, byteDelta);
-    this.settings.providerDailyUsageDay = nextUsage.providerDailyUsageDay;
-    this.settings.providerDailyUsageBytes = nextUsage.providerDailyUsageBytes;
-    this.settings.providerTotalUsageBytes = nextTotalUsage.providerTotalUsageBytes;
+    this.ensureProviderDailyUsageFresh(recordedAt);
+    if (increment <= 0) {
+      return;
+    }
+    const dailyMap = this.settings.providerDailyUsageBytes || (this.settings.providerDailyUsageBytes = {});
+    dailyMap[effectiveProvider] = (Number(dailyMap[effectiveProvider]) || 0) + increment;
+    const totalMap = this.settings.providerTotalUsageBytes || (this.settings.providerTotalUsageBytes = {});
+    totalMap[effectiveProvider] = (Number(totalMap[effectiveProvider]) || 0) + increment;
     if (effectiveProvider === "debridlink" && providerAccountId) {
-      const nextKeyUsage = addDebridLinkApiKeyDailyUsageBytes(this.settings, providerAccountId, byteDelta);
-      const nextKeyTotalUsage = addDebridLinkApiKeyTotalUsageBytes(this.settings, providerAccountId, byteDelta);
-      this.settings.providerDailyUsageDay = nextKeyUsage.providerDailyUsageDay;
-      this.settings.debridLinkApiKeyDailyUsageBytes = nextKeyUsage.debridLinkApiKeyDailyUsageBytes;
-      this.settings.debridLinkApiKeyTotalUsageBytes = nextKeyTotalUsage.debridLinkApiKeyTotalUsageBytes;
+      const keyDaily = this.settings.debridLinkApiKeyDailyUsageBytes || (this.settings.debridLinkApiKeyDailyUsageBytes = {});
+      keyDaily[providerAccountId] = (Number(keyDaily[providerAccountId]) || 0) + increment;
+      const keyTotal = this.settings.debridLinkApiKeyTotalUsageBytes || (this.settings.debridLinkApiKeyTotalUsageBytes = {});
+      keyTotal[providerAccountId] = (Number(keyTotal[providerAccountId]) || 0) + increment;
     }
     if ((effectiveProvider === "megadebrid-api" || effectiveProvider === "megadebrid-web") && providerAccountId) {
-      const nextAcctUsage = addMegaDebridAccountDailyUsageBytes(this.settings, providerAccountId, byteDelta);
-      const nextAcctTotalUsage = addMegaDebridAccountTotalUsageBytes(this.settings, providerAccountId, byteDelta);
-      this.settings.providerDailyUsageDay = nextAcctUsage.providerDailyUsageDay;
-      this.settings.megaDebridAccountDailyUsageBytes = nextAcctUsage.megaDebridAccountDailyUsageBytes;
-      this.settings.megaDebridAccountTotalUsageBytes = nextAcctTotalUsage.megaDebridAccountTotalUsageBytes;
+      const acctDaily = this.settings.megaDebridAccountDailyUsageBytes || (this.settings.megaDebridAccountDailyUsageBytes = {});
+      acctDaily[providerAccountId] = (Number(acctDaily[providerAccountId]) || 0) + increment;
+      const acctTotal = this.settings.megaDebridAccountTotalUsageBytes || (this.settings.megaDebridAccountTotalUsageBytes = {});
+      acctTotal[providerAccountId] = (Number(acctTotal[providerAccountId]) || 0) + increment;
     }
-    const realDebridAccounts = effectiveProvider === "realdebrid" ? getRealDebridAccounts(this.settings) : [];
-    const realDebridAccountStillConfigured = Boolean(providerAccountId) && (
-      realDebridAccounts.some((account) => account.id === providerAccountId)
-      || (realDebridAccounts.length === 0 && providerAccountId === "rda_legacy_1" && Boolean(this.settings.token.trim()))
-      || (realDebridAccounts.length === 0 && providerAccountId === "rdw_legacy" && this.settings.realDebridUseWebLogin)
-    );
-    if (effectiveProvider === "realdebrid" && providerAccountId && realDebridAccountStillConfigured) {
-      const nextAcctUsage = addRealDebridAccountDailyUsageBytes(this.settings, providerAccountId, byteDelta);
-      const nextAcctTotalUsage = addRealDebridAccountTotalUsageBytes(this.settings, providerAccountId, byteDelta);
-      this.settings.providerDailyUsageDay = nextAcctUsage.providerDailyUsageDay;
-      this.settings.realDebridAccountDailyUsageBytes = nextAcctUsage.realDebridAccountDailyUsageBytes;
-      this.settings.realDebridAccountTotalUsageBytes = nextAcctTotalUsage.realDebridAccountTotalUsageBytes;
+    if (effectiveProvider === "realdebrid" && providerAccountId && this.getCachedRealDebridAccountIds().has(providerAccountId)) {
+      const rdDaily = this.settings.realDebridAccountDailyUsageBytes || (this.settings.realDebridAccountDailyUsageBytes = {});
+      rdDaily[providerAccountId] = (Number(rdDaily[providerAccountId]) || 0) + increment;
+      const rdTotal = this.settings.realDebridAccountTotalUsageBytes || (this.settings.realDebridAccountTotalUsageBytes = {});
+      rdTotal[providerAccountId] = (Number(rdTotal[providerAccountId]) || 0) + increment;
     }
+    this.settingsUsageDirty = true;
   }
 
   private isProviderConfigured(provider: DebridProvider): boolean {
@@ -11566,12 +12059,15 @@ export class DownloadManager extends EventEmitter {
           continue;
         }
 
-        while (this.activeTasks.size < Math.max(1, this.settings.maxParallel)) {
+        const maxParallel = Math.max(1, this.settings.maxParallel);
+        let startedThisTick = 0;
+        while (this.activeTasks.size < maxParallel) {
           const next = this.findNextQueuedItem();
           if (!next) {
             break;
           }
           this.startItem(next.packageId, next.itemId);
+          startedThisTick += 1;
         }
 
         this.updateStatisticsActivity(nowMs());
@@ -11588,9 +12084,17 @@ export class DownloadManager extends EventEmitter {
           break;
         }
 
-        const maxParallel = Math.max(1, this.settings.maxParallel);
-        const schedulerSleepMs = this.activeTasks.size >= maxParallel ? 170 : 120;
-        await sleep(schedulerSleepMs);
+        const wakeNow = nowMs();
+        let schedulerSleepMs = 250;
+        if (this.activeTasks.size < maxParallel && startedThisTick === 0) {
+          const blockedWake = this.lastSchedulerBlockedWakeAt > wakeNow
+            ? this.lastSchedulerBlockedWakeAt - wakeNow
+            : 1000;
+          schedulerSleepMs = Math.max(500, Math.min(2000, blockedWake));
+        } else if (this.activeTasks.size < maxParallel) {
+          schedulerSleepMs = 120;
+        }
+        await this.sleepScheduler(schedulerSleepMs);
       }
     } finally {
       this.updateStatisticsActivity(nowMs());
@@ -11667,12 +12171,17 @@ export class DownloadManager extends EventEmitter {
     const stalledTasks: ActiveTask[] = [];
     let youngDownloadingCount = 0;
     let diskBlockedCount = 0;
+    let originBackoffCount = 0;
     for (const active of this.activeTasks.values()) {
       if (active.abortController.signal.aborted) {
         continue;
       }
       if (active.blockedOnDiskWrite) {
         diskBlockedCount += 1;
+        continue;
+      }
+      if (active.waitingOnOriginBackoff) {
+        originBackoffCount += 1;
         continue;
       }
       const item = this.session.items[active.itemId];
@@ -11686,13 +12195,13 @@ export class DownloadManager extends EventEmitter {
       }
     }
     if (stalledTasks.length === 0) {
-      if (youngDownloadingCount === 0) {
+      if (youngDownloadingCount === 0 && originBackoffCount === 0) {
         this.lastGlobalProgressAt = now;
       }
       return;
     }
 
-    logger.warn(`Globaler Download-Stall erkannt (${Math.floor((now - this.lastGlobalProgressAt) / 1000)}s ohne Fortschritt), ${stalledTasks.length} Task(s) neu starten, diskBlocked=${diskBlockedCount}`);
+    logger.warn(`Globaler Download-Stall erkannt (${Math.floor((now - this.lastGlobalProgressAt) / 1000)}s ohne Fortschritt), ${stalledTasks.length} Task(s) neu starten, diskBlocked=${diskBlockedCount}, originBackoff=${originBackoffCount}`);
     this.technicalRecoveryCount += 1;
     for (const active of stalledTasks) {
       if (active.abortController.signal.aborted) {
@@ -11763,112 +12272,195 @@ export class DownloadManager extends EventEmitter {
 
   private findNextQueuedItem(): { packageId: string; itemId: string } | null {
     const now = nowMs();
+    this.lastSchedulerBlockedWakeAt = 0;
     if (now < this.downloadDiskBlockedUntil) {
+      this.lastSchedulerBlockedWakeAt = this.downloadDiskBlockedUntil;
       return null;
     }
-    const diskPressure = this.isDownloadDiskPressureActive(now);
-    if (diskPressure) {
-      let hasActiveStartedWork = false;
-      let startedHigh: { packageId: string; itemId: string } | null = null;
-      let startedNormal: { packageId: string; itemId: string } | null = null;
-      let startedLow: { packageId: string; itemId: string } | null = null;
-      let freshHigh: { packageId: string; itemId: string } | null = null;
-      let freshNormal: { packageId: string; itemId: string } | null = null;
-      let freshLow: { packageId: string; itemId: string } | null = null;
-      for (const packageId of this.session.packageOrder) {
-        const pkg = this.session.packages[packageId];
-        if (!pkg || pkg.cancelled || !pkg.enabled) continue;
-        if (this.runPackageIds.size > 0 && !this.runPackageIds.has(packageId)) continue;
-        const pkgPrio = pkg.priority || "normal";
-        const hasPendingOrActiveItem = pkg.itemIds.some((id) => {
-          if (this.activeTasks.has(id)) return true;
-          const entry = this.session.items[id];
-          return Boolean(entry && (entry.status === "queued" || entry.status === "reconnect_wait" || entry.status === "downloading"));
-        });
-        if (!hasPendingOrActiveItem) {
-          continue;
-        }
-        const started = this.packageHasUnfinishedDiskWork(pkg);
-        if (started && (pkg.itemIds.some((id) => this.activeTasks.has(id)) || this.packagePostProcessTasks.has(packageId))) {
-          hasActiveStartedWork = true;
-        }
-        for (const itemId of pkg.itemIds) {
-          const item = this.session.items[itemId];
-          if (!item) continue;
-          const retryAfter = this.retryAfterByItem.get(itemId) || 0;
-          if (retryAfter > now) continue;
-          if (item.status !== "queued" && item.status !== "reconnect_wait") continue;
-          if (this.activeTasks.has(itemId)) continue;
-          if (this.delayPacedStartForItem(item, now)) continue;
-          if (this.shouldDelayStartForItem(item)) continue;
-          const candidate = { packageId, itemId };
-          if (started) {
-            if (pkgPrio === "high" && !startedHigh) startedHigh = candidate;
-            else if (pkgPrio === "normal" && !startedNormal) startedNormal = candidate;
-            else if (!startedLow) startedLow = candidate;
-          } else {
-            if (pkgPrio === "high" && !freshHigh) freshHigh = candidate;
-            else if (pkgPrio === "normal" && !freshNormal) freshNormal = candidate;
-            else if (!freshLow) freshLow = candidate;
-          }
-          break;
-        }
+
+    const noteWakeAt = (at: number): void => {
+      if (at > now && (this.lastSchedulerBlockedWakeAt === 0 || at < this.lastSchedulerBlockedWakeAt)) {
+        this.lastSchedulerBlockedWakeAt = at;
       }
-      const chosen = (startedHigh || startedNormal || startedLow)
-        || (hasActiveStartedWork ? null : (freshHigh || freshNormal || freshLow));
-      if (chosen) {
-        const retryAfter = this.retryAfterByItem.get(chosen.itemId) || 0;
-        if (retryAfter > 0) this.retryAfterByItem.delete(chosen.itemId);
-      }
-      return chosen;
-    }
+    };
 
-    const spread = this.settings.spreadDownloadsAcrossPackages;
-    const activeByPackage = new Map<string, number>();
-    if (spread) {
-      for (const task of this.activeTasks.values()) {
-        activeByPackage.set(task.packageId, (activeByPackage.get(task.packageId) || 0) + 1);
-      }
-    }
-    const normalCandidates: Array<{ packageId: string; itemId: string }> = [];
-    let lowCandidate: { packageId: string; itemId: string } | null = null;
-    const normalSearchDone = () => normalCandidates.length > 0
-      && (!spread || (activeByPackage.get(normalCandidates[normalCandidates.length - 1].packageId) || 0) === 0);
+    const providerOrder = this.getProviderOrder();
+    const rdPoolStatus = getRealDebridPoolLimitStatus(this.settings, now);
+    const hasRoutingRules = Object.keys(this.settings.hosterRouting || {}).length > 0;
+    const providerConfiguredCache = new Map<DebridProvider, boolean>();
+    const isProviderUsableNow = (provider: DebridProvider): boolean => {
+      const cached = providerConfiguredCache.get(provider);
+      if (cached !== undefined) return cached;
+      const usable = this.isProviderConfigured(provider);
+      providerConfiguredCache.set(provider, usable);
+      return usable;
+    };
 
-    for (const packageId of this.session.packageOrder) {
-      const pkg = this.session.packages[packageId];
-      if (!pkg || pkg.cancelled || !pkg.enabled) continue;
-      if (this.runPackageIds.size > 0 && !this.runPackageIds.has(packageId)) continue;
-      const pkgPrio = pkg.priority || "normal";
-      if (normalCandidates.length > 0 && pkgPrio === "low") continue;
-      if (pkgPrio === "normal" && normalSearchDone()) continue;
-
-      for (const itemId of pkg.itemIds) {
-        const item = this.session.items[itemId];
-        if (!item) continue;
-        const retryAfter = this.retryAfterByItem.get(itemId) || 0;
-        if (retryAfter > now) continue;
-        if (item.status !== "queued" && item.status !== "reconnect_wait") continue;
-        if (this.activeTasks.has(itemId)) continue;
-        if (this.delayPacedStartForItem(item, now)) continue;
-        if (this.shouldDelayStartForItem(item)) continue;
-
-        const candidate = { packageId, itemId };
-        if (pkgPrio === "high") {
-          if (retryAfter > 0) this.retryAfterByItem.delete(itemId);
-          return candidate;
-        }
-        if (pkgPrio === "normal") {
-          normalCandidates.push(candidate);
-        } else if (!lowCandidate) {
-          lowCandidate = candidate;
-        }
+    let defaultOrderedProvider: DebridProvider | null = null;
+    const seenProviders = new Set<DebridProvider>();
+    for (const provider of providerOrder) {
+      if (seenProviders.has(provider)) continue;
+      seenProviders.add(provider);
+      if (isProviderUsableNow(provider)) {
+        defaultOrderedProvider = provider;
         break;
       }
     }
 
-    const normalCandidate = spread ? choosePackageCandidate(normalCandidates, activeByPackage) : normalCandidates[0] || null;
-    const chosen = normalCandidate || lowCandidate;
+    const providerBlockedCache = new Map<string, { blocked: boolean; retryAt: number }>();
+    const isFallbackAvailable = (excludeProvider: DebridProvider | null, hosterKey: string): boolean => {
+      if (!this.settings.autoProviderFallback) return false;
+      for (const candidate of providerOrder) {
+        if (candidate === excludeProvider) continue;
+        if (!isProviderUsableNow(candidate)) continue;
+        if (candidate === "realdebrid" && rdPoolStatus.blocked) continue;
+        const eff = resolveMegaDebridProvider(this.settings, candidate) || candidate;
+        if (isProviderDailyLimitReached(this.settings, eff, now)) continue;
+        const key = candidate === "alldebrid" && hosterKey ? `${candidate}:${hosterKey}` : candidate;
+        if (this.getProviderCooldownRemaining(key) === 0) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const checkItemProviderBlocked = (item: DownloadItem): { blocked: boolean; retryAt: number } => {
+      let expectedProvider: DebridProvider | null = null;
+      let hosterKey = "";
+      if (item.provider) {
+        const resolved = resolveMegaDebridProvider(this.settings, item.provider);
+        if (resolved && isProviderUsableNow(resolved)) {
+          expectedProvider = resolved;
+        }
+      }
+      if (!expectedProvider && hasRoutingRules) {
+        hosterKey = extractHosterKey(item.url);
+        const routed = hosterKey ? this.settings.hosterRouting?.[hosterKey] : undefined;
+        if (routed && isProviderUsableNow(routed)) {
+          expectedProvider = routed;
+        }
+      }
+      if (!expectedProvider) {
+        expectedProvider = defaultOrderedProvider;
+      }
+      if (!expectedProvider) {
+        if (rdPoolStatus.blocked && providerOrder.includes("realdebrid")) {
+          const retryAt = now + Math.max(1000, rdPoolStatus.retryMs);
+          return { blocked: true, retryAt };
+        }
+        return { blocked: false, retryAt: 0 };
+      }
+      if (expectedProvider === "alldebrid" && !hosterKey) {
+        hosterKey = extractHosterKey(item.url);
+      }
+      const cacheKey = expectedProvider === "alldebrid" && hosterKey ? `${expectedProvider}:${hosterKey}` : expectedProvider;
+      const cached = providerBlockedCache.get(cacheKey);
+      if (cached) return cached;
+
+      let blockedUntil = 0;
+      const cooldownRem = this.getProviderCooldownRemaining(cacheKey);
+      if (cooldownRem > 0) {
+        blockedUntil = Math.max(blockedUntil, now + cooldownRem);
+      }
+      if (expectedProvider === "realdebrid" && rdPoolStatus.blocked) {
+        blockedUntil = Math.max(blockedUntil, now + Math.max(1000, rdPoolStatus.retryMs));
+      }
+      const eff = resolveMegaDebridProvider(this.settings, expectedProvider) || expectedProvider;
+      if (isProviderDailyLimitReached(this.settings, eff, now)) {
+        blockedUntil = Math.max(blockedUntil, now + msUntilNextLocalMidnight(now));
+      }
+      const result = blockedUntil > now && !isFallbackAvailable(expectedProvider, hosterKey)
+        ? { blocked: true, retryAt: blockedUntil }
+        : { blocked: false, retryAt: 0 };
+      providerBlockedCache.set(cacheKey, result);
+      return result;
+    };
+
+    const diskPressure = this.isDownloadDiskPressureActive(now);
+    const spread = this.settings.spreadDownloadsAcrossPackages;
+    const maxParallel = Math.max(1, Number(this.settings.maxParallel) || 1);
+    const maxActivePackages = diskPressure || !spread
+      ? 1
+      : (maxParallel >= 8 ? 3 : Math.min(maxParallel, 2));
+    const activePackageIds = new Set<string>();
+    for (const task of this.activeTasks.values()) {
+      activePackageIds.add(task.packageId);
+    }
+
+    let hasActiveStartedWork = false;
+    const candidates: Array<PackageFocusCandidate<{ packageId: string; itemId: string }>> = [];
+
+    for (let orderIndex = 0; orderIndex < this.session.packageOrder.length; orderIndex += 1) {
+      const packageId = this.session.packageOrder[orderIndex];
+      const pkg = this.session.packages[packageId];
+      if (!pkg || pkg.cancelled || !pkg.enabled) continue;
+      if (this.runPackageIds.size > 0 && !this.runPackageIds.has(packageId)) continue;
+
+      const progress = this.getPackageProgressInfo(pkg);
+      if (!progress.hasPendingOrActive) {
+        continue;
+      }
+      if ((progress.hasProgress || progress.activeCount > 0) && progress.hasActiveWork) {
+        hasActiveStartedWork = true;
+      }
+
+      const priorityRank = pkg.priority === "high" ? 2 : pkg.priority === "low" ? 0 : 1;
+      for (const itemId of pkg.itemIds) {
+        const item = this.session.items[itemId];
+        if (!item) continue;
+        if (item.status !== "queued" && item.status !== "reconnect_wait") continue;
+        if (this.activeTasks.has(itemId)) continue;
+        const retryAfter = this.retryAfterByItem.get(itemId) || 0;
+        if (retryAfter > now) {
+          noteWakeAt(retryAfter);
+          continue;
+        }
+        const providerBlock = checkItemProviderBlocked(item);
+        if (providerBlock.blocked) {
+          noteWakeAt(providerBlock.retryAt);
+          continue;
+        }
+        if (this.delayPacedStartForItem(item, now)) continue;
+        if (this.shouldDelayStartForItem(item)) continue;
+
+        candidates.push({
+          packageId,
+          item: { packageId, itemId },
+          priorityRank,
+          hasProgress: progress.hasProgress,
+          completionRatio: progress.completionRatio,
+          activeCount: progress.activeCount,
+          orderIndex
+        });
+        break;
+      }
+    }
+
+    let chosenCandidate: PackageFocusCandidate<{ packageId: string; itemId: string }> | null = null;
+    if (diskPressure) {
+      const startedCandidates = candidates.filter((candidate) => candidate.hasProgress || candidate.activeCount > 0);
+      if (startedCandidates.length > 0) {
+        chosenCandidate = chooseFocusedPackageCandidate(startedCandidates, {
+          spread: false,
+          maxActivePackages: 1,
+          activePackageIds
+        });
+      } else if (!hasActiveStartedWork) {
+        chosenCandidate = chooseFocusedPackageCandidate(candidates, {
+          spread: false,
+          maxActivePackages: 1,
+          activePackageIds
+        });
+      }
+    } else {
+      chosenCandidate = chooseFocusedPackageCandidate(candidates, {
+        spread,
+        maxActivePackages,
+        activePackageIds
+      });
+    }
+
+    const chosen = chosenCandidate?.item || null;
     if (chosen) {
       const retryAfter = this.retryAfterByItem.get(chosen.itemId) || 0;
       if (retryAfter > 0) this.retryAfterByItem.delete(chosen.itemId);
@@ -11956,6 +12548,7 @@ export class DownloadManager extends EventEmitter {
       resumeHardResetUsed: Boolean(active.resumeHardResetUsed)
     });
     this.retryAfterByItem.set(item.id, nowMs() + waitMs);
+    this.markItemDirty(item.id, item.packageId);
     const pkg = this.session.packages[item.packageId];
     if (pkg) this.refreshPackageStatus(pkg);
   }
@@ -12097,6 +12690,7 @@ export class DownloadManager extends EventEmitter {
     };
     this.activeTasks.set(itemId, active);
     this.notePacedStartForItem(item, nowMs());
+    this.markItemDirty(itemId, packageId);
     this.emitState();
 
     void this.processItem(active).catch((err) => {
@@ -12111,6 +12705,8 @@ export class DownloadManager extends EventEmitter {
         this.nonResumableActive = Math.max(0, this.nonResumableActive - 1);
       }
       this.activeTasks.delete(itemId);
+      this.markItemDirty(itemId, packageId);
+      this.notifyScheduler();
       this.tryFinalizePackageResult(packageId);
       this.applyPackageDoneCleanup(packageId);
       this.persistSoon();
@@ -12188,7 +12784,7 @@ export class DownloadManager extends EventEmitter {
                 provider: cooldownProvider,
                 remainingMs: cooldownMs
               });
-              const delayMs = Math.min(cooldownMs + 1000, 310000);
+              const delayMs = Math.min(cooldownMs + 1000, 2 * 60 * 60 * 1000);
               this.queueRetry(item, active, delayMs, `Provider-Cooldown (${Math.ceil(delayMs / 1000)}s)`);
               this.persistSoon();
               this.emitState();
@@ -12199,7 +12795,7 @@ export class DownloadManager extends EventEmitter {
               provider: cooldownProvider,
               remainingMs: cooldownMs
             });
-            const delayMs = Math.min(cooldownMs + 1000, 310000);
+            const delayMs = Math.min(cooldownMs + 1000, 2 * 60 * 60 * 1000);
             this.queueRetry(item, active, delayMs, `Provider-Cooldown (${Math.ceil(delayMs / 1000)}s)`);
             this.persistSoon();
             this.emitState();
@@ -12303,6 +12899,9 @@ export class DownloadManager extends EventEmitter {
         active.phaseStartedAt = prepareStartedAt;
         active.phaseDeadlineAt = Math.max(active.phaseDeadlineAt || 0, prepareStartedAt + getUnrestrictTimeoutMs());
         this.recordProviderSuccess(this.getProviderFailureKeyForItem(item, unrestricted.provider));
+        if (unrestricted.provider === "realdebrid") {
+          this.releaseStartedPackageRealDebridParks(prepareStartedAt);
+        }
         item.provider = unrestricted.provider;
         item.providerLabel = unrestricted.providerLabel;
         item.providerAccountId = unrestricted.sourceAccountId;
@@ -12538,6 +13137,8 @@ export class DownloadManager extends EventEmitter {
         this.diskLeasesByOwner.delete(item.id);
         this.recordRunOutcome(item.id, "completed");
         this.representationRelinksByItem.delete(item.id);
+        this.markItemDirty(item.id, pkg.id);
+        this.evaluateRemainingNotification();
         logger.info(`Download fertig: ${item.fileName} (${humanSize(item.downloadedBytes)}), pkg=${pkg.name}`);
         this.logPackageForItem(item, "INFO", "Download abgeschlossen", {
           downloadedBytes: item.downloadedBytes,
@@ -12705,20 +13306,45 @@ export class DownloadManager extends EventEmitter {
           if (active.stallRetries <= maxStallRetries) {
             item.retries += 1;
             if (item.downloadedBytes > 0) {
-              const targetFile = this.claimedTargetPathByItem.get(item.id) || "";
+              const targetFile = this.claimedTargetPathByItem.get(item.id) || String(item.targetPath || "").trim();
               if (await this.tryFinalizeItemFromDiskAsync(pkg, item, "Stall-Recovery", stallErrorText)) {
                 return;
               }
-              if (targetFile) {
-                try { fs.rmSync(targetFile, { force: true }); } catch {  }
+              let preservedForResume = false;
+              if (active.resumable && !active.resumeHardResetUsed && targetFile) {
+                try {
+                  const stat = await fs.promises.stat(targetFile);
+                  if (stat.size > 0) {
+                    const rewindTarget = Math.max(0, Math.min(stat.size, item.downloadedBytes) - RESUME_REWIND_BYTES);
+                    await fs.promises.truncate(targetFile, rewindTarget);
+                    const delta = rewindTarget - item.downloadedBytes;
+                    if (delta < 0) {
+                      this.session.totalDownloadedBytes = Math.max(0, this.session.totalDownloadedBytes + delta);
+                      this.sessionDownloadedBytes = Math.max(0, this.sessionDownloadedBytes + delta);
+                      this.itemContributedBytes.set(item.id, Math.max(0, (this.itemContributedBytes.get(item.id) || 0) + delta));
+                    }
+                    item.downloadedBytes = rewindTarget;
+                    item.progressPercent = item.totalBytes && item.totalBytes > 0
+                      ? Math.max(0, Math.min(99, Math.floor((rewindTarget / item.totalBytes) * 100)))
+                      : 0;
+                    preservedForResume = true;
+                  }
+                } catch {
+                  preservedForResume = false;
+                }
               }
-              this.releaseTargetPath(item.id);
-              item.downloadedBytes = 0;
-              item.progressPercent = 0;
-              item.totalBytes = null;
-              this.dropItemContribution(item.id);
+              if (!preservedForResume) {
+                if (targetFile) {
+                  try { fs.rmSync(targetFile, { force: true }); } catch {  }
+                }
+                this.releaseTargetPath(item.id);
+                item.downloadedBytes = 0;
+                item.progressPercent = 0;
+                item.totalBytes = null;
+                this.dropItemContribution(item.id);
+              }
             }
-            let stallDelayMs = retryDelayWithJitter(active.stallRetries, 200);
+            let stallDelayMs = Math.max(2000, retryDelayWithJitter(active.stallRetries, 2000));
             const providerCooldownKey = this.getProviderFailureKeyForItem(item);
             const providerCooldown = this.getProviderCooldownRemaining(providerCooldownKey);
             if (providerCooldown > stallDelayMs) {
@@ -12871,6 +13497,39 @@ export class DownloadManager extends EventEmitter {
           if (shouldFreshRetry) {
             active.freshRetryUsed = true;
             item.retries += 1;
+            const resumeTargetPath = claimedTargetPath || String(item.targetPath || "").trim();
+            let preservedForResume = false;
+            if (active.resumable && item.downloadedBytes > 0 && resumeTargetPath) {
+              try {
+                const stat = await fs.promises.stat(resumeTargetPath);
+                if (stat.size > 0) {
+                  const rewindTarget = Math.max(0, Math.min(stat.size, item.downloadedBytes) - RESUME_REWIND_BYTES);
+                  await fs.promises.truncate(resumeTargetPath, rewindTarget);
+                  const delta = rewindTarget - item.downloadedBytes;
+                  if (delta < 0) {
+                    this.session.totalDownloadedBytes = Math.max(0, this.session.totalDownloadedBytes + delta);
+                    this.sessionDownloadedBytes = Math.max(0, this.sessionDownloadedBytes + delta);
+                    this.itemContributedBytes.set(item.id, Math.max(0, (this.itemContributedBytes.get(item.id) || 0) + delta));
+                  }
+                  item.downloadedBytes = rewindTarget;
+                  item.progressPercent = item.totalBytes && item.totalBytes > 0
+                    ? Math.max(0, Math.min(99, Math.floor((rewindTarget / item.totalBytes) * 100)))
+                    : 0;
+                  preservedForResume = true;
+                }
+              } catch {
+                preservedForResume = false;
+              }
+            }
+            if (preservedForResume) {
+              const resumeDelayMs = Math.max(2000, retryDelayWithJitter(Math.max(1, (active.genericErrorRetries || 0) + 1), 2000));
+              logger.warn(`Netzwerkfehler: item=${item.fileName || item.id}, Resume nach Rewind in ${resumeDelayMs}ms, error=${errorText}, provider=${item.provider || "?"}`);
+              this.queueRetry(item, active, resumeDelayMs, `Netzwerkfehler erkannt, Resume in ${Math.ceil(resumeDelayMs / 1000)}s`);
+              item.lastError = "";
+              this.persistSoon();
+              this.emitState();
+              return;
+            }
             logger.warn(`Netzwerkfehler: item=${item.fileName || item.id}, fresh retry, error=${errorText}, provider=${item.provider || "?"}`);
             if (claimedTargetPath) {
               try {
@@ -12976,6 +13635,7 @@ export class DownloadManager extends EventEmitter {
           const megaRawError = error instanceof Error ? String(error.message || "") : String(error || "");
           const realDebridFilePark = parseRealDebridFileCooldownRetry(megaRawError);
           if (realDebridFilePark) {
+            this.hadRealDebridFairUseOrCooldown = true;
             const detail = realDebridFilePark.detail || "Real-Debrid: Datei derzeit nicht freigegeben";
             const resumeClock = new Date(nowMs() + realDebridFilePark.delayMs).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
             this.queueRetry(item, active, realDebridFilePark.delayMs + 1000, `${detail}, neuer Versuch um ${resumeClock}`);
@@ -12986,6 +13646,7 @@ export class DownloadManager extends EventEmitter {
           }
           const realDebridCooldown = parseRealDebridCooldownRetry(megaRawError);
           if (realDebridCooldown) {
+            this.hadRealDebridFairUseOrCooldown = true;
             const resumeAt = nowMs() + realDebridCooldown.delayMs;
             this.applyProviderBusyBackoff(this.getProviderFailureKeyForItem(item, "realdebrid"), realDebridCooldown.delayMs);
             if (Math.abs(resumeAt - this.realDebridCooldownLoggedUntil) > 60_000) {
@@ -13000,6 +13661,20 @@ export class DownloadManager extends EventEmitter {
               `${realDebridCooldown.detail || "Real-Debrid pausiert"}, neuer Versuch um ${resumeClock}`
             );
             item.lastError = realDebridCooldown.detail || errorText;
+            this.persistSoon();
+            this.emitState();
+            return;
+          }
+          if (isProviderDailyLimitError(megaRawError)) {
+            const failureProvider = this.getProviderFailureKeyForItem(item);
+            const delayMs = Math.min(msUntilNextLocalMidnight(nowMs()), 2 * 60 * 60 * 1000);
+            if (failureProvider === "realdebrid") {
+              this.hadRealDebridFairUseOrCooldown = true;
+            }
+            this.applyProviderBusyBackoff(failureProvider, delayMs);
+            const resumeClock = new Date(nowMs() + delayMs).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+            this.queueRetry(item, active, delayMs + 1000, `${errorText}, neuer Versuch um ${resumeClock}`);
+            item.lastError = errorText;
             this.persistSoon();
             this.emitState();
             return;
@@ -13325,6 +14000,13 @@ export class DownloadManager extends EventEmitter {
               active.lastProgressAt = nowMs();
             }
           },
+          onWaitingOnOriginBackoff: (waiting) => {
+            const wasWaiting = Boolean(active.waitingOnOriginBackoff);
+            active.waitingOnOriginBackoff = waiting;
+            if (!waiting && wasWaiting) {
+              active.lastProgressAt = nowMs();
+            }
+          },
           waitWhilePaused: async () => {
             while (this.session.paused && this.session.running && !active.abortController.signal.aborted) {
               item.status = "paused";
@@ -13378,6 +14060,7 @@ export class DownloadManager extends EventEmitter {
               : `Proxy-Download läuft (Gesamtlimit ${this.settings.proxyConnectionsPerDownload})`;
             if (nowTick - lastProxyUiEmitAt >= DOWNLOAD_LIVE_UPDATE_INTERVAL_MS || deltaBytes < 0) {
               item.updatedAt = nowTick;
+              this.markItemDirty(active.itemId, item.packageId);
               this.emitState();
               lastProxyUiEmitAt = nowTick;
             }
@@ -13437,6 +14120,21 @@ export class DownloadManager extends EventEmitter {
             relink: representationRelinks + 1
           });
           throw new RealDebridRepresentationChangedError();
+        }
+        if (
+          proxyResult.reason === "origin_http_error"
+          && typeof proxyResult.httpStatus === "number"
+          && (proxyResult.httpStatus === 429 || proxyResult.httpStatus === 503 || (item.provider === "realdebrid" && proxyResult.httpStatus >= 500))
+        ) {
+          item.downloadedBytes = 0;
+          item.progressPercent = 0;
+          item.speedBps = 0;
+          logAttemptEvent("WARN", "Proxy-Segmentdownload durch Downloadserver abgelehnt; Backoff ohne Einzel-Proxy-Fallback", {
+            attempt,
+            originHttpStatus: proxyResult.httpStatus,
+            ...(proxyResult.retryAfterMs ? { retryAfterMs: proxyResult.retryAfterMs } : {})
+          });
+          throw new RealDebridDownloadBackoffError(proxyResult.httpStatus, proxyResult.retryAfterMs ?? null);
         }
         item.status = "downloading";
         item.downloadedBytes = 0;
@@ -13885,24 +14583,75 @@ export class DownloadManager extends EventEmitter {
           active.abortController.signal.addEventListener("abort", onAbort, { once: true });
         });
 
-        const writeBuf = Buffer.allocUnsafe(WRITE_BUFFER_SIZE);
+        let activeWriteBuf = Buffer.allocUnsafe(WRITE_BUFFER_SIZE);
+        let spareWriteBuf = Buffer.allocUnsafe(WRITE_BUFFER_SIZE);
         let writeBufPos = 0;
         let lastFlushAt = nowMs();
+        let pendingWriteFlush: Promise<void> | null = null;
+        let pendingDirectTrafficBytes = 0;
+        let lastDirectTrafficFlushAt = nowMs();
+        const DIRECT_TRAFFIC_BATCH_BYTES = 256 * 1024;
+        const DIRECT_TRAFFIC_BATCH_INTERVAL_MS = 250;
+
+        const flushDirectTraffic = (force = false): void => {
+          if (pendingDirectTrafficBytes <= 0) return;
+          const nowTick = nowMs();
+          if (!force && pendingDirectTrafficBytes < DIRECT_TRAFFIC_BATCH_BYTES && nowTick - lastDirectTrafficFlushAt < DIRECT_TRAFFIC_BATCH_INTERVAL_MS) {
+            return;
+          }
+          const delta = pendingDirectTrafficBytes;
+          pendingDirectTrafficBytes = 0;
+          lastDirectTrafficFlushAt = nowTick;
+          this.recordProviderDownloadedBytes(
+            item.provider,
+            delta,
+            item.providerAccountId,
+            item.providerAccountLabel
+          );
+          this.recordSpeed(delta, item.packageId, active.itemId);
+        };
 
         const alignedFlush = async (final = false): Promise<void> => {
+          if (pendingWriteFlush) {
+            await pendingWriteFlush;
+            pendingWriteFlush = null;
+          }
           if (writeBufPos === 0) return;
           let toWrite = writeBufPos;
           if (!final && toWrite > ALLOCATION_UNIT_SIZE) {
             toWrite = toWrite - (toWrite % ALLOCATION_UNIT_SIZE);
           }
-          const slice = Buffer.from(writeBuf.subarray(0, toWrite));
-          if (!stream.write(slice)) {
+          const remainder = writeBufPos - toWrite;
+          if (remainder > 0) {
+            activeWriteBuf.copy(spareWriteBuf, 0, toWrite, writeBufPos);
+          }
+          const flushBuf = activeWriteBuf;
+          activeWriteBuf = spareWriteBuf;
+          spareWriteBuf = flushBuf;
+          writeBufPos = remainder;
+          const slice = flushBuf.subarray(0, toWrite);
+          let writeCallbackDone!: () => void;
+          let writeCallbackFail!: (err: Error) => void;
+          const writePromise = new Promise<void>((resolve, reject) => {
+            writeCallbackDone = resolve;
+            writeCallbackFail = reject;
+          });
+          writePromise.catch(() => {});
+          const ok = stream.write(slice, (err) => {
+            if (err) {
+              writeCallbackFail(err);
+            } else {
+              writeCallbackDone();
+            }
+          });
+          pendingWriteFlush = writePromise;
+          if (!ok) {
             await waitDrain();
           }
-          if (toWrite < writeBufPos) {
-            writeBuf.copy(writeBuf, 0, toWrite, writeBufPos);
+          if (final && pendingWriteFlush) {
+            await pendingWriteFlush;
+            pendingWriteFlush = null;
           }
-          writeBufPos -= toWrite;
           lastFlushAt = nowMs();
         };
 
@@ -14036,7 +14785,7 @@ export class DownloadManager extends EventEmitter {
               while (srcOffset < buffer.length) {
                 const space = WRITE_BUFFER_SIZE - writeBufPos;
                 const toCopy = Math.min(space, buffer.length - srcOffset);
-                buffer.copy(writeBuf, writeBufPos, srcOffset, srcOffset + toCopy);
+                buffer.copy(activeWriteBuf, writeBufPos, srcOffset, srcOffset + toCopy);
                 writeBufPos += toCopy;
                 srcOffset += toCopy;
                 if (writeBufPos >= Math.floor(WRITE_BUFFER_SIZE * 0.80)) {
@@ -14074,14 +14823,9 @@ export class DownloadManager extends EventEmitter {
               this.session.totalDownloadedBytes += buffer.length;
               this.sessionDownloadedBytes += buffer.length;
               this.settings.totalDownloadedAllTime += buffer.length;
-              this.recordProviderDownloadedBytes(
-                item.provider,
-                buffer.length,
-                item.providerAccountId,
-                item.providerAccountLabel
-              );
+              pendingDirectTrafficBytes += buffer.length;
+              flushDirectTraffic(false);
               this.itemContributedBytes.set(active.itemId, (this.itemContributedBytes.get(active.itemId) || 0) + buffer.length);
-              this.recordSpeed(buffer.length, item.packageId, active.itemId);
               throughputWindowBytes += buffer.length;
 
               if (completionPlan.canFinishEarly && completionPlan.expectedTotal && written >= completionPlan.expectedTotal) {
@@ -14137,6 +14881,7 @@ export class DownloadManager extends EventEmitter {
               const nowTick = nowMs();
               if (nowTick - lastUiEmitAt >= uiUpdateIntervalMs) {
                 item.updatedAt = nowTick;
+                this.markItemDirty(active.itemId, item.packageId);
                 this.emitState();
                 lastUiEmitAt = nowTick;
               }
@@ -14157,6 +14902,7 @@ export class DownloadManager extends EventEmitter {
           });
           throw error;
         } finally {
+          flushDirectTraffic(true);
           try {
             await alignedFlush(true);
           } catch (flushError) {
@@ -14197,16 +14943,6 @@ export class DownloadManager extends EventEmitter {
           }
           if (!stream.destroyed) {
             stream.destroy();
-          }
-          if (!bodyError && preAllocated) {
-            try {
-              const syncFd = await fs.promises.open(effectiveTargetPath, "r");
-              try {
-                await syncFd.datasync();
-              } finally {
-                await syncFd.close();
-              }
-            } catch {  }
           }
           if (bodyError) {
             throw bodyError;
@@ -14840,6 +15576,9 @@ export class DownloadManager extends EventEmitter {
   }
 
   private evaluateRemainingNotification(): void {
+    if (!this.settings.notifyOnRemainingBelow) {
+      return;
+    }
     const context = this.activeRunContextId ? this.runContexts.get(this.activeRunContextId) : undefined;
     if (!context || context.downloadsFinished) {
       return;
@@ -14850,9 +15589,6 @@ export class DownloadManager extends EventEmitter {
     }
     const previous = context.remainingNotification.snapshot;
     context.remainingNotification.snapshot = current;
-    if (!this.settings.notifyOnRemainingBelow) {
-      return;
-    }
     const thresholdBytes = this.settings.notifyRemainingThresholdGb * 1024 ** 3;
     const decision = evaluateRemainingThreshold(previous, current, thresholdBytes);
     if (!decision.emit) {
@@ -14922,7 +15658,8 @@ export class DownloadManager extends EventEmitter {
     return this.packagePostProcessTasks.has(packageId)
       || this.hasDeferredPostProcessPending(packageId)
       || (this.packageHybridPostProcessTasks.get(packageId)?.size || 0) > 0
-      || this.packageFileOpChain.has(packageId);
+      || this.packageFileOpChain.has(packageId)
+      || this.packageDiskRetryAfterByPackage.has(packageId);
   }
 
   private tryFinalizePackageResult(packageId: string): PackageResult | null {
@@ -16129,7 +16866,17 @@ export class DownloadManager extends EventEmitter {
           try {
             await this.chainPackageFileOp(pkg.id, async () => {
               await this.autoRenameExtractedVideoFilesImpl(pkg.extractDir, pkg, hybridShouldAbort);
-              await this.keepGermanAudioOnlyImpl(pkg.extractDir, pkg, hybridShouldAbort, hybridController.signal);
+              if (this.settings.keepGermanAudioOnly) {
+                const remuxLimit = Math.max(1, getProcessingBudget().remux.limit);
+                let releaseHybridAudioSlot: (() => void) | null = null;
+                try {
+                  releaseHybridAudioSlot = await this.deferredAudioStripLimiter.acquire(remuxLimit, hybridController.signal);
+                  await this.keepGermanAudioOnlyImpl(pkg.extractDir, pkg, hybridShouldAbort, hybridController.signal);
+                } finally {
+                  releaseHybridAudioSlot?.();
+                  this.drainPostProcessWaiters();
+                }
+              }
               await this.runHybridArtifactCleanup(pkg, hybridShouldAbort);
               await this.collectMkvFilesToLibrary(packageId, pkg, hybridShouldAbort, true);
             });
@@ -17112,8 +17859,9 @@ export class DownloadManager extends EventEmitter {
           pkg.postProcessLabel = "Tonspur-Bereinigung (Warteschlange)";
           this.emitState();
           throwIfAborted();
-          const releaseAudioSlot = await this.deferredAudioStripLimiter.acquire(remuxLimit, deferredController.signal);
+          let releaseAudioSlot: (() => void) | null = null;
           try {
+            releaseAudioSlot = await this.deferredAudioStripLimiter.acquire(remuxLimit, deferredController.signal);
             throwIfAborted();
             pkg.postProcessLabel = "Tonspur-Bereinigung";
             this.emitState();
@@ -17122,7 +17870,7 @@ export class DownloadManager extends EventEmitter {
               this.emitState();
             });
           } finally {
-            releaseAudioSlot();
+            releaseAudioSlot?.();
             this.drainPostProcessWaiters();
           }
         }

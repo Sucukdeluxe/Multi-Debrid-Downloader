@@ -117,7 +117,8 @@ import {
   StatisticsSidebarStatus,
   type StatisticsViewActions
 } from "./views/statistics/StatisticsView";
-import { buildDownloadsViewModel, formatDownloadEta, formatRemainingDownloadBytes, formatRemainingDownloadTooltip, getDownloadQueueStatusMetrics, getDownloadSpeedBps, getPackageErrorItemIds, isDownloadItemError, type DownloadDisplayMode, type DownloadSidebarFilter } from "./views/downloads/downloads-model";
+import { buildDownloadsViewModel, formatDownloadEta, formatRemainingDownloadBytes, formatRemainingDownloadTooltip, getDownloadSpeedBps, getPackageErrorItemIds, isDownloadItemError, type DownloadDisplayMode, type DownloadSidebarFilter } from "./views/downloads/downloads-model";
+import { hasRemovedDownloadItems, hasRemovedDownloadPackages } from "./views/downloads/download-order-transition";
 import { downloadColumnDefinitions, type DownloadSortColumn } from "./views/downloads/DownloadsTable";
 import { DeleteConfirmationDialog } from "./views/downloads/DeleteConfirmationDialog";
 import { beginDownloadColumnDrag, clearDownloadColumnDrag, commitDownloadColumnDrag, createDownloadColumnOrderPersistence, DOWNLOAD_COLUMN_MOVE_DURATION_MS, updateDownloadColumnDrag, type DownloadColumnDragSession, type DownloadColumnOrderPersistence } from "./views/downloads/column-drag";
@@ -578,6 +579,43 @@ function getAccountToggleTarget(account: AccountTableRow): AccountToggleTarget {
 interface RendererSettingsDraft extends RendererSettings {
   archivePasswordList: string;
   notifyUrl: string;
+}
+
+const VOLATILE_SETTINGS_USAGE_KEYS = new Set<string>([
+  "providerDailyUsageBytes",
+  "providerDailyUsageDay",
+  "providerTotalUsageBytes",
+  "debridLinkApiKeyDailyUsageBytes",
+  "debridLinkApiKeyTotalUsageBytes",
+  "realDebridApiAccountDailyUsageBytes",
+  "realDebridApiAccountTotalUsageBytes",
+  "megaDebridApiAccountDailyUsageBytes",
+  "megaDebridApiAccountTotalUsageBytes",
+  "megaDebridWebAccountDailyUsageBytes",
+  "megaDebridWebAccountTotalUsageBytes",
+  "debridAccountStatuses"
+]);
+
+function haveEditableSettingsChanged(current: RendererSettingsDraft, next: RendererSettings): boolean {
+  const currentRecord = current as unknown as Record<string, unknown>;
+  const nextRecord = next as unknown as Record<string, unknown>;
+  for (const key of Object.keys(nextRecord)) {
+    if (VOLATILE_SETTINGS_USAGE_KEYS.has(key)) {
+      continue;
+    }
+    const left = currentRecord[key];
+    const right = nextRecord[key];
+    if (left === right) {
+      continue;
+    }
+    if (typeof left === "object" && left !== null && typeof right === "object" && right !== null) {
+      if (JSON.stringify(left) === JSON.stringify(right)) {
+        continue;
+      }
+    }
+    return true;
+  }
+  return false;
 }
 
 export function createSettingsDraft(settings: RendererSettings, current?: RendererSettingsDraft): RendererSettingsDraft {
@@ -1176,7 +1214,9 @@ const historyRetentionLabels: Record<RendererSettings["historyRetentionMode"], s
 const AUTO_RENDER_PACKAGE_LIMIT = 260;
 
 export function getSnapshotRenderDelay(itemCount: number, running: boolean, activeTab: MainView): number {
-  let delay = running && activeTab === "downloads" ? 0 : itemCount >= 250 ? 0 : 100;
+  let delay = running && activeTab === "downloads"
+    ? (itemCount >= 5_000 ? 450 : 0)
+    : itemCount >= 250 ? 0 : 100;
   if (!running) delay = Math.min(delay, 200);
   if (activeTab !== "downloads") delay = Math.max(delay, 800);
   return delay;
@@ -1618,10 +1658,20 @@ interface DownloadSpeedSparklineProps {
 const DownloadSpeedSparkline = memo(function DownloadSpeedSparkline({ speedBps, speedStateRef, hidden = false }: DownloadSpeedSparklineProps): ReactElement {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const speedRef = useRef(speedBps);
+  const hiddenRef = useRef(hidden);
+  const drawRef = useRef<(() => void) | null>(null);
   speedRef.current = speedBps;
+  hiddenRef.current = hidden;
 
   useEffect(() => {
+    let lastCssW = 0;
+    let lastCssH = 0;
+    let lastDpr = 0;
+    let cachedThemeKey = "";
+    let cachedPalette = readDownloadSpeedSparklinePalette(() => "");
+
     const draw = (): void => {
+      if (hiddenRef.current || (typeof document !== "undefined" && document.visibilityState === "hidden")) return;
       const canvas = canvasRef.current;
       if (!canvas) return;
       const ctx = canvas.getContext("2d");
@@ -1630,16 +1680,27 @@ const DownloadSpeedSparkline = memo(function DownloadSpeedSparkline({ speedBps, 
       const cssW = canvas.clientWidth;
       const cssH = canvas.clientHeight;
       if (cssW <= 0 || cssH <= 0) return;
-      canvas.width = Math.round(cssW * dpr);
-      canvas.height = Math.round(cssH * dpr);
+      if (cssW !== lastCssW || cssH !== lastCssH || dpr !== lastDpr) {
+        lastCssW = cssW;
+        lastCssH = cssH;
+        lastDpr = dpr;
+        canvas.width = Math.round(cssW * dpr);
+        canvas.height = Math.round(cssH * dpr);
+      }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, cssW, cssH);
 
       const hist = speedStateRef.current.history;
       if (hist.length < 2) return;
 
-      const rootStyle = getComputedStyle(document.documentElement);
-      const palette = readDownloadSpeedSparklinePalette((property) => rootStyle.getPropertyValue(property));
+      const rootEl = document.documentElement;
+      const themeKey = `${rootEl.dataset.theme ?? ""}|${rootEl.className}`;
+      if (themeKey !== cachedThemeKey) {
+        cachedThemeKey = themeKey;
+        const rootStyle = getComputedStyle(rootEl);
+        cachedPalette = readDownloadSpeedSparklinePalette((property) => rootStyle.getPropertyValue(property));
+      }
+      const palette = cachedPalette;
 
       let maxV = 0;
       for (const v of hist) if (v > maxV) maxV = v;
@@ -1685,6 +1746,7 @@ const DownloadSpeedSparkline = memo(function DownloadSpeedSparkline({ speedBps, 
       ctx.lineJoin = "round";
       ctx.stroke();
     };
+    drawRef.current = draw;
 
     const tick = (): void => {
       const target = speedRef.current;
@@ -1693,8 +1755,17 @@ const DownloadSpeedSparkline = memo(function DownloadSpeedSparkline({ speedBps, 
     };
 
     const id = window.setInterval(tick, 750);
-    return () => window.clearInterval(id);
+    return () => {
+      drawRef.current = null;
+      window.clearInterval(id);
+    };
   }, []);
+
+  useEffect(() => {
+    if (!hidden) {
+      drawRef.current?.();
+    }
+  }, [hidden]);
 
   return (
     <div className={`speed-sparkline${hidden ? " speed-sparkline-hidden" : ""}`} aria-hidden={hidden} title="Aktuelle Download-Geschwindigkeit (geglättet)">
@@ -1999,11 +2070,13 @@ export function App(): ReactElement {
   const latestStateRef = useRef<UiSnapshot | null>(null);
   const masterSnapshotRef = useRef<UiSnapshot | null>(null);
   const snapshotRef = useRef(snapshot);
+  const settingsDraftRef = useRef(settingsDraft);
   const retrySnapshotBootstrapRef = useRef<() => void>(() => {});
   const persistedSettingsRef = useRef<RendererSettings>(emptySnapshot().settings);
   const settingsThemeChoiceRef = useRef<SettingsThemeChoice>(settingsThemeChoice);
   const persistedThemeChoiceRef = useRef<SettingsThemeChoice>(emptySnapshot().settings.themePreference);
   snapshotRef.current = snapshot;
+  settingsDraftRef.current = settingsDraft;
   settingsThemeChoiceRef.current = settingsThemeChoice;
   useEffect(() => {
     const systemTheme = window.matchMedia("(prefers-color-scheme: light)");
@@ -2050,6 +2123,7 @@ export function App(): ReactElement {
   const packageOrderStateRef = useRef(createPackageOrderState());
   const [collapsedPackages, setCollapsedPackages] = useState<Record<string, boolean>>(() => readPersistedCollapsedPackages());
   const snapshotCoordinatorRef = useRef<SnapshotBootstrapCoordinator | null>(null);
+  const removedRevisionRef = useRef(0);
   const pendingDeleteCountsRef = useRef(new Map<string, number>());
   const [downloadDisclosureRevision, setDownloadDisclosureRevision] = useState(0);
   const [downloadSearch, setDownloadSearch] = useState("");
@@ -2202,8 +2276,8 @@ export function App(): ReactElement {
     historyViewModel.selectedIds.length
   );
   const statisticsViewModel = useMemo(
-    () => buildStatisticsViewModel(snapshot, statisticsRange, runtimeNow),
-    [runtimeNow, snapshot, statisticsRange]
+    () => (tab === "statistics" ? buildStatisticsViewModel(snapshot, statisticsRange, runtimeNow) : null),
+    [runtimeNow, snapshot, statisticsRange, tab]
   );
 
   collectorPackagesRef.current = collectorPackages;
@@ -2240,10 +2314,24 @@ export function App(): ReactElement {
     return () => clearInterval(timer);
   }, [snapshot.settings.dailyStartEnabled, snapshot.settings.nextDailyStartEpochMs, snapshot.settings.scheduledStartEpochMs]);
 
+  const runtimeClockNeeded = tab === "statistics" || (tab === "settings" && settingsSubTab === "accounts");
   useEffect(() => {
+    if (tab === "history" || runtimeClockNeeded) {
+      setRuntimeNow(Date.now());
+    }
+    if (!runtimeClockNeeded) {
+      return;
+    }
     const timer = setInterval(() => setRuntimeNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, []);
+  }, [runtimeClockNeeded, tab]);
+
+  useEffect(() => {
+    if (tab === "settings" && !settingsDirtyRef.current && masterSnapshotRef.current) {
+      const latestSettings = masterSnapshotRef.current.settings;
+      setSettingsDraft((current) => createSettingsDraft(latestSettings, current));
+    }
+  }, [tab]);
 
   const showToast = useCallback((message: string, timeoutMs = 2200): void => {
     setStatusToast(message);
@@ -2473,7 +2561,7 @@ export function App(): ReactElement {
         const next = latestStateRef.current;
         const packageOrder = packageOrderStateRef.current.accept(next.session.packageOrder);
         setSnapshot(packageOrder === next.session.packageOrder ? next : { ...next, session: { ...next.session, packageOrder } });
-        if (!settingsDirtyRef.current) {
+        if (!settingsDirtyRef.current && (activeTabRef.current === "settings" || haveEditableSettingsChanged(settingsDraftRef.current, next.settings))) {
           setSettingsDraft((current) => createSettingsDraft(next.settings, current));
         }
         latestStateRef.current = null;
@@ -2532,6 +2620,7 @@ export function App(): ReactElement {
       }
     };
     unsubscribe = window.rd.onStateUpdate((wireState) => {
+      const previousMaster = masterSnapshotRef.current;
       const merged = snapshotCoordinator.push(wireState);
       if (!merged) {
         return;
@@ -2539,6 +2628,15 @@ export function App(): ReactElement {
       if (!authoritativeSnapshotApplied && snapshotCoordinator.getStatus().phase === "ready") {
         applyAuthoritativeSnapshot(merged);
         return;
+      }
+      const hasRemoved = wireState.payloadKind === "delta"
+        ? ((wireState.removedItemIds?.length ?? 0) > 0 || (wireState.removedPackageIds?.length ?? 0) > 0)
+        : Boolean(previousMaster && (
+          hasRemovedDownloadItems(previousMaster.session.items, merged.session.items)
+          || hasRemovedDownloadPackages(previousMaster.session.packageOrder, merged.session.packageOrder)
+        ));
+      if (hasRemoved) {
+        removedRevisionRef.current += 1;
       }
       applyStreamSnapshot(merged);
     });
@@ -2789,7 +2887,11 @@ export function App(): ReactElement {
     ...normalizeProviderSelectionForSettings(settingsDraft)
   }), [settingsDraft]);
 
+  const accountViewsActive = tab === "settings" || accountEditDialog !== null || keyStatsPopup !== null || accountContextMenu !== null || accountDialog !== null;
   const configuredAccounts = useMemo(() => {
+    if (!accountViewsActive) {
+      return [] as ConfiguredAccountEntry[];
+    }
     const entries: ConfiguredAccountEntry[] = [];
     for (const service of ACCOUNT_SERVICES) {
       const kind = getConfiguredAccountKind(settingsDraft, service);
@@ -2908,11 +3010,14 @@ export function App(): ReactElement {
       });
     }
     return entries;
-  }, [settingsDraft, snapshot.accounts, snapshot.settings, allDebridHostInfo, allDebridHostLoading, hasSavedAllDebridAccount, allDebridSettingsDirty]);
+  }, [accountViewsActive, settingsDraft, snapshot.accounts, snapshot.settings, allDebridHostInfo, allDebridHostLoading, hasSavedAllDebridAccount, allDebridSettingsDirty]);
 
   const configuredAccountServices = useMemo(() => new Set(configuredAccounts.map((entry) => entry.service)), [configuredAccounts]);
 
   const accountRows = useMemo(() => {
+    if (!accountViewsActive || configuredAccounts.length === 0) {
+      return [] as AccountTableRow[];
+    }
     const rows: AccountTableRow[] = [];
     for (const entry of configuredAccounts) {
       if (entry.service === "realdebrid") {
@@ -3064,12 +3169,15 @@ export function App(): ReactElement {
         }
       };
     });
-  }, [configuredAccounts, pendingAccountToggles, settingsDraft, snapshot.accounts]);
+  }, [accountViewsActive, configuredAccounts, pendingAccountToggles, settingsDraft, snapshot.accounts]);
 
   const [accountStatusSort, setAccountStatusSort] = useState<"none" | "desc" | "asc">("none");
   const cycleAccountStatusSort = (): void => setAccountStatusSort((s) => (s === "none" ? "desc" : s === "desc" ? "asc" : "none"));
 
   useEffect(() => {
+    if (!accountViewsActive) {
+      return;
+    }
     const existingRowKeys = accountRows.map((row) => row.rowKey);
     setSelectedAccountRowKeys((current) => {
       const next = pruneAccountRowSelections([...current], existingRowKeys);
@@ -3078,7 +3186,7 @@ export function App(): ReactElement {
       }
       return new Set(next);
     });
-  }, [accountRows]);
+  }, [accountRows, accountViewsActive]);
   const availableAccountOptions = useMemo(() => (
     getAvailableAccountOptions(ACCOUNT_OPTIONS, [...configuredAccountServices])
   ), [configuredAccountServices]);
@@ -4684,6 +4792,7 @@ export function App(): ReactElement {
       return { removedPackageIds: [], removedItemIds: [] };
     }
     const allRemovedIds = [...removal.removedPackageIds, ...removal.removedItemIds];
+    removedRevisionRef.current += 1;
     snapshotCoordinatorRef.current?.mutate((state) => removeSelectionFromSnapshot(state, allRemovedIds).snapshot);
     if (masterSnapshotRef.current) {
       masterSnapshotRef.current = removeSelectionFromSnapshot(masterSnapshotRef.current, allRemovedIds).snapshot;
@@ -5552,7 +5661,7 @@ export function App(): ReactElement {
     if (!snapshot.session.running || snapshot.session.paused) return;
     speedHistoryRef.current = appendBandwidthSample(speedHistoryRef.current, liveDownloadSpeedBps);
   }, [liveDownloadSpeedBps, snapshot.packageSpeedBps, snapshot.session.paused, snapshot.session.running]);
-  const downloadQueueMetrics = useMemo(() => getDownloadQueueStatusMetrics(downloadsViewCore.eligibleItems), [downloadsViewCore.eligibleItems]);
+  const downloadQueueMetrics = downloadsViewCore.queueMetrics;
   const downloadQueueTotal = downloadQueueMetrics.total;
   const downloadRemaining = downloadQueueMetrics.remaining;
   const downloadRunRemaining = useMemo(() => ({
@@ -5590,6 +5699,7 @@ export function App(): ReactElement {
     sortDirection: downloadsSortDescending ? "desc" : "asc",
     packageOrderSortRevision: downloadsSortRevision,
     queueItems: snapshot.session.items,
+    removedRevision: removedRevisionRef.current,
     disclosureRevision: downloadDisclosureRevision,
     animationsEnabled: snapshot.settings.animatePackageDisclosure,
     status: {
@@ -5623,7 +5733,8 @@ export function App(): ReactElement {
     showToast("Spaltenlayout zurückgesetzt", 1800);
   }, [cancelColumnDragAnimations, persistColumnOrder, showToast]);
 
-  const downloadsActions: DownloadsViewActions = {
+  const downloadsActionsImplRef = useRef<DownloadsViewActions>(null as unknown as DownloadsViewActions);
+  downloadsActionsImplRef.current = {
     onResetColumnLayout: resetColumnLayout,
     onDisplayModeChange: setDownloadDisplayMode,
     onFilterChange: setDownloadFilter,
@@ -5795,6 +5906,50 @@ export function App(): ReactElement {
     },
     onColumnContextMenu: (_column, x, y) => setColHeaderCtx({ x, y })
   };
+  const downloadsActions = useMemo<DownloadsViewActions>(() => ({
+    onResetColumnLayout: () => downloadsActionsImplRef.current.onResetColumnLayout(),
+    onDisplayModeChange: (mode) => downloadsActionsImplRef.current.onDisplayModeChange(mode),
+    onFilterChange: (filter) => downloadsActionsImplRef.current.onFilterChange(filter),
+    onProviderFilterChange: (provider) => downloadsActionsImplRef.current.onProviderFilterChange(provider),
+    onQueryChange: (query) => downloadsActionsImplRef.current.onQueryChange(query),
+    onAddLinks: () => downloadsActionsImplRef.current.onAddLinks(),
+    onStartDownloads: () => downloadsActionsImplRef.current.onStartDownloads(),
+    onPauseDownloads: () => downloadsActionsImplRef.current.onPauseDownloads(),
+    onStopDownloads: () => downloadsActionsImplRef.current.onStopDownloads(),
+    onToggleSchedule: () => downloadsActionsImplRef.current.onToggleSchedule(),
+    onScheduleTimeChange: (value) => downloadsActionsImplRef.current.onScheduleTimeChange(value),
+    onScheduleStartDayChange: (value) => downloadsActionsImplRef.current.onScheduleStartDayChange(value),
+    onActivateSchedule: () => downloadsActionsImplRef.current.onActivateSchedule(),
+    onCancelSchedule: () => downloadsActionsImplRef.current.onCancelSchedule(),
+    onMoveSelectionUp: () => downloadsActionsImplRef.current.onMoveSelectionUp(),
+    onMoveSelectionDown: () => downloadsActionsImplRef.current.onMoveSelectionDown(),
+    onRenameSelection: () => downloadsActionsImplRef.current.onRenameSelection(),
+    onRemoveSelection: () => downloadsActionsImplRef.current.onRemoveSelection(),
+    onToggleClipboardWatcher: () => downloadsActionsImplRef.current.onToggleClipboardWatcher(),
+    onClearAll: () => downloadsActionsImplRef.current.onClearAll(),
+    onToggleAllPackages: () => downloadsActionsImplRef.current.onToggleAllPackages(),
+    onShowAllPackages: () => downloadsActionsImplRef.current.onShowAllPackages(),
+    onSetVisibleSelection: (ids, selected) => downloadsActionsImplRef.current.onSetVisibleSelection(ids, selected),
+    onToggleSelection: (id, multi, range) => downloadsActionsImplRef.current.onToggleSelection(id, multi, range),
+    onSelectionMouseDown: (id, event) => downloadsActionsImplRef.current.onSelectionMouseDown(id, event),
+    onSelectionMouseEnter: (id) => downloadsActionsImplRef.current.onSelectionMouseEnter(id),
+    onTogglePackageCollapse: (packageId) => downloadsActionsImplRef.current.onTogglePackageCollapse(packageId),
+    onStartPackageRename: (packageId, currentName) => downloadsActionsImplRef.current.onStartPackageRename(packageId, currentName),
+    onPackageRenameChange: (value) => downloadsActionsImplRef.current.onPackageRenameChange(value),
+    onCommitPackageRename: (packageId, value) => downloadsActionsImplRef.current.onCommitPackageRename(packageId, value),
+    onCancelPackageRename: (packageId) => downloadsActionsImplRef.current.onCancelPackageRename(packageId),
+    onCancelPackage: (packageId) => downloadsActionsImplRef.current.onCancelPackage(packageId),
+    onMovePackageUp: (packageId) => downloadsActionsImplRef.current.onMovePackageUp(packageId),
+    onMovePackageDown: (packageId) => downloadsActionsImplRef.current.onMovePackageDown(packageId),
+    onRemoveItem: (itemId) => downloadsActionsImplRef.current.onRemoveItem(itemId),
+    onOpenContextMenu: (id, x, y, packageId) => downloadsActionsImplRef.current.onOpenContextMenu(id, x, y, packageId),
+    onSortColumn: (column) => downloadsActionsImplRef.current.onSortColumn(column),
+    onColumnPointerDown: (column, event) => downloadsActionsImplRef.current.onColumnPointerDown(column, event),
+    onColumnPointerMove: (column, event) => downloadsActionsImplRef.current.onColumnPointerMove(column, event),
+    onColumnPointerUp: (column, event) => downloadsActionsImplRef.current.onColumnPointerUp(column, event),
+    onColumnPointerCancel: (column, event) => downloadsActionsImplRef.current.onColumnPointerCancel(column, event),
+    onColumnContextMenu: (column, x, y) => downloadsActionsImplRef.current.onColumnContextMenu(column, x, y)
+  }), []);
 
   const statisticsActions: StatisticsViewActions = {
     onRangeChange: setStatisticsRange,
@@ -5865,14 +6020,14 @@ export function App(): ReactElement {
     onRemoveSelected: removeSelectedCollectorLinks
   };
 
-  const settingsForms = useMemo(() => buildSettingsForms({
+  const settingsForms = useMemo(() => (tab === "settings" ? buildSettingsForms({
     settings: settingsDraft,
     speedLimitInput,
     scheduleSpeedInputs,
     themeChoice: settingsThemeChoice,
     proxyProbe: snapshot.networkProxyProbe
-  }), [scheduleSpeedInputs, settingsDraft, settingsThemeChoice, speedLimitInput, snapshot.networkProxyProbe]);
-  const settingsFormModel: SettingsFormViewModel = settingsForms[settingsSubTab];
+  }) : null), [scheduleSpeedInputs, settingsDraft, settingsThemeChoice, speedLimitInput, snapshot.networkProxyProbe, tab]);
+  const settingsFormModel: SettingsFormViewModel | null = settingsForms ? settingsForms[settingsSubTab] : null;
 
   const accountRowViewId = (row: AccountTableRow): string => buildAccountRowId(
     row.entry.service,
@@ -5884,6 +6039,9 @@ export function App(): ReactElement {
     ? accountRowBindings.get(accountContextMenu.rowId) ?? null
     : null;
   const accountSources = useMemo<AccountRowSource[]>(() => {
+    if (!accountViewsActive || accountRows.length === 0) {
+      return [];
+    }
     const rollingBytes = new Map((snapshot.stats.rolling24Hours?.accounts ?? []).map((account) => [account.id, account.bytes]));
     return accountRows.map((row) => {
     const checkedStatus = row.accountId ? snapshot.settings.debridAccountStatuses?.[row.accountId] : undefined;
@@ -5912,15 +6070,13 @@ export function App(): ReactElement {
       canCheck: row.checkable
     };
     });
-  }, [accountRows, runtimeNow, snapshot.settings.debridAccountStatuses, snapshot.stats.rolling24Hours]);
+  }, [accountRows, accountViewsActive, runtimeNow, snapshot.settings.debridAccountStatuses, snapshot.stats.rolling24Hours]);
   const selectedAccountViewIds = useMemo(() => accountRows
     .filter((row) => selectedAccountRowKeys.has(row.rowKey))
     .map(accountRowViewId), [accountRows, selectedAccountRowKeys]);
-  const projectedAccountRows = useMemo(() => projectAccountRows(
-    accountSources,
-    selectedAccountViewIds,
-    runtimeNow
-  ), [accountSources, runtimeNow, selectedAccountViewIds]);
+  const projectedAccountRows = useMemo(() => (accountViewsActive && accountSources.length > 0
+    ? projectAccountRows(accountSources, selectedAccountViewIds, runtimeNow)
+    : []), [accountSources, accountViewsActive, runtimeNow, selectedAccountViewIds]);
   const visibleAccountRows = useMemo(() => accountStatusSort === "none"
     ? projectedAccountRows
     : sortAccountRows(projectedAccountRows, accountStatusSort), [accountStatusSort, projectedAccountRows]);
@@ -5928,6 +6084,9 @@ export function App(): ReactElement {
     .map((row) => accountRowBindings.get(row.id)?.rowKey)
     .filter((rowKey): rowKey is string => Boolean(rowKey));
   const accountRuntimeModel = useMemo<AccountWorkspaceViewModel["runtime"]>(() => {
+    if (!accountViewsActive || accountRows.length === 0) {
+      return { providers: [], accounts: [] };
+    }
     const runtimeEntries = snapshot.accountRuntime || [];
     const runtimeByAccountId = new Map(runtimeEntries.map((entry) => [`${entry.provider}:${entry.accountId}`, entry]));
     const runtimeAccountIdCounts = new Map<string, number>();
@@ -6050,7 +6209,7 @@ export function App(): ReactElement {
         })),
       accounts
     };
-  }, [accountRows, projectedAccountRows, runtimeNow, snapshot.accountRuntime]);
+  }, [accountRows, accountViewsActive, projectedAccountRows, runtimeNow, snapshot.accountRuntime]);
   const routingEntries = useMemo(() => Object.entries(settingsDraft.hosterRouting || {}).sort(([left], [right]) => left.localeCompare(right)), [settingsDraft.hosterRouting]);
   const usedRoutingHosters = useMemo(() => new Set(routingEntries.map(([hosterId]) => hosterId)), [routingEntries]);
   const routingProviderOptions = useMemo(() => configuredProviders.map((provider) => ({
@@ -6345,7 +6504,7 @@ export function App(): ReactElement {
       }
     }
   };
-  const settingsViewModel: SettingsViewModel = {
+  const settingsViewModel: SettingsViewModel | null = settingsForms && settingsFormModel ? {
     section: settingsSubTab,
     saveState: settingsDirty && settingsSaveState === "clean" ? "dirty" : settingsSaveState,
     saveInFlight: settingsSaveInFlight,
@@ -6353,7 +6512,7 @@ export function App(): ReactElement {
     forms: settingsForms,
     language: normalizeLanguage(settingsDraft.language),
     accounts: accountWorkspaceModel
-  };
+  } : null;
   const settingsViewActions: SettingsViewActions = {
     onSectionChange: setSettingsSubTab,
     onDiscard: discardSettingsChanges,
@@ -6616,7 +6775,7 @@ export function App(): ReactElement {
           <div>
             Abgeschlossene und gelöschte Pakete bleiben hier durchsuchbar. Details zeigen Zielordner, Provider und gespeicherte Linkadressen.
           </div>
-        ) : tab === "statistics" ? (
+        ) : tab === "statistics" && statisticsViewModel ? (
           <div>
             {statisticsViewModel.message} Für sieben und 30 Tage bleiben Kennzahlen leer, solange keine historischen Buckets gespeichert werden.
           </div>
@@ -6912,9 +7071,9 @@ export function App(): ReactElement {
           <CollectorSidebar actions={collectorActions} model={collectorViewModel} />
         ) : tab === "history" ? (
           <HistorySidebar actions={historyActions} model={historyViewModel} />
-        ) : tab === "statistics" ? (
+        ) : tab === "statistics" && statisticsViewModel ? (
           <StatisticsSidebar actions={statisticsActions} model={statisticsViewModel} />
-        ) : tab === "settings" ? (
+        ) : tab === "settings" && settingsViewModel ? (
           <SettingsSidebar actions={settingsViewActions} model={settingsViewModel} />
         ) : null}
         sidebarCollapsed={sidebarCollapsed}
@@ -6928,7 +7087,7 @@ export function App(): ReactElement {
             {!historyLoading && <span>{historySidebarCounts.visible}</span>}
             {!historyLoading && <span>{historySidebarCounts.selected}</span>}
           </>
-        ) : tab === "statistics" ? (
+        ) : tab === "statistics" && statisticsViewModel ? (
           <StatisticsSidebarStatus model={statisticsViewModel} />
         ) : null}
         toolbar={tab === "downloads" ? (
@@ -6950,7 +7109,7 @@ export function App(): ReactElement {
           <HistoryContent actions={historyActions} model={historyViewModel} />
         </div>
 
-        {tab === "statistics" && (
+        {tab === "statistics" && statisticsViewModel && (
           <StatisticsContent
             actions={statisticsActions}
             chart={<BandwidthChart running={snapshot.session.running} paused={snapshot.session.paused} speedHistoryRef={speedHistoryRef} />}
@@ -6958,7 +7117,7 @@ export function App(): ReactElement {
           />
         )}
 
-        {tab === "settings" && <SettingsContent actions={settingsViewActions} model={settingsViewModel} />}
+        {tab === "settings" && settingsViewModel && <SettingsContent actions={settingsViewActions} model={settingsViewModel} />}
 
       </main>
       </AppShell>

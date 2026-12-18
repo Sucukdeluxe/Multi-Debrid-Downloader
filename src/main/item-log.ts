@@ -3,7 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { appendDiagnosticLog, finishDiagnosticLog, flushDiagnosticLogWrites } from "./diagnostic-log-writer";
 
-const ITEM_LOG_FLUSH_INTERVAL_MS = 200;
+const ITEM_LOG_FLUSH_INTERVAL_MS = 1000;
 const ITEM_LOG_RETENTION_DAYS = 30;
 
 type ItemLogLevel = "INFO" | "WARN" | "ERROR";
@@ -18,6 +18,7 @@ export interface ItemLogMeta {
 
 let itemLogsDir: string | null = null;
 const knownLogPaths = new Map<string, string>();
+const normalizedItemIds = new Map<string, string>();
 const pendingLinesByItem = new Map<string, string[]>();
 const initializedThisProcess = new Set<string>();
 let flushTimer: NodeJS.Timeout | null = null;
@@ -34,6 +35,9 @@ function itemLogTimestamp(date = new Date()): string {
 
 function normalizeItemId(itemId: string): string {
   const trimmed = String(itemId || "").trim();
+  if (!trimmed) return "";
+  const cached = normalizedItemIds.get(trimmed);
+  if (cached) return cached;
   if (!trimmed) {
     return "";
   }
@@ -43,7 +47,9 @@ function normalizeItemId(itemId: string): string {
     .slice(0, 64)
     .replace(/^_+|_+$/g, "");
   const hash = crypto.createHash("sha1").update(trimmed).digest("hex").slice(0, 12);
-  return `${safePrefix || "item"}_${hash}`;
+  const normalized = `${safePrefix || "item"}_${hash}`;
+  normalizedItemIds.set(trimmed, normalized);
+  return normalized;
 }
 
 function sanitizeFieldValue(value: unknown): string {
@@ -91,7 +97,9 @@ function getItemLogFilePath(itemId: string): string | null {
 }
 
 function flushPending(asynchronous = false): void {
-  for (const [itemId, lines] of pendingLinesByItem.entries()) {
+  const entries = [...pendingLinesByItem.entries()];
+  pendingLinesByItem.clear();
+  for (const [itemId, lines] of entries) {
     if (lines.length === 0) {
       continue;
     }
@@ -100,7 +108,6 @@ function flushPending(asynchronous = false): void {
       continue;
     }
     const chunk = lines.join("");
-    pendingLinesByItem.set(itemId, []);
     try {
       if (asynchronous) void appendDiagnosticLog(logPath, chunk);
       else void finishDiagnosticLog(logPath, chunk);
@@ -230,6 +237,7 @@ export function shutdownItemLogs(): Promise<void> {
   }
   pendingLinesByItem.clear();
   knownLogPaths.clear();
+  normalizedItemIds.clear();
   initializedThisProcess.clear();
   itemLogsDir = null;
   return flushDiagnosticLogWrites();

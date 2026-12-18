@@ -127,16 +127,17 @@ export function VirtualizedDownloadsBody({ actions, model, state }: { actions: D
   const bodyRef = useRef<HTMLDivElement>(null);
   const viewport = useDownloadViewport(bodyRef);
   const viewportOverscanRows = getDownloadViewportOverscanRows(viewport.viewportHeight);
-  const desiredRows = useMemo(() => buildDownloadLogicalRows(model), [model]);
+  const desiredRows = useMemo(() => model.logicalRows ?? buildDownloadLogicalRows(model), [model]);
   const desiredRowsRef = useRef(desiredRows);
   desiredRowsRef.current = desiredRows;
   const previousRowsRef = useRef<readonly DownloadLogicalRow[]>(desiredRows);
   const transitionRowsRef = useRef<DownloadDisclosureRow[] | null>(null);
   const transitionPinnedIdsRef = useRef<string[]>([]);
   const [transitionRows, setTransitionRows] = useState<DownloadDisclosureRow[] | null>(null);
-  const packageOrder = getDownloadPackageOrder(desiredRows);
+  const packageOrder = useMemo(() => getDownloadPackageOrder(desiredRows), [desiredRows]);
   const previousPackageOrderRef = useRef<readonly string[]>(packageOrder);
   const previousVisibleIdsRef = useRef<readonly string[]>([]);
+  const lastCapturedVisibleKeyRef = useRef("");
   const orderTransitionPinnedIdsRef = useRef<string[]>([]);
   const orderTransitionTimerRef = useRef(0);
   const orderAnimationsRef = useRef<Animation[]>([]);
@@ -146,8 +147,11 @@ export function VirtualizedDownloadsBody({ actions, model, state }: { actions: D
   const packageOrderSortRevision = model.packageOrderSortRevision ?? 0;
   const appliedSortRevisionRef = useRef(packageOrderSortRevision);
   const previousQueueItemsRef = useRef(model.queueItems);
-  const itemsRemoved = hasRemovedDownloadItems(previousQueueItemsRef.current, model.queueItems)
-    || hasRemovedDownloadPackages(previousPackageOrderRef.current, packageOrder);
+  const previousRemovedRevisionRef = useRef(model.removedRevision);
+  const itemsRemoved = model.removedRevision !== undefined
+    ? model.removedRevision !== previousRemovedRevisionRef.current
+    : hasRemovedDownloadItems(previousQueueItemsRef.current, model.queueItems)
+      || hasRemovedDownloadPackages(previousPackageOrderRef.current, packageOrder);
   const orderAnimationsEnabled = shouldAnimateDownloadOrderChange({
     animationsEnabled: model.animationsEnabled && !itemsRemoved,
     sortRevision: packageOrderSortRevision,
@@ -213,24 +217,32 @@ export function VirtualizedDownloadsBody({ actions, model, state }: { actions: D
 
   useRendererLayoutEffect(() => {
     previousPackageOrderRef.current = packageOrder;
-    previousVisibleIdsRef.current = virtualWindow.rows.map((entry) => entry.id);
+    const visibleIds = virtualWindow.rows.map((entry) => entry.id);
+    const visibleKey = visibleIds.join("|");
+    previousVisibleIdsRef.current = visibleIds;
     appliedSortRevisionRef.current = packageOrderSortRevision;
     previousQueueItemsRef.current = model.queueItems;
+    previousRemovedRevisionRef.current = model.removedRevision;
     const body = bodyRef.current;
     if (!body) return;
     if (!orderAnimationsEnabled) {
       for (const animation of orderAnimationsRef.current) animation.cancel();
       orderAnimationsRef.current = [];
-      orderRowTopsRef.current = captureDownloadOrderRowTops(body);
+      orderRowTopsRef.current = new Map();
+      lastCapturedVisibleKeyRef.current = "";
       if (orderTransitionTimerRef.current) window.clearTimeout(orderTransitionTimerRef.current);
       orderTransitionTimerRef.current = 0;
       orderTransitionPinnedIdsRef.current = [];
       return;
     }
     if (!packageOrderChanged) {
-      if (orderAnimationsRef.current.every((animation) => animation.playState === "finished" || animation.playState === "idle")) {
+      if (orderAnimationsRef.current.length > 0 && orderAnimationsRef.current.every((animation) => animation.playState === "finished" || animation.playState === "idle")) {
         orderAnimationsRef.current = [];
         orderRowTopsRef.current = captureDownloadOrderRowTops(body);
+        lastCapturedVisibleKeyRef.current = visibleKey;
+      } else if (visibleKey !== lastCapturedVisibleKeyRef.current && orderAnimationsRef.current.length === 0) {
+        orderRowTopsRef.current = captureDownloadOrderRowTops(body);
+        lastCapturedVisibleKeyRef.current = visibleKey;
       }
       return;
     }
@@ -239,6 +251,7 @@ export function VirtualizedDownloadsBody({ actions, model, state }: { actions: D
     const animated = animateDownloadOrderRows(body, previousTops);
     orderAnimationsRef.current = animated.animations;
     orderRowTopsRef.current = animated.targetTops;
+    lastCapturedVisibleKeyRef.current = visibleKey;
     orderTransitionPinnedIdsRef.current = orderTransitionPinnedIds;
     if (orderTransitionTimerRef.current) window.clearTimeout(orderTransitionTimerRef.current);
     orderTransitionTimerRef.current = window.setTimeout(() => {
@@ -246,7 +259,7 @@ export function VirtualizedDownloadsBody({ actions, model, state }: { actions: D
       orderTransitionTimerRef.current = 0;
       setOrderTransitionRevision((revision) => revision + 1);
     }, DOWNLOAD_ORDER_TRANSITION_DURATION_MS);
-  }, [model.queueItems, orderAnimationsEnabled, orderTransitionPinnedIds, packageOrder, packageOrderChanged, packageOrderSortRevision, virtualWindow.rows]);
+  }, [model.queueItems, model.removedRevision, orderAnimationsEnabled, orderTransitionPinnedIds, packageOrder, packageOrderChanged, packageOrderSortRevision, virtualWindow.rows]);
 
   useEffect(() => () => {
     if (orderTransitionTimerRef.current) window.clearTimeout(orderTransitionTimerRef.current);

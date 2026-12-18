@@ -1725,9 +1725,9 @@ function extractCpuBudgetFromPriority(priority?: string): number {
   }
 }
 
-function extractOsPriority(priority?: string): number {
+export function extractOsPriority(priority?: string): number {
   switch (priority) {
-    case "high": return os.constants.priority.PRIORITY_NORMAL;
+    case "low": return os.constants.priority.PRIORITY_LOW;
     default: return os.constants.priority.PRIORITY_BELOW_NORMAL;
   }
 }
@@ -1740,24 +1740,33 @@ function extractCpuBudgetPercent(priority?: string): number {
   return extractCpuBudgetFromPriority(priority);
 }
 
-function extractorThreadSwitch(hybridMode = false, priority?: string): string {
-  if (hybridMode) {
-    const envValue = Number(process.env.RD_EXTRACT_THREADS ?? NaN);
-    if (Number.isFinite(envValue) && envValue >= 1 && envValue <= 32) {
-      return `-mt${Math.floor(envValue)}`;
-    }
-    const cpuCount = Math.max(1, os.cpus().length || 1);
-    const hybridThreads = Math.max(2, Math.min(12, Math.ceil(cpuCount * 0.75)));
-    return `-mt${hybridThreads}`;
-  }
+function activeExtractorDivisor(): number {
+  const snapshot = extractionLimiter.snapshot();
+  const concurrent = Math.max(snapshot.active, Math.min(snapshot.limit, snapshot.active + snapshot.waiting));
+  return Math.max(1, concurrent);
+}
+
+export function computeExtractorThreadCount(
+  cpuCount: number,
+  hybridMode = false,
+  priority?: string,
+  activeExtractors = 1
+): number {
+  const cores = Math.max(1, Math.floor(cpuCount) || 1);
+  const divisor = Math.max(1, Math.floor(activeExtractors) || 1);
   const envValue = Number(process.env.RD_EXTRACT_THREADS ?? NaN);
   if (Number.isFinite(envValue) && envValue >= 1 && envValue <= 32) {
-    return `-mt${Math.floor(envValue)}`;
+    return Math.max(1, Math.floor(Math.floor(envValue) / divisor));
   }
+  const totalBudget = hybridMode
+    ? Math.max(1, Math.min(12, Math.floor(cores * 0.75)))
+    : Math.max(1, Math.min(16, Math.floor((cores * extractCpuBudgetPercent(priority)) / 100)));
+  return Math.max(1, Math.floor(totalBudget / divisor));
+}
+
+function extractorThreadSwitch(hybridMode = false, priority?: string): string {
   const cpuCount = Math.max(1, os.cpus().length || 1);
-  const budgetPercent = extractCpuBudgetPercent(priority);
-  const budgetedThreads = Math.floor((cpuCount * budgetPercent) / 100);
-  const threadCount = Math.max(1, Math.min(16, Math.max(1, budgetedThreads)));
+  const threadCount = computeExtractorThreadCount(cpuCount, hybridMode, priority, activeExtractorDivisor());
   return `-mt${threadCount}`;
 }
 

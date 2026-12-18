@@ -1661,6 +1661,7 @@ export function loadSession(paths: StoragePaths): SessionState {
 export function saveSession(paths: StoragePaths, session: SessionState): void {
   syncSaveGeneration += 1;
   invalidatePendingStorageCommits("session");
+  lastSessionBackupAtByFile.delete(paths.sessionFile);
   ensureBaseDir(paths.baseDir);
   if (fs.existsSync(paths.sessionFile)) {
     try {
@@ -1687,10 +1688,14 @@ export function saveSession(paths: StoragePaths, session: SessionState): void {
 
 interface QueuedSessionSave {
   paths: StoragePaths;
-  payload: string;
+  encode: () => string;
+  durable: boolean;
   generation: number;
   waiters: AsyncSaveWaiter[];
 }
+
+const SESSION_BACKUP_MIN_INTERVAL_MS = 60_000;
+const lastSessionBackupAtByFile = new Map<string, number>();
 
 interface QueuedHistorySave {
   paths: StoragePaths;
@@ -1764,14 +1769,16 @@ async function commitStorageFile(source: string, destination: string, generation
   }
 }
 
-async function writeSessionPayload(paths: StoragePaths, payload: string, generation: number): Promise<void> {
+async function writeSessionPayload(paths: StoragePaths, payload: string, generation: number, durable = false): Promise<void> {
   await fs.promises.mkdir(paths.baseDir, { recursive: true });
   const tempPath = sessionTempPath(paths.sessionFile, "async");
   const backupTempPath = `${paths.sessionFile}.async.backup.tmp`;
   const handle = await fsp.open(tempPath, "w");
   try {
     await runtimePerformance.measure("session.write", () => handle.writeFile(payload, "utf8"));
-    await runtimePerformance.measure("session.sync", () => handle.sync());
+    if (durable) {
+      await runtimePerformance.measure("session.sync", () => handle.sync());
+    }
   } finally {
     await handle.close();
   }
@@ -1779,12 +1786,17 @@ async function writeSessionPayload(paths: StoragePaths, payload: string, generat
     await fsp.rm(tempPath, { force: true }).catch(() => {});
     return;
   }
+  const now = Date.now();
+  const lastBackupAt = lastSessionBackupAtByFile.get(paths.sessionFile) ?? 0;
+  const shouldBackup = durable || lastBackupAt === 0 || now - lastBackupAt >= SESSION_BACKUP_MIN_INTERVAL_MS;
   let backupReady = false;
-  try {
-    await runtimePerformance.measure("session.backup", () => fsp.copyFile(paths.sessionFile, backupTempPath));
-    backupReady = true;
-  } catch {
-    await fsp.rm(backupTempPath, { force: true }).catch(() => {});
+  if (shouldBackup) {
+    try {
+      await runtimePerformance.measure("session.backup", () => fsp.copyFile(paths.sessionFile, backupTempPath));
+      backupReady = true;
+    } catch {
+      await fsp.rm(backupTempPath, { force: true }).catch(() => {});
+    }
   }
   if (generation < syncSaveGeneration) {
     await Promise.all([
@@ -1797,6 +1809,7 @@ async function writeSessionPayload(paths: StoragePaths, payload: string, generat
   if (backupReady) {
     try {
       await commitStorageFile(backupTempPath, sessionBackupPath(paths.sessionFile), generation, "session");
+      lastSessionBackupAtByFile.set(paths.sessionFile, Date.now());
     } catch {
       backupCleanup = fsp.rm(backupTempPath, { force: true }).catch(() => {});
     }
@@ -1825,7 +1838,12 @@ function startSessionSaveDrain(): void {
       const current = asyncSaveQueued;
       asyncSaveQueued = null;
       try {
-        await writeSessionPayload(current.paths, current.payload, current.generation);
+        if (current.generation < syncSaveGeneration) {
+          current.waiters.forEach((waiter) => waiter.resolve());
+          continue;
+        }
+        const payload = current.encode();
+        await writeSessionPayload(current.paths, payload, current.generation, current.durable);
         current.waiters.forEach((waiter) => waiter.resolve());
       } catch (error) {
         current.waiters.forEach((waiter) => waiter.reject(error));
@@ -1845,16 +1863,17 @@ function startSessionSaveDrain(): void {
   void operation.catch(() => {});
 }
 
-function saveSessionPayloadAsync(paths: StoragePaths, payload: string, generation: number): Promise<void> {
+function saveSessionPayloadAsync(paths: StoragePaths, encode: () => string, generation: number, durable = false): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const waiter = { resolve, reject };
     if (asyncSaveQueued) {
       asyncSaveQueued.paths = paths;
-      asyncSaveQueued.payload = payload;
+      asyncSaveQueued.encode = encode;
+      asyncSaveQueued.durable = asyncSaveQueued.durable || durable;
       asyncSaveQueued.generation = generation;
       asyncSaveQueued.waiters.push(waiter);
     } else {
-      asyncSaveQueued = { paths, payload, generation, waiters: [waiter] };
+      asyncSaveQueued = { paths, encode, durable, generation, waiters: [waiter] };
     }
     startSessionSaveDrain();
   });
@@ -1868,7 +1887,8 @@ interface BlockedSettingsSave {
 
 interface BlockedSessionSave {
   paths: StoragePaths;
-  payload: string;
+  encode: () => string;
+  durable: boolean;
   waiters: Array<{ resolve: () => void; reject: (error: unknown) => void }>;
 }
 
@@ -1964,15 +1984,16 @@ function blockSettingsSave(state: PersistenceBarrierState, paths: StoragePaths, 
   });
 }
 
-function blockSessionSave(state: PersistenceBarrierState, paths: StoragePaths, payload: string): Promise<void> {
+function blockSessionSave(state: PersistenceBarrierState, paths: StoragePaths, encode: () => string, durable: boolean): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const waiter = { resolve, reject };
     if (state.blockedSession) {
       state.blockedSession.paths = paths;
-      state.blockedSession.payload = payload;
+      state.blockedSession.encode = encode;
+      state.blockedSession.durable = state.blockedSession.durable || durable;
       state.blockedSession.waiters.push(waiter);
     } else {
-      state.blockedSession = { paths, payload, waiters: [waiter] };
+      state.blockedSession = { paths, encode, durable, waiters: [waiter] };
     }
   });
 }
@@ -2026,7 +2047,7 @@ async function replayBlockedSaves(
         ? saveSettingsPayloadAsync(blockedSettings.paths, blockedSettings.settings, syncSettingsSaveGeneration)
         : Promise.resolve(),
       shouldReplaySession && blockedSession
-        ? saveSessionPayloadAsync(blockedSession.paths, blockedSession.payload, syncSaveGeneration)
+        ? saveSessionPayloadAsync(blockedSession.paths, blockedSession.encode, syncSaveGeneration, blockedSession.durable)
         : Promise.resolve(),
       shouldReplayHistory && blockedHistory
         ? saveHistoryPayloadAsync(blockedHistory.paths, blockedHistory.entries, blockedHistory.payload, syncHistorySaveGeneration)
@@ -2169,6 +2190,7 @@ export function cancelPendingAsyncSaves(): void {
   syncSaveGeneration += 1;
   syncHistorySaveGeneration += 1;
   invalidatePendingStorageCommits("session");
+  lastSessionBackupAtByFile.clear();
   invalidatePendingStorageCommits("settings");
   invalidatePendingStorageCommits("history");
   activeHistoryWriteSnapshot = null;
@@ -2178,13 +2200,21 @@ export function cancelPendingAsyncSaves(): void {
   detached.history.forEach((queued) => queued.waiters.forEach((waiter) => waiter.resolve()));
 }
 
-export async function saveSessionAsync(paths: StoragePaths, session: SessionState): Promise<void> {
-  const payload = runtimePerformance.measureSync("session.encode", () => JSON.stringify({ ...session, updatedAt: Date.now() }, safeJsonReplacer));
+export async function saveSessionAsync(
+  paths: StoragePaths,
+  session: SessionState,
+  options?: { durable?: boolean }
+): Promise<void> {
+  const durable = Boolean(options?.durable);
+  const encode = (): string => runtimePerformance.measureSync(
+    "session.encode",
+    () => JSON.stringify({ ...session, updatedAt: Date.now() }, safeJsonReplacer)
+  );
   if (activePersistenceBarrier) {
-    return blockSessionSave(activePersistenceBarrier, paths, payload);
+    return blockSessionSave(activePersistenceBarrier, paths, encode, durable);
   }
   const generation = syncSaveGeneration;
-  await saveSessionPayloadAsync(paths, payload, generation);
+  await saveSessionPayloadAsync(paths, encode, generation, durable);
 }
 
 const MAX_HISTORY_ENTRIES = 500;
