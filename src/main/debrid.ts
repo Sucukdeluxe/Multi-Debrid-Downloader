@@ -4916,6 +4916,7 @@ export class DebridService {
     signal?: AbortSignal
   ): Promise<UnrestrictedLink> {
     const failures: string[] = [];
+    const fairUsageDetails: string[] = [];
     const attempted = new Set<string>();
     const fairUsage = { attempts: 0 };
     let lastFairUsageError: unknown = null;
@@ -4993,6 +4994,10 @@ export class DebridService {
         if (isRealDebridFairUsageError(error)) {
           lastFairUsageError = error;
           lastFairUsageAccountLabel = account.label;
+          const detailTag = error instanceof RealDebridApiError
+            ? `${account.label}:${error.status}/${error.apiErrorCode ?? error.apiError}`
+            : `${account.label}:${compactErrorText(error).slice(0, 40)}`;
+          fairUsageDetails.push(detailTag);
           realDebridStickyAccountId = "";
           realDebridStickyCount = 0;
           const lockedIndex = available.findIndex((candidate) => candidate.id === account.id);
@@ -5011,7 +5016,8 @@ export class DebridService {
             realDebridLastConsecutiveFairUseLink = canonicalLocked;
           }
           const parkMs = noteRealDebridLockedFile(link);
-          logger.info(`Real-Debrid ${account.label}: Fair Use, ${fairUsage.attempts} Versuche ohne Freigabe${reason}, neuer Versuch in ${Math.round(parkMs / 60_000)} min: ${filenameFromUrl(link) || link}`);
+          const accountsTrace = fairUsageDetails.length > 0 ? ` [${fairUsageDetails.join(", ")}]` : "";
+          logger.info(`Real-Debrid ${account.label}: Fair Use, ${fairUsage.attempts} Versuche ohne Freigabe${reason}, neuer Versuch in ${Math.round(parkMs / 60_000)} min: ${filenameFromUrl(link) || link}${accountsTrace}`);
           throw new Error(`real_debrid_file_cooldown:${parkMs}:Real-Debrid: Datei derzeit nicht freigegeben (Fair Use)`);
         }
         const failure = this.classifyRealDebridFailure(error);
@@ -5046,7 +5052,8 @@ export class DebridService {
         realDebridLastConsecutiveFairUseLink = canonicalLocked;
       }
       const parkMs = noteRealDebridLockedFile(link);
-      logger.info(`Real-Debrid ${lastFairUsageAccountLabel || "Pool"}: Fair Use, ${fairUsage.attempts} Versuche ohne Freigabe${reason}, neuer Versuch in ${Math.round(parkMs / 60_000)} min: ${filenameFromUrl(link) || link}`);
+      const accountsTrace = fairUsageDetails.length > 0 ? ` [${fairUsageDetails.join(", ")}]` : "";
+      logger.info(`Real-Debrid ${lastFairUsageAccountLabel || "Pool"}: Fair Use, ${fairUsage.attempts} Versuche ohne Freigabe${reason}, neuer Versuch in ${Math.round(parkMs / 60_000)} min: ${filenameFromUrl(link) || link}${accountsTrace}`);
       throw new Error(`real_debrid_file_cooldown:${parkMs}:Real-Debrid: Datei derzeit nicht freigegeben (Fair Use)`);
     }
     throw realDebridUnavailableError(this.getConfiguredRealDebridAccounts(settings), failures, settings);
