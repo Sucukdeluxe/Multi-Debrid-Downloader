@@ -12,6 +12,7 @@ export interface UnrestrictedLink {
   sourceLabel?: string;
   sourceAccountId?: string;
   sourceAccountLabel?: string;
+  unlockedFromFairUse?: boolean;
 }
 
 const NON_RETRYABLE_API_ERRORS = new Set([
