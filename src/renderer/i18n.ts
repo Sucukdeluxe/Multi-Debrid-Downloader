@@ -22,7 +22,7 @@ const pairs = [
   ["AppData (empfohlen)", "AppData (recommended)"],
   ["Log-Ordner", "Log folder"],
   ["Ordner öffnen", "Open folder"],
-  ["Nachbearbeitung", "Post-processing"], ["Dateien umbenennen", "Renaming files"], ["Tonspur-Bereinigung", "Audio track cleanup"], ["Aufräumen", "Cleaning up"],
+  ["Nachbearbeitung", "Post-processing"], ["Dateien umbenennen", "Renaming files"], ["Entpacken (Warteschlange)", "Extracting (queued)"], ["Tonspur-Bereinigung (Warteschlange)", "Audio track cleanup (queued)"], ["Tonspur-Bereinigung", "Audio track cleanup"], ["Aufräumen", "Cleaning up"],
   ["Videos verschieben", "Moving videos"], ["Verschachtelte Archive entpacken", "Extracting nested archives"],
   ["Benachrichtigungen", "Notifications"], ["Sprache, Darstellung, Verlauf", "Language, appearance, history"], ["Zugänge und Verwendungsregeln", "Accounts and usage rules"],
   ["Ordner, Ablauf, Download-Liste", "Folders, workflow, download list"], ["Parallele Downloads, Tempolimit, Proxy", "Parallel downloads, speed limit, proxy"], ["Ablauf, Ziel, Passwörter, Aufräumen", "Workflow, destination, passwords, cleanup"],

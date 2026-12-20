@@ -470,12 +470,17 @@ function packageCell(
     const extractFailure = row.allItems.find((item) => /^Entpack-Fehler\b/i.test(item.fullStatus || ""));
     const waitsForDisk = row.allItems.some((item) => compactDownloadStatus(item.fullStatus || "") === "Warte auf Festplatte");
     const details = `${stats.done}/${stats.total}${stats.failed > 0 ? ` · ${stats.failed} Fehler` : ""}${stats.cancelled > 0 ? ` · ${stats.cancelled} abgebrochen` : ""}${postProcessLabel ? ` · ${postProcessLabel}` : ""}${extractFailure ? " · Entpack-Fehler" : ""}${audio ? ` · ${audio.text}` : ""}`;
-    const downloading = entry.status === "downloading" || entry.status === "validating" || row.items.some((item) => item.status === "downloading" || item.status === "validating");
-    const status = postProcessLabel && (/Entpacken\s+\d+%/i.test(postProcessLabel) || entry.status === "extracting" || entry.status === "completed")
+    const hasActiveDownloadItems = row.items.some((item) => item.status === "downloading" || item.status === "validating");
+    const allItemsFinished = row.allItems.length > 0 && row.allItems.every((item) => item.status === "completed" || item.status === "failed" || item.status === "cancelled");
+    const waitsForExtractionQueue = allItemsFinished && !extractFailure && !waitsForDisk
+      && row.allItems.some((item) => item.status === "completed" && /^Entpacken\s*-\s*Ausstehend\b/i.test(item.fullStatus || ""));
+    const downloading = !allItemsFinished && (entry.status === "downloading" || entry.status === "validating" || hasActiveDownloadItems);
+    const status = postProcessLabel && (/Entpacken\s+\d+%/i.test(postProcessLabel) || entry.status === "extracting" || entry.status === "completed" || allItemsFinished)
       ? postProcessLabel
       : extractFailure ? (row.allItems.every((item) => !/^Entpack-Fehler\b/i.test(item.fullStatus || "") || /^Entpack-Fehler - gelöscht\b/i.test(item.fullStatus || "")) ? "Entpack-Fehler - gelöscht" : "Entpack-Fehler")
         : waitsForDisk ? "Warte auf Festplatte"
-          : downloading ? "Download läuft" : details;
+          : waitsForExtractionQueue ? "Entpacken (Warteschlange)"
+            : downloading ? "Download läuft" : details;
     const statusDetails = extractFailure ? `${details}\n${extractFailure.fullStatus}` : details;
     const title = audio?.tooltip ? `${statusDetails}\n${audio.tooltip}` : statusDetails;
     return <DownloadStatusCell status={status} title={title} />;

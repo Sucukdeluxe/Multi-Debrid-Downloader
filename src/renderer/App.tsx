@@ -182,14 +182,43 @@ export function formatHistorySidebarCounts(entries: number, visible: number, sel
   };
 }
 
-function mergeSnapshotWireState(master: UiSnapshot, wireState: UiSnapshot): UiSnapshot {
-  if (wireState.payloadKind !== "delta") return wireState;
+export function applyAuthoritativeAccountUpdate(
+  current: UiSnapshot,
+  update: { settings: RendererSettings; accounts?: RendererAccount[]; settingsVersion?: number }
+): UiSnapshot {
+  const nextSettingsVersion = typeof update.settingsVersion === "number"
+    ? Math.max(current.settingsVersion ?? 0, update.settingsVersion)
+    : (typeof current.settingsVersion === "number" ? current.settingsVersion + 1 : undefined);
+  return {
+    ...current,
+    settings: update.settings,
+    ...(update.accounts ? { accounts: update.accounts } : {}),
+    ...(nextSettingsVersion !== undefined ? { settingsVersion: nextSettingsVersion } : {})
+  };
+}
+
+export function mergeSnapshotWireState(master: UiSnapshot, wireState: UiSnapshot): UiSnapshot {
+  const preserveMasterSettings = typeof master.settingsVersion === "number"
+    && typeof wireState.settingsVersion === "number"
+    && wireState.settingsVersion < master.settingsVersion;
+  const settingsOverride = preserveMasterSettings
+    ? {
+      settings: master.settings,
+      accounts: master.accounts,
+      accountRuntime: master.accountRuntime,
+      settingsVersion: master.settingsVersion
+    }
+    : {};
+  if (wireState.payloadKind !== "delta") {
+    return preserveMasterSettings ? { ...wireState, ...settingsOverride } : wireState;
+  }
   const items: Record<string, DownloadItem> = { ...master.session.items, ...wireState.session.items };
   for (const id of wireState.removedItemIds ?? []) delete items[id];
   const packages: Record<string, PackageEntry> = { ...master.session.packages, ...wireState.session.packages };
   for (const id of wireState.removedPackageIds ?? []) delete packages[id];
   return {
     ...wireState,
+    ...settingsOverride,
     session: {
       ...wireState.session,
       items,
@@ -3432,6 +3461,28 @@ export function App(): ReactElement {
     ));
   };
 
+  const commitAuthoritativeAccountSnapshot = (
+    settings: RendererSettings,
+    accounts?: RendererAccount[],
+    settingsVersion?: number
+  ): void => {
+    const apply = (current: UiSnapshot): UiSnapshot => applyAuthoritativeAccountUpdate(current, {
+      settings,
+      accounts,
+      settingsVersion
+    });
+    snapshotCoordinatorRef.current?.mutate(apply);
+    snapshotRef.current = apply(snapshotRef.current);
+    if (masterSnapshotRef.current) {
+      masterSnapshotRef.current = apply(masterSnapshotRef.current);
+    }
+    if (latestStateRef.current) {
+      latestStateRef.current = apply(latestStateRef.current);
+    }
+    setSnapshot(apply);
+    applyPersistedSettings(settings);
+  };
+
   const syncLiveProviderUsageSettings = (result: RendererSettings): void => {
     persistedSettingsRef.current = result;
     setSnapshot((prev) => ({ ...prev, settings: result }));
@@ -3574,8 +3625,7 @@ export function App(): ReactElement {
       await runQueuedSettingsMutation(async () => {
         await persistDraftSettingsDirect();
         const result = await window.rd.replaceAccount(buildAccountReplaceCommand(editSnapshot));
-        setSnapshot((current) => ({ ...current, settings: result.settings, accounts: result.accounts }));
-        applyPersistedSettings(result.settings);
+        commitAuthoritativeAccountSnapshot(result.settings, result.accounts, result.settingsVersion);
         closeAccountEditDialog();
         if (quickAction) {
           await runAccountQuickAction(quickAction, editSnapshot.target.type === "single" ? editSnapshot.target.accountId : null);
@@ -3619,8 +3669,7 @@ export function App(): ReactElement {
         if (!command) throw new Error("Account-Payload ist ungültig");
         const result = await window.rd.createAccount(command);
         const persistedSettings = await window.rd.updateSettings(buildAccountCreateProviderOrderUpdate(result.settings));
-        setSnapshot((current) => ({ ...current, settings: persistedSettings, accounts: result.accounts }));
-        applyPersistedSettings(persistedSettings);
+        commitAuthoritativeAccountSnapshot(persistedSettings, result.accounts, result.settingsVersion);
         closeAccountDialog();
         if (quickAction) {
           await runAccountQuickAction(quickAction, result.accountId);
@@ -3687,10 +3736,10 @@ export function App(): ReactElement {
       persist: async (patch) => {
         const result = await window.rd.updateSettings(patch);
         persistedSettingsRef.current = result;
-        const apply = (current: UiSnapshot): UiSnapshot => ({
-          ...current,
+        const apply = (current: UiSnapshot): UiSnapshot => applyAuthoritativeAccountUpdate(current, {
           settings: mergeAccountToggleSettings(current.settings, result)
         });
+        snapshotCoordinatorRef.current?.mutate(apply);
         snapshotRef.current = apply(snapshotRef.current);
         if (masterSnapshotRef.current) {
           masterSnapshotRef.current = apply(masterSnapshotRef.current);
@@ -3736,8 +3785,7 @@ export function App(): ReactElement {
       await runQueuedSettingsMutation(async () => {
         await persistDraftSettingsDirect();
         const result = await window.rd.deleteAccount({ action: "delete", kind: "debridlink-api", accountId: key.id });
-        setSnapshot((current) => ({ ...current, settings: result.settings, accounts: result.accounts }));
-        applyPersistedSettings(result.settings);
+        commitAuthoritativeAccountSnapshot(result.settings, result.accounts, result.settingsVersion);
         showToast("Key entfernt", 2000);
       });
     }, (error) => { showToast(`Entfernen fehlgeschlagen: ${String(error)}`, 3200); });
@@ -3775,8 +3823,7 @@ export function App(): ReactElement {
           await persistDraftSettingsDirect();
           for (const selectedRow of rows) {
             const result = await window.rd.deleteAccount(buildAccountDeleteCommand(selectedRow.editTarget));
-            setSnapshot((current) => ({ ...current, settings: result.settings, accounts: result.accounts }));
-            applyPersistedSettings(result.settings);
+            commitAuthoritativeAccountSnapshot(result.settings, result.accounts, result.settingsVersion);
             if (selectedRow.entry.service === "alldebrid") {
               setAllDebridHostInfo(null);
             }
