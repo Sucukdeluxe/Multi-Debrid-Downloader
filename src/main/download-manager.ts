@@ -2322,6 +2322,47 @@ export class DownloadManager extends EventEmitter {
     unrestrictRetries: number;
   }>();
 
+  private static readonly DIRECT_LINK_CACHE_TTL_MS = 25 * 60_000;
+  private static readonly DIRECT_LINK_CACHE_MAX_REUSES = 8;
+  private cachedDirectLinkByItem = new Map<string, {
+    unrestricted: Awaited<ReturnType<DebridService["unrestrictLink"]>>;
+    cachedAt: number;
+    url: string;
+    reuseCount: number;
+  }>();
+
+  private getReusableCachedDirectLink(
+    item: DownloadItem,
+    now = nowMs()
+  ): { unrestricted: Awaited<ReturnType<DebridService["unrestrictLink"]>>; reuseCount: number } | null {
+    const entry = this.cachedDirectLinkByItem.get(item.id);
+    if (!entry) return null;
+    if (
+      entry.url !== item.url
+      || !entry.unrestricted.directUrl
+      || now - entry.cachedAt >= DownloadManager.DIRECT_LINK_CACHE_TTL_MS
+      || entry.reuseCount >= DownloadManager.DIRECT_LINK_CACHE_MAX_REUSES
+      || !this.isProviderConfigured(entry.unrestricted.provider)
+    ) {
+      this.cachedDirectLinkByItem.delete(item.id);
+      return null;
+    }
+    entry.reuseCount += 1;
+    return { unrestricted: entry.unrestricted, reuseCount: entry.reuseCount };
+  }
+
+  private shouldInvalidateCachedDirectLinkOnError(error: unknown, errorText: string): boolean {
+    if (error instanceof RealDebridRepresentationChangedError) return true;
+    if (error instanceof RealDebridDownloadBackoffError) return false;
+    if (error instanceof DiskCapacityError) return false;
+    if (/direct_link_retry_exhausted:/i.test(errorText)) return true;
+    if (isHttp416Text(errorText) || isPermanentLinkError(errorText) || isHosterUnavailableError(errorText)) return true;
+    if (/\bHTTP\s*(401|403|404|410|416)\b|status[=:\s]+(401|403|404|410|416)\b|expired|abgelaufen|text\/html|invalid link|range_ignored_on_resume/i.test(errorText)) {
+      return true;
+    }
+    return false;
+  }
+
   private http416FreshRestartByItem = new Map<string, number>();
 
   private representationRelinksByItem = new Map<string, number>();
@@ -2764,6 +2805,7 @@ export class DownloadManager extends EventEmitter {
       }
     }
     if (clearedProviderFailures > 0) {
+      this.cachedDirectLinkByItem.clear();
       logger.info(`Settings-Update: ${clearedProviderFailures} Provider-Failure(s) gecleart wegen geaenderter Credentials`);
     }
 
@@ -8374,6 +8416,7 @@ export class DownloadManager extends EventEmitter {
     this.providerStartReservations.clear();
     this.pacedStartReservationByItem.clear();
     this.retryStateByItem.clear();
+    this.cachedDirectLinkByItem.clear();
     this.itemContributedBytes.clear();
     this.reservedTargetPaths.clear();
     this.claimedTargetPathByItem.clear();
@@ -8488,6 +8531,7 @@ export class DownloadManager extends EventEmitter {
     this.providerStartReservations.clear();
     this.pacedStartReservationByItem.clear();
     this.retryStateByItem.clear();
+    this.cachedDirectLinkByItem.clear();
     this.itemContributedBytes.clear();
     this.reservedTargetPaths.clear();
     this.claimedTargetPathByItem.clear();
@@ -8703,6 +8747,7 @@ export class DownloadManager extends EventEmitter {
     this.providerStartReservations.clear();
     this.pacedStartReservationByItem.clear();
     this.retryStateByItem.clear();
+    this.cachedDirectLinkByItem.clear();
     this.lastGlobalProgressBytes = this.session.totalDownloadedBytes;
     this.lastGlobalProgressAt = nowMs();
     this.speedEvents = [];
@@ -12887,64 +12932,86 @@ export class DownloadManager extends EventEmitter {
             throw error;
           }
         }
-        const unrestrictTimeoutMs = resolveUnrestrictTimeoutBudgetMs(
-          getUnrestrictTimeoutMs(),
-          preferredLeadProvider,
-          this.settings,
-          item.url
-        );
-        active.phase = "validating";
-        active.phaseStartedAt = nowMs();
-        active.phaseDeadlineAt = active.phaseStartedAt + unrestrictTimeoutMs;
-        const unrestrictTimeoutSignal = AbortSignal.timeout(unrestrictTimeoutMs);
-        const unrestrictedSignal = AbortSignal.any([active.abortController.signal, unrestrictTimeoutSignal]);
-        let unrestricted;
-        try {
-          unrestricted = await runWithConversionTrace(
-            {
-              itemId: item.id,
-              itemName: item.fileName || item.id,
-              link: item.url,
-              providerOrder: (this.settings.providerOrder || []).join(",") || String(this.getExpectedProviderForItem(item) || "?")
-            },
-            async () => {
-              traceConversionNote("slots", this.describeSlotOccupancy());
-              traceConversionNote("retry", Number(active.unrestrictRetries || 0));
-              try {
-                return await this.debridService.unrestrictLink(item.url, unrestrictedSignal, undefined, preferredLeadProvider);
-              } catch (innerError) {
-                if (!active.abortController.signal.aborted && unrestrictTimeoutSignal.aborted) {
-                  traceConversionPhase({
-                    phase: "caller-timeout",
-                    outcome: "timeout",
-                    detail: `Caller-Budget ${Math.ceil(unrestrictTimeoutMs / 1000)}s erschoepft (siehe letzte Phase fuer in-flight Provider/Account)`
-                  });
+        const reusedCached = this.getReusableCachedDirectLink(item);
+        let unrestricted: Awaited<ReturnType<DebridService["unrestrictLink"]>>;
+        let usedCachedDirectLink = false;
+        if (reusedCached) {
+          unrestricted = reusedCached.unrestricted;
+          usedCachedDirectLink = true;
+          this.logPackageForItem(item, "INFO", "Direktlink aus Cache wiederverwendet", {
+            provider: unrestricted.provider,
+            accountId: unrestricted.sourceAccountId || "",
+            accountLabel: unrestricted.sourceAccountLabel || "",
+            reuseCount: reusedCached.reuseCount,
+            directUrl: unrestricted.directUrl
+          });
+        } else {
+          const unrestrictTimeoutMs = resolveUnrestrictTimeoutBudgetMs(
+            getUnrestrictTimeoutMs(),
+            preferredLeadProvider,
+            this.settings,
+            item.url
+          );
+          active.phase = "validating";
+          active.phaseStartedAt = nowMs();
+          active.phaseDeadlineAt = active.phaseStartedAt + unrestrictTimeoutMs;
+          const unrestrictTimeoutSignal = AbortSignal.timeout(unrestrictTimeoutMs);
+          const unrestrictedSignal = AbortSignal.any([active.abortController.signal, unrestrictTimeoutSignal]);
+          try {
+            unrestricted = await runWithConversionTrace(
+              {
+                itemId: item.id,
+                itemName: item.fileName || item.id,
+                link: item.url,
+                providerOrder: (this.settings.providerOrder || []).join(",") || String(this.getExpectedProviderForItem(item) || "?")
+              },
+              async () => {
+                traceConversionNote("slots", this.describeSlotOccupancy());
+                traceConversionNote("retry", Number(active.unrestrictRetries || 0));
+                try {
+                  return await this.debridService.unrestrictLink(item.url, unrestrictedSignal, undefined, preferredLeadProvider);
+                } catch (innerError) {
+                  if (!active.abortController.signal.aborted && unrestrictTimeoutSignal.aborted) {
+                    traceConversionPhase({
+                      phase: "caller-timeout",
+                      outcome: "timeout",
+                      detail: `Caller-Budget ${Math.ceil(unrestrictTimeoutMs / 1000)}s erschoepft (siehe letzte Phase fuer in-flight Provider/Account)`
+                    });
+                  }
+                  throw innerError;
                 }
-                throw innerError;
+              }
+            );
+          } catch (unrestrictError) {
+            if (!active.abortController.signal.aborted && unrestrictTimeoutSignal.aborted) {
+              this.recordProviderFailure(cooldownProvider);
+              throw new Error(`Unrestrict Timeout nach ${Math.ceil(unrestrictTimeoutMs / 1000)}s`);
+            }
+            const errText = compactErrorText(unrestrictError);
+            const offlineConfirmation = await this.confirmSourceOfflineAfterFailure(item, errText, active.abortController.signal);
+            if (offlineConfirmation) {
+              throw new Error(`source_link_offline:${offlineConfirmation}:${errText}`);
+            }
+            if (isProviderUnrestrictFailure(errText) && !isHosterUnavailableError(errText) && !parseRealDebridFileCooldownRetry(errText)) {
+              this.recordProviderFailure(cooldownProvider);
+              const backoffKind = classifyProviderUnrestrictBackoff(errText);
+              if (backoffKind) {
+                const busyCooldownMs = backoffKind === "temporary"
+                  ? Math.min(180000, 20000 + Number(active.unrestrictRetries || 0) * 10000)
+                  : Math.min(60000, 12000 + Number(active.unrestrictRetries || 0) * 3000);
+                this.applyProviderBusyBackoff(cooldownProvider, busyCooldownMs);
               }
             }
-          );
-        } catch (unrestrictError) {
-          if (!active.abortController.signal.aborted && unrestrictTimeoutSignal.aborted) {
-            this.recordProviderFailure(cooldownProvider);
-            throw new Error(`Unrestrict Timeout nach ${Math.ceil(unrestrictTimeoutMs / 1000)}s`);
+            throw unrestrictError;
           }
-          const errText = compactErrorText(unrestrictError);
-          const offlineConfirmation = await this.confirmSourceOfflineAfterFailure(item, errText, active.abortController.signal);
-          if (offlineConfirmation) {
-            throw new Error(`source_link_offline:${offlineConfirmation}:${errText}`);
+          if (unrestricted.directUrl) {
+            this.cachedDirectLinkByItem.set(item.id, {
+              unrestricted,
+              cachedAt: nowMs(),
+              url: item.url,
+              reuseCount: 0
+            });
           }
-          if (isProviderUnrestrictFailure(errText) && !isHosterUnavailableError(errText) && !parseRealDebridFileCooldownRetry(errText)) {
-            this.recordProviderFailure(cooldownProvider);
-            const backoffKind = classifyProviderUnrestrictBackoff(errText);
-            if (backoffKind) {
-              const busyCooldownMs = backoffKind === "temporary"
-                ? Math.min(180000, 20000 + Number(active.unrestrictRetries || 0) * 10000)
-                : Math.min(60000, 12000 + Number(active.unrestrictRetries || 0) * 3000);
-              this.applyProviderBusyBackoff(cooldownProvider, busyCooldownMs);
-            }
-          }
-          throw unrestrictError;
         }
         if (active.abortController.signal.aborted) {
           throw new Error(`aborted:${active.abortReason}`);
@@ -12961,7 +13028,9 @@ export class DownloadManager extends EventEmitter {
         item.providerLabel = unrestricted.providerLabel;
         item.providerAccountId = unrestricted.sourceAccountId;
         item.providerAccountLabel = unrestricted.sourceAccountLabel;
-        item.retries += unrestricted.retriesUsed;
+        if (!usedCachedDirectLink) {
+          item.retries += unrestricted.retriesUsed;
+        }
         const unrestrictedFileName = sanitizeFilename(unrestricted.fileName || filenameFromUrl(item.url));
         if (!looksLikeOpaqueFilename(unrestrictedFileName) || looksLikeOpaqueFilename(item.fileName)) {
           item.fileName = unrestrictedFileName;
@@ -13213,6 +13282,7 @@ export class DownloadManager extends EventEmitter {
         this.persistSoon();
         this.emitState();
         this.retryStateByItem.delete(item.id);
+        this.cachedDirectLinkByItem.delete(item.id);
         return;
       } catch (error) {
         if (this.session.items[item.id] !== item) {
@@ -13247,6 +13317,7 @@ export class DownloadManager extends EventEmitter {
           item.totalBytes = null;
           this.dropItemContribution(item.id);
           this.retryStateByItem.delete(item.id);
+          this.cachedDirectLinkByItem.delete(item.id);
         } else if (reason === "stop") {
           this.logPackageForItem(item, "WARN", "Download gestoppt", {
             reason
@@ -13347,6 +13418,7 @@ export class DownloadManager extends EventEmitter {
             active.genericErrorRetries = Math.floor((active.genericErrorRetries || 0) / 2);
             const oldProvider = item.provider;
             item.provider = null;
+            this.cachedDirectLinkByItem.delete(item.id);
             if (oldProvider) {
               this.providerFailures.delete(oldProvider);
             }
@@ -13438,6 +13510,9 @@ export class DownloadManager extends EventEmitter {
             error: errorText,
             abortReason: reason || "none"
           });
+          if (this.shouldInvalidateCachedDirectLinkOnError(error, errorText)) {
+            this.cachedDirectLinkByItem.delete(item.id);
+          }
           if (error instanceof RealDebridRepresentationChangedError) {
             item.lastError = error.message;
             item.retries += 1;
@@ -13452,14 +13527,23 @@ export class DownloadManager extends EventEmitter {
               active.genericErrorRetries += 1;
               item.retries += 1;
               const delayMs = getRealDebridDownloadRetryDelay(error, active.genericErrorRetries);
+              const keepsCachedLink = this.cachedDirectLinkByItem.has(item.id);
               this.logPackageForItem(item, "WARN", "Real-Debrid-Downloadfehler: nur diese Datei wird wiederholt", {
                 status: error.status,
                 delayMs,
                 retryAfterMs: error.retryAfterMs,
                 retry: active.genericErrorRetries,
+                reusedCachedLink: keepsCachedLink,
                 globalReconnect: false
               });
-              this.queueRetry(item, active, delayMs, `Downloadserver HTTP ${error.status}, neuer Link in ${Math.ceil(delayMs / 1000)}s`);
+              this.queueRetry(
+                item,
+                active,
+                delayMs,
+                keepsCachedLink
+                  ? `Downloadserver HTTP ${error.status}, erneuter Versuch in ${Math.ceil(delayMs / 1000)}s`
+                  : `Downloadserver HTTP ${error.status}, neuer Link in ${Math.ceil(delayMs / 1000)}s`
+              );
             } else {
               item.status = "failed";
               item.fullStatus = `Fehler: ${item.lastError}`;
@@ -13467,6 +13551,7 @@ export class DownloadManager extends EventEmitter {
               item.updatedAt = nowMs();
               this.recordRunOutcome(item.id, "failed");
               this.retryStateByItem.delete(item.id);
+              this.cachedDirectLinkByItem.delete(item.id);
               this.refreshPackageStatus(pkg);
             }
             this.persistSoon();
@@ -13635,6 +13720,7 @@ export class DownloadManager extends EventEmitter {
             active.genericErrorRetries = Math.floor((active.genericErrorRetries || 0) / 2);
             const oldProvider = item.provider;
             item.provider = null;
+            this.cachedDirectLinkByItem.delete(item.id);
             if (oldProvider) {
               this.providerFailures.delete(oldProvider);
             }
