@@ -709,6 +709,8 @@ export function resetRealDebridRuntimeStateForTests(): void {
   skippedProviderLoggedAt.clear();
   realDebridLockedFiles.clear();
   realDebridFairUsePacing = { lastFairUseAt: 0, nextAt: 0 };
+  realDebridConsecutiveFairUseFiles = 0;
+  realDebridLastConsecutiveFairUseLink = "";
   resetAccountRuntimeSessionForProvider("realdebrid");
 }
 
@@ -786,6 +788,8 @@ const REAL_DEBRID_LOCKED_FILES_LIMIT = 20_000;
 const REAL_DEBRID_LINK_CHECK_TIMEOUT_MS = 15_000;
 const realDebridLockedFiles = new Map<string, number>();
 let realDebridFairUsePacing = { lastFairUseAt: 0, nextAt: 0 };
+let realDebridConsecutiveFairUseFiles = 0;
+let realDebridLastConsecutiveFairUseLink = "";
 
 function noteRealDebridLockedFile(link: string): number {
   const key = canonicalRealDebridLink(link);
@@ -4870,7 +4874,10 @@ export class DebridService {
     let lastFairUsageError: unknown = null;
     let lastFairUsageAccountLabel = "";
     const initialAvailableCount = this.getAvailableRealDebridAccounts(settings).length;
-    const totalFairUsageBudget = Math.max(REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS, initialAvailableCount > 1 ? initialAvailableCount + 1 : REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS);
+    const sustainedFairUse = realDebridConsecutiveFairUseFiles >= 5;
+    const totalFairUsageBudget = sustainedFairUse
+      ? Math.max(1, initialAvailableCount)
+      : Math.max(REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS, initialAvailableCount > 1 ? initialAvailableCount + 1 : REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS);
     if (initialAvailableCount > 0) {
       const pacingWaitMs = reserveRealDebridFairUsePacingWait();
       if (pacingWaitMs > 0) {
@@ -4890,9 +4897,11 @@ export class DebridService {
         : this.selectRealDebridAccount(available);
       attempted.add(account.id);
       const hasOtherAccounts = available.length > 1;
-      const perAccountFairUsageLimit = hasOtherAccounts
-        ? (attempted.size === 1 ? 2 : 1)
-        : Math.max(1, totalFairUsageBudget - fairUsage.attempts);
+      const perAccountFairUsageLimit = sustainedFairUse
+        ? 1
+        : (hasOtherAccounts
+          ? (attempted.size === 1 ? 2 : 1)
+          : Math.max(1, totalFairUsageBudget - fairUsage.attempts));
       realDebridInFlight.set(account.id, (realDebridInFlight.get(account.id) || 0) + 1);
       recordAccountRuntimeAttempt("realdebrid", account.id);
       try {
@@ -4905,6 +4914,8 @@ export class DebridService {
           signal
         );
         realDebridAccountCooldowns.delete(account.id);
+        realDebridConsecutiveFairUseFiles = 0;
+        realDebridLastConsecutiveFairUseLink = "";
         const lockedBefore = noteRealDebridUnlockedFile(link);
         if (lockedBefore > 0 || fairUsage.attempts > 0) {
           logger.info(`Real-Debrid ${account.label}: Fair Use: Datei freigegeben (Versuch ${fairUsage.attempts + 1}, vorher ${lockedBefore}× pausiert): ${filenameFromUrl(link) || link}`);
@@ -4946,6 +4957,11 @@ export class DebridService {
             continue;
           }
           const reason = error instanceof RealDebridUnlockedLinkError ? `, ${error.message}` : "";
+          const canonicalLocked = canonicalRealDebridLink(link);
+          if (canonicalLocked !== realDebridLastConsecutiveFairUseLink) {
+            realDebridConsecutiveFairUseFiles += 1;
+            realDebridLastConsecutiveFairUseLink = canonicalLocked;
+          }
           const parkMs = noteRealDebridLockedFile(link);
           logger.info(`Real-Debrid ${account.label}: Fair Use, ${fairUsage.attempts} Versuche ohne Freigabe${reason}, neuer Versuch in ${Math.round(parkMs / 60_000)} min: ${filenameFromUrl(link) || link}`);
           throw new Error(`real_debrid_file_cooldown:${parkMs}:Real-Debrid: Datei derzeit nicht freigegeben (Fair Use)`);
@@ -4976,6 +4992,11 @@ export class DebridService {
     }
     if (lastFairUsageError) {
       const reason = lastFairUsageError instanceof RealDebridUnlockedLinkError ? `, ${lastFairUsageError.message}` : "";
+      const canonicalLocked = canonicalRealDebridLink(link);
+      if (canonicalLocked !== realDebridLastConsecutiveFairUseLink) {
+        realDebridConsecutiveFairUseFiles += 1;
+        realDebridLastConsecutiveFairUseLink = canonicalLocked;
+      }
       const parkMs = noteRealDebridLockedFile(link);
       logger.info(`Real-Debrid ${lastFairUsageAccountLabel || "Pool"}: Fair Use, ${fairUsage.attempts} Versuche ohne Freigabe${reason}, neuer Versuch in ${Math.round(parkMs / 60_000)} min: ${filenameFromUrl(link) || link}`);
       throw new Error(`real_debrid_file_cooldown:${parkMs}:Real-Debrid: Datei derzeit nicht freigegeben (Fair Use)`);
