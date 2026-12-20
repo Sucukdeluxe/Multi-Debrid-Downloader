@@ -2963,7 +2963,9 @@ export class DownloadManager extends EventEmitter {
       if (item.status !== "queued" && item.status !== "reconnect_wait") {
         continue;
       }
-      const retryAt = this.retryAfterByItem.get(itemId) || 0;
+      const itemRetryAt = this.retryAfterByItem.get(itemId) || 0;
+      const pkgDeferAt = this.realDebridPackageDeferUntil.get(pkg.id) || 0;
+      const retryAt = Math.max(itemRetryAt, pkgDeferAt);
       const failureKey = this.getProviderFailureKeyForItem(item);
       const cooldownAt = this.providerFailures.get(failureKey)?.cooldownUntil || 0;
       if (retryAt > now) {
