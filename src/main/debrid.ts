@@ -700,6 +700,22 @@ function logSkippedProvider(key: string, message: string): void {
   logger.info(message);
 }
 
+export function resetRealDebridFairUseRuntimeState(): void {
+  realDebridLockedFiles.clear();
+  realDebridFairUsePacing = { lastFairUseAt: 0, nextAt: 0 };
+  realDebridConsecutiveFairUseFiles = 0;
+  realDebridLastConsecutiveFairUseLink = "";
+  for (const [accountId, detail] of realDebridAccountCooldowns) {
+    if (/fair[ _-]?use/i.test(detail.message)) {
+      realDebridAccountCooldowns.delete(accountId);
+    }
+  }
+}
+
+export function isRealDebridSustainedFairUse(): boolean {
+  return realDebridConsecutiveFairUseFiles >= 5;
+}
+
 export function resetRealDebridRuntimeStateForTests(): void {
   realDebridAccountCooldowns.clear();
   realDebridInFlight.clear();
@@ -707,10 +723,7 @@ export function resetRealDebridRuntimeStateForTests(): void {
   realDebridStickyAccountId = "";
   realDebridStickyCount = 0;
   skippedProviderLoggedAt.clear();
-  realDebridLockedFiles.clear();
-  realDebridFairUsePacing = { lastFairUseAt: 0, nextAt: 0 };
-  realDebridConsecutiveFairUseFiles = 0;
-  realDebridLastConsecutiveFairUseLink = "";
+  resetRealDebridFairUseRuntimeState();
   resetAccountRuntimeSessionForProvider("realdebrid");
 }
 
@@ -866,10 +879,44 @@ async function checkRealDebridDownloadLink(directUrl: string, signal?: AbortSign
   }
 }
 
+const realDebridParisDateFormatter = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Europe/Paris",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit"
+});
+const realDebridParisTimeFormatter = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Europe/Paris",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false
+});
+
+export function getRealDebridParisDayKey(now = Date.now()): string {
+  const parts = realDebridParisDateFormatter.formatToParts(new Date(now));
+  const year = parts.find((part) => part.type === "year")?.value || "1970";
+  const month = parts.find((part) => part.type === "month")?.value || "01";
+  const day = parts.find((part) => part.type === "day")?.value || "01";
+  return `${year}-${month}-${day}`;
+}
+
+export function msUntilNextRealDebridDailyReset(now = Date.now()): number {
+  const currentDay = getRealDebridParisDayKey(now);
+  const parts = realDebridParisTimeFormatter.formatToParts(new Date(now));
+  const hour = Number(parts.find((part) => part.type === "hour")?.value || 0) % 24;
+  const minute = Number(parts.find((part) => part.type === "minute")?.value || 0);
+  const second = Number(parts.find((part) => part.type === "second")?.value || 0);
+  const elapsedMs = ((hour * 3600) + (minute * 60) + second) * 1000 + (now % 1000);
+  let remainingMs = Math.max(15_000, (86_400_000 - elapsedMs) + 15_000);
+  if (getRealDebridParisDayKey(now + remainingMs) === currentDay) {
+    remainingMs += 3_600_000;
+  }
+  return remainingMs;
+}
+
 function realDebridDailyResetMs(now = Date.now()): number {
-  const midnight = new Date(now);
-  midnight.setHours(24, 0, 0, 0);
-  return Math.max(60_000, midnight.getTime() - now);
+  return msUntilNextRealDebridDailyReset(now);
 }
 
 export interface RealDebridPoolLimitStatus {
@@ -4869,6 +4916,7 @@ export class DebridService {
     signal?: AbortSignal
   ): Promise<UnrestrictedLink> {
     const failures: string[] = [];
+    const fairUsageDetails: string[] = [];
     const attempted = new Set<string>();
     const fairUsage = { attempts: 0 };
     let lastFairUsageError: unknown = null;
@@ -4935,7 +4983,8 @@ export class DebridService {
           ...result,
           sourceLabel: account.kind === "api" ? "API" : "Web",
           sourceAccountId: account.id,
-          sourceAccountLabel: account.label
+          sourceAccountLabel: account.label,
+          unlockedFromFairUse: lockedBefore > 0
         };
       } catch (error) {
         if (signal?.aborted) {
@@ -4945,6 +4994,10 @@ export class DebridService {
         if (isRealDebridFairUsageError(error)) {
           lastFairUsageError = error;
           lastFairUsageAccountLabel = account.label;
+          const detailTag = error instanceof RealDebridApiError
+            ? `${account.label}:${error.status}/${error.apiErrorCode ?? error.apiError}`
+            : `${account.label}:${compactErrorText(error).slice(0, 40)}`;
+          fairUsageDetails.push(detailTag);
           realDebridStickyAccountId = "";
           realDebridStickyCount = 0;
           const lockedIndex = available.findIndex((candidate) => candidate.id === account.id);
@@ -4963,7 +5016,8 @@ export class DebridService {
             realDebridLastConsecutiveFairUseLink = canonicalLocked;
           }
           const parkMs = noteRealDebridLockedFile(link);
-          logger.info(`Real-Debrid ${account.label}: Fair Use, ${fairUsage.attempts} Versuche ohne Freigabe${reason}, neuer Versuch in ${Math.round(parkMs / 60_000)} min: ${filenameFromUrl(link) || link}`);
+          const accountsTrace = fairUsageDetails.length > 0 ? ` [${fairUsageDetails.join(", ")}]` : "";
+          logger.info(`Real-Debrid ${account.label}: Fair Use, ${fairUsage.attempts} Versuche ohne Freigabe${reason}, neuer Versuch in ${Math.round(parkMs / 60_000)} min: ${filenameFromUrl(link) || link}${accountsTrace}`);
           throw new Error(`real_debrid_file_cooldown:${parkMs}:Real-Debrid: Datei derzeit nicht freigegeben (Fair Use)`);
         }
         const failure = this.classifyRealDebridFailure(error);
@@ -4998,7 +5052,8 @@ export class DebridService {
         realDebridLastConsecutiveFairUseLink = canonicalLocked;
       }
       const parkMs = noteRealDebridLockedFile(link);
-      logger.info(`Real-Debrid ${lastFairUsageAccountLabel || "Pool"}: Fair Use, ${fairUsage.attempts} Versuche ohne Freigabe${reason}, neuer Versuch in ${Math.round(parkMs / 60_000)} min: ${filenameFromUrl(link) || link}`);
+      const accountsTrace = fairUsageDetails.length > 0 ? ` [${fairUsageDetails.join(", ")}]` : "";
+      logger.info(`Real-Debrid ${lastFairUsageAccountLabel || "Pool"}: Fair Use, ${fairUsage.attempts} Versuche ohne Freigabe${reason}, neuer Versuch in ${Math.round(parkMs / 60_000)} min: ${filenameFromUrl(link) || link}${accountsTrace}`);
       throw new Error(`real_debrid_file_cooldown:${parkMs}:Real-Debrid: Datei derzeit nicht freigegeben (Fair Use)`);
     }
     throw realDebridUnavailableError(this.getConfiguredRealDebridAccounts(settings), failures, settings);
