@@ -2127,6 +2127,10 @@ export class DownloadManager extends EventEmitter {
     this.cachedRealDebridAccountKey = "";
   }
 
+  public getSettingsSnapshotVersion(): number {
+    return this.settingsSnapshotVersion;
+  }
+
   private lastEmittedItemHashes = new Map<string, string>();
   private lastEmittedPackageHashes = new Map<string, string>();
   private lastEmittedItemVersions = new Map<string, {
@@ -2654,7 +2658,7 @@ export class DownloadManager extends EventEmitter {
     this.settings.debridAccountStatuses = map;
     this.invalidateSettingsSnapshotCache();
     void saveSettingsAsync(this.storagePaths, this.settings).catch((err) => logger.warn(`saveSettingsAsync Fehler (account-status): ${compactErrorText(err as Error)}`));
-    this.emitState();
+    this.emitState(true);
   }
 
   public setSettings(next: AppSettings, opts?: { suppressRetroactiveCleanup?: boolean; settingsOnlyImport?: boolean }): void {
@@ -2787,7 +2791,7 @@ export class DownloadManager extends EventEmitter {
         this.applyRetroactiveCleanupPolicy();
       }
     }
-    this.emitState();
+    this.emitState(true);
   }
 
   private releaseMegaDebridResetParks(): number {
@@ -3366,6 +3370,7 @@ export class DownloadManager extends EventEmitter {
 
     return {
       snapshotRevision: ++this.snapshotRevision,
+      settingsVersion: this.settingsSnapshotVersion,
       rotationEvents: getRecentRotationEvents(40),
       accountRuntime: createAccountRuntimeEntries(
         header.rendererState.accounts,
@@ -3414,6 +3419,7 @@ export class DownloadManager extends EventEmitter {
 
     return {
       snapshotRevision: ++this.snapshotRevision,
+      settingsVersion: this.settingsSnapshotVersion,
       rotationEvents: getRecentRotationEvents(40),
       accountRuntime: createAccountRuntimeEntries(header.rendererState.accounts, Object.values(snapshotSession.items), now),
       settings: header.rendererState.settings,
@@ -10495,6 +10501,25 @@ export class DownloadManager extends EventEmitter {
     }
   }
 
+  private getPostProcessBacklogCounts(): { waitingExtractDonePackages: number; waitingAudioStrip: number } {
+    let waitingExtractDonePackages = 0;
+    for (const waiter of this.packagePostProcessWaiters) {
+      const pkg = this.session.packages[waiter.packageId];
+      if (pkg && this.areAllPackageItemRefsFinished(pkg)) {
+        waitingExtractDonePackages += 1;
+      }
+    }
+    const waitingAudioStrip = this.settings.keepGermanAudioOnly
+      ? this.deferredAudioStripLimiter.snapshot().waiting
+      : 0;
+    return { waitingExtractDonePackages, waitingAudioStrip };
+  }
+
+  private isPostProcessBackpressureActive(): boolean {
+    const { waitingExtractDonePackages, waitingAudioStrip } = this.getPostProcessBacklogCounts();
+    return waitingExtractDonePackages >= 4 || (waitingAudioStrip >= 6 && waitingExtractDonePackages >= 2);
+  }
+
   private effectivePostProcessConcurrency(): number {
     const configured = Math.max(1, Math.min(8, this.settings.maxParallelExtract || 1));
     if (this.settings.keepGermanAudioOnly && this.deferredAudioStripLimiter.snapshot().waiting >= 6) {
@@ -10539,6 +10564,13 @@ export class DownloadManager extends EventEmitter {
       this.packagePostProcessActive += 1;
       return;
     }
+    const waitingPackage = this.session.packages[packageId];
+    if (waitingPackage && this.areAllPackageItemRefsFinished(waitingPackage) && !waitingPackage.postProcessLabel) {
+      waitingPackage.postProcessLabel = "Entpacken (Warteschlange)";
+      waitingPackage.updatedAt = nowMs();
+      this.markPackageDirty(packageId);
+      this.emitState();
+    }
     await new Promise<void>((resolve) => {
       this.packagePostProcessWaiters.push({ packageId, resolve });
     });
@@ -10549,6 +10581,7 @@ export class DownloadManager extends EventEmitter {
       this.packagePostProcessActive -= 1;
     }
     this.drainPostProcessWaiters();
+    this.notifyScheduler();
   }
 
   private runPackagePostProcessing(packageId: string): Promise<void> {
@@ -10556,6 +10589,15 @@ export class DownloadManager extends EventEmitter {
     const existing = this.packagePostProcessTasks.get(packageId);
     if (existing) {
       this.hybridExtractRequeue.add(packageId);
+      if (this.packagePostProcessWaiters.some((waiter) => waiter.packageId === packageId)) {
+        const waitingPackage = this.session.packages[packageId];
+        if (waitingPackage && this.areAllPackageItemRefsFinished(waitingPackage) && !waitingPackage.postProcessLabel) {
+          waitingPackage.postProcessLabel = "Entpacken (Warteschlange)";
+          waitingPackage.updatedAt = nowMs();
+          this.markPackageDirty(packageId);
+          this.emitState();
+        }
+      }
       return existing;
     }
 
@@ -12436,8 +12478,21 @@ export class DownloadManager extends EventEmitter {
       }
     }
 
+    const postProcessBackpressure = this.isPostProcessBackpressureActive();
     let chosenCandidate: PackageFocusCandidate<{ packageId: string; itemId: string }> | null = null;
-    if (diskPressure) {
+    if (postProcessBackpressure) {
+      const startedCandidates = candidates.filter((candidate) => candidate.hasProgress || candidate.activeCount > 0);
+      if (startedCandidates.length > 0) {
+        chosenCandidate = chooseFocusedPackageCandidate(startedCandidates, {
+          spread: false,
+          maxActivePackages: 1,
+          activePackageIds
+        });
+      } else {
+        noteWakeAt(now + 2000);
+        return null;
+      }
+    } else if (diskPressure) {
       const startedCandidates = candidates.filter((candidate) => candidate.hasProgress || candidate.activeCount > 0);
       if (startedCandidates.length > 0) {
         chosenCandidate = chooseFocusedPackageCandidate(startedCandidates, {
@@ -16875,6 +16930,7 @@ export class DownloadManager extends EventEmitter {
                 } finally {
                   releaseHybridAudioSlot?.();
                   this.drainPostProcessWaiters();
+                  this.notifyScheduler();
                 }
               }
               await this.runHybridArtifactCleanup(pkg, hybridShouldAbort);
@@ -17872,6 +17928,7 @@ export class DownloadManager extends EventEmitter {
           } finally {
             releaseAudioSlot?.();
             this.drainPostProcessWaiters();
+            this.notifyScheduler();
           }
         }
       }

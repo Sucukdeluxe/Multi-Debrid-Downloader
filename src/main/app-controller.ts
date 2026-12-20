@@ -868,7 +868,7 @@ export class AppController {
     if (checkedStatus) this.manager.applyDebridAccountStatuses([checkedStatus]);
     const state = createRendererState(this.settings);
     this.audit("INFO", "Account aktualisiert", { action: command.action, kind: command.kind, accountId: applied.response.accountId });
-    return { ...applied.response, ...state };
+    return { ...applied.response, ...state, settingsVersion: this.manager.getSettingsSnapshotVersion() };
   }
 
   public revealAccountSecret(request: AccountSecretRequest): AccountSecretResult {

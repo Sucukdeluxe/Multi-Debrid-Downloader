@@ -470,6 +470,7 @@ export interface AccountCommandResult {
   accountId: string | null;
   settings: RendererSettings;
   accounts: RendererAccount[];
+  settingsVersion?: number;
 }
 
 export interface AccountCredentialCheckInput {
@@ -745,6 +746,7 @@ export interface UiSnapshot {
     retryAt: number;
   }>;
   snapshotRevision?: number;
+  settingsVersion?: number;
   payloadKind?: "full" | "delta";
   removedItemIds?: string[];
   removedPackageIds?: string[];
