@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { CredentialProtector } from "./credential-protection";
 
 export type ArchivePasswordAttemptEvent = {
@@ -26,6 +26,7 @@ type AttemptMetadata = Omit<ArchivePasswordAttemptEvent, "password"> & {
 type Envelope = { type: "safe-storage"; payload: string };
 type Store = { version: 1; events: AttemptMetadata[]; candidates: Record<string, Envelope>; droppedEvents: number };
 type Pending = { event: AttemptMetadata; envelope?: Envelope };
+type AttemptEnvelopeCacheEntry = { passwordDigest: string; candidateId: string; envelope: Envelope };
 type Context = {
   baseDir: string;
   protector?: CredentialProtector;
@@ -34,6 +35,7 @@ type Context = {
   pending: Pending[];
   dirty: boolean;
   attemptKeyToCandidateId: Map<string, string>;
+  attemptEnvelopeCache: Map<string, AttemptEnvelopeCacheEntry>;
   debounceTimer?: NodeJS.Timeout;
   processing?: Promise<void>;
   storageState: "available" | "empty" | "read_failed" | "write_failed" | "unsafe_path";
@@ -43,7 +45,8 @@ const MAX_EVENTS = 5000;
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_PASSWORD_BYTES = 8192;
 const MAX_ENVELOPE_BYTES = 32 * 1024;
-const PERSIST_DEBOUNCE_MS = 3000;
+const PERSIST_DEBOUNCE_MS = 30_000;
+const ephemeralDigestKey = randomBytes(32);
 const DIRECTORY_NAME = "archive-password-diagnostics";
 const FILE_NAME = "attempts.json";
 const outcomes = new Set(["success", "wrong_password", "crc_error", "error", "aborted", "timeout"]);
@@ -82,6 +85,7 @@ function contextFor(baseDir: string): Context {
       pending: [],
       dirty: false,
       attemptKeyToCandidateId: new Map(),
+      attemptEnvelopeCache: new Map(),
       storageState: "empty"
     };
     contexts.set(key, context);
@@ -215,11 +219,19 @@ async function persist(context: Context): Promise<void> {
   try {
     trimStore(context.store);
     let payload = JSON.stringify(context.store);
-    while (Buffer.byteLength(payload) > MAX_FILE_BYTES && context.store.events.length) {
-      context.store.events.shift();
-      context.store.droppedEvents += 1;
+    let payloadBytes = Buffer.byteLength(payload);
+    while (payloadBytes > MAX_FILE_BYTES && context.store.events.length) {
+      const excessBytes = payloadBytes - MAX_FILE_BYTES;
+      const avgBytesPerEvent = payloadBytes / context.store.events.length;
+      const dropCount = Math.min(
+        context.store.events.length,
+        Math.max(1, Math.floor((excessBytes / Math.max(1, avgBytesPerEvent)) * 0.85))
+      );
+      context.store.events.splice(0, dropCount);
+      context.store.droppedEvents += dropCount;
       trimStore(context.store);
       payload = JSON.stringify(context.store);
+      payloadBytes = Buffer.byteLength(payload);
     }
     const directory = await safeDirectory(context, true);
     if (!directory) throw new Error("unsafe_path");
@@ -300,7 +312,11 @@ function schedule(context: Context, immediate = false): void {
 
 export function configureArchivePasswordDiagnostics(baseDir: string, protector: CredentialProtector): void {
   try {
-    activeContext = contextFor(baseDir);
+    const context = contextFor(baseDir);
+    if (context.protector !== protector) {
+      context.attemptEnvelopeCache.clear();
+    }
+    activeContext = context;
     activeContext.protector = protector;
     schedule(activeContext, true);
   } catch {
@@ -314,22 +330,46 @@ export function recordArchivePasswordAttempt(event: ArchivePasswordAttemptEvent)
     if (!context || !event || typeof event.password !== "string") return;
     let state: PasswordState = event.password ? "encryption_unavailable" : "empty";
     let envelope: Envelope | undefined;
+    let candidateId: string = randomUUID();
     if (event.password) {
       if (Buffer.byteLength(event.password) > MAX_PASSWORD_BYTES) state = "password_too_long";
       else {
         try {
           if (context.protector?.isEncryptionAvailable()) {
-            const payload = context.protector.encryptString(event.password).toString("base64");
-            if (!payload.length || payload.length > MAX_ENVELOPE_BYTES) throw new Error("invalid_ciphertext");
-            envelope = { type: "safe-storage", payload };
-            state = "encrypted";
+            const key = attemptKey({
+              attemptId: boundedText(event.attemptId, 128),
+              archivePath: boundedText(event.archivePath, 2048),
+              backend: boundedText(event.backend, 80)
+            });
+            const passwordDigest = createHmac("sha256", ephemeralDigestKey).update(event.password).digest("hex");
+            const cached = context.attemptEnvelopeCache.get(key);
+            if (cached && cached.passwordDigest === passwordDigest) {
+              candidateId = cached.candidateId;
+              envelope = cached.envelope;
+              state = "encrypted";
+              if (event.phase === "finished") {
+                context.attemptEnvelopeCache.delete(key);
+              }
+            } else {
+              const payload = context.protector.encryptString(event.password).toString("base64");
+              if (!payload.length || payload.length > MAX_ENVELOPE_BYTES) throw new Error("invalid_ciphertext");
+              envelope = { type: "safe-storage", payload };
+              state = "encrypted";
+              if (event.phase === "started") {
+                if (context.attemptEnvelopeCache.size >= MAX_EVENTS) {
+                  const oldest = context.attemptEnvelopeCache.keys().next().value;
+                  if (oldest !== undefined) context.attemptEnvelopeCache.delete(oldest);
+                }
+                context.attemptEnvelopeCache.set(key, { passwordDigest, candidateId, envelope });
+              }
+            }
           }
         } catch {
           state = "encryption_failed";
         }
       }
     }
-    const metadata = metadataFrom({ ...event, recordedAt: new Date().toISOString(), candidateId: randomUUID(), passwordState: state });
+    const metadata = metadataFrom({ ...event, recordedAt: new Date().toISOString(), candidateId, passwordState: state });
     if (!metadata) return;
     if (context.pending.length >= MAX_EVENTS) {
       context.pending.shift();

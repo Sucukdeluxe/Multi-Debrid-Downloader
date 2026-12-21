@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import zlib from "node:zlib";
 import { ParsedHashEntry } from "../shared/types";
 import { MAX_MANIFEST_FILE_BYTES } from "./constants";
 
@@ -188,19 +189,26 @@ export async function readHashManifestAsync(packageDir: string): Promise<Map<str
 }
 
 
-const crcTable = new Int32Array(256);
-for (let i = 0; i < 256; i++) {
-  let c = i;
-  for (let j = 0; j < 8; j++) c = c & 1 ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-  crcTable[i] = c;
-}
+const nativeCrc32 = typeof zlib.crc32 === "function" ? zlib.crc32 : null;
+let fallbackCrcTable: Int32Array | null = null;
 
 export function crc32Buffer(data: Buffer, seed = 0): number {
+  if (nativeCrc32) {
+    return nativeCrc32(data, seed >>> 0);
+  }
+  if (!fallbackCrcTable) {
+    fallbackCrcTable = new Int32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let j = 0; j < 8; j++) c = c & 1 ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      fallbackCrcTable[i] = c;
+    }
+  }
   let crc = seed ^ -1;
   for (let i = 0; i < data.length; i++) {
-    crc = (crc >>> 8) ^ crcTable[(crc ^ data[i]) & 0xff];
+    crc = (crc >>> 8) ^ fallbackCrcTable[(crc ^ data[i]) & 0xff];
   }
-  return crc ^ -1;
+  return (crc ^ -1) >>> 0;
 }
 
 async function hashFile(filePath: string, algorithm: "crc32" | "md5" | "sha1"): Promise<string> {

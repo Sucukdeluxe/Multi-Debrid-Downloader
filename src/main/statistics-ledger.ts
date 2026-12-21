@@ -35,6 +35,12 @@ const rollingWindowMs = 24 * 60 * minuteMs;
 const retainedMinuteCount = 48 * 60;
 const maximumAccountIdLength = 128;
 const maximumAccountLabelLength = 96;
+const maximumMemoEntries = 512;
+const labelCollator = new Intl.Collator("de-DE", { sensitivity: "base" });
+const validAccountIdCache = new Map<string, string | null>();
+const safeAccountLabelCache = new Map<string, string>();
+let cachedDayKeyMinute = Number.NaN;
+let cachedDayKeyValue = "";
 
 const providerLabels: Record<DebridProvider, string> = {
   realdebrid: "Real-Debrid",
@@ -73,7 +79,53 @@ function minuteStart(epochMs: number): number {
   return Math.floor(finiteNonNegative(epochMs) / minuteMs) * minuteMs;
 }
 
+function dayKeyForEpoch(epochMs: number): string {
+  if (!Number.isFinite(epochMs)) {
+    return getProviderUsageDayKey(epochMs);
+  }
+  const minute = Math.floor(epochMs / minuteMs);
+  if (minute === cachedDayKeyMinute) {
+    return cachedDayKeyValue;
+  }
+  const key = getProviderUsageDayKey(epochMs);
+  cachedDayKeyMinute = minute;
+  cachedDayKeyValue = key;
+  return key;
+}
+
+function setBoundedMemoEntry<V>(cache: Map<string, V>, key: string, value: V): void {
+  if (cache.size >= maximumMemoEntries) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) {
+      cache.delete(oldest);
+    }
+  }
+  cache.set(key, value);
+}
+
 function validAccountId(value: unknown): string | null {
+  if (typeof value === "string") {
+    if (value.length <= maximumAccountIdLength + 32) {
+      const cached = validAccountIdCache.get(value);
+      if (cached !== undefined) {
+        return cached;
+      }
+      const id = value.trim();
+      const validated = id.length > 0
+        && id.length <= maximumAccountIdLength
+        && /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(id)
+        ? id
+        : null;
+      setBoundedMemoEntry(validAccountIdCache, value, validated);
+      return validated;
+    }
+    const id = value.trim();
+    return id.length > 0
+      && id.length <= maximumAccountIdLength
+      && /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(id)
+      ? id
+      : null;
+  }
   const id = String(value || "").trim();
   return id.length > 0
     && id.length <= maximumAccountIdLength
@@ -93,6 +145,24 @@ function maskEmailLikeLabel(value: string): string {
 }
 
 function safeAccountLabel(value: unknown, provider: DebridProvider): string {
+  if (value === undefined || value === null || value === "") {
+    return providerLabels[provider];
+  }
+  if (typeof value === "string" && value.length <= maximumAccountLabelLength * 2) {
+    const cacheKey = `${provider}\0${value}`;
+    const cached = safeAccountLabelCache.get(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const clean = value
+      .replace(/[\u0000-\u001f\u007f]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, maximumAccountLabelLength);
+    const label = maskEmailLikeLabel(clean || providerLabels[provider]);
+    setBoundedMemoEntry(safeAccountLabelCache, cacheKey, label);
+    return label;
+  }
   const clean = String(value || "")
     .replace(/[\u0000-\u001f\u007f]/g, " ")
     .replace(/\s+/g, " ")
@@ -282,12 +352,16 @@ export function addStatisticsAccountBytesInPlace(
   const label = safeAccountLabel(accountLabel, provider);
   let bucket: StatisticsMinuteBucket | undefined = ledger.minutes[ledger.minutes.length - 1];
   if (!bucket || bucket.minute !== minute) {
-    ledger.minutes = ledger.minutes.filter((entry) => entry.minute >= minimumRetainedMinute(epochMs) && entry.minute <= minute);
+    const minimumMinute = minimumRetainedMinute(epochMs);
+    ledger.minutes = ledger.minutes.filter((entry) => entry.minute >= minimumMinute && entry.minute <= minute);
     bucket = ledger.minutes.find((entry) => entry.minute === minute);
     if (!bucket) {
+      const previousLast = ledger.minutes[ledger.minutes.length - 1];
       bucket = { minute, downloadedBytes: 0, accounts: {} };
       ledger.minutes.push(bucket);
-      ledger.minutes.sort((left, right) => left.minute - right.minute);
+      if (previousLast && minute < previousLast.minute) {
+        ledger.minutes.sort((left, right) => left.minute - right.minute);
+      }
       if (ledger.minutes.length > retainedMinuteCount) {
         ledger.minutes.splice(0, ledger.minutes.length - retainedMinuteCount);
       }
@@ -300,11 +374,19 @@ export function addStatisticsAccountBytesInPlace(
   if (existing && existing.provider === provider) {
     existing.bytes += bytes;
     existing.label = label;
+    bucket.downloadedBytes += bytes;
   } else {
+    const previousBytes = existing ? existing.bytes : 0;
     bucket.accounts[id] = { provider, label, bytes };
+    bucket.downloadedBytes = Math.max(0, bucket.downloadedBytes - previousBytes) + bytes;
   }
-  bucket.downloadedBytes = Object.values(bucket.accounts).reduce((total, usage) => total + usage.bytes, 0);
   return { id, provider, label, bytes };
+}
+
+function compareRollingAccounts(left: StatisticsAccountUsage, right: StatisticsAccountUsage): number {
+  return right.bytes - left.bytes
+    || labelCollator.compare(left.label, right.label)
+    || left.id.localeCompare(right.id);
 }
 
 function aggregateRollingAccountStatistics(ledger: StatisticsLedger, now: number): StatisticsRolling24Hours {
@@ -325,11 +407,7 @@ function aggregateRollingAccountStatistics(ledger: StatisticsLedger, now: number
       }
     }
   }
-  const rows = [...accounts.values()].sort((left, right) =>
-    right.bytes - left.bytes
-    || left.label.localeCompare(right.label, "de-DE", { sensitivity: "base" })
-    || left.id.localeCompare(right.id)
-  );
+  const rows = [...accounts.values()].sort(compareRollingAccounts);
   return {
     from,
     to: now,
@@ -342,10 +420,13 @@ export class RollingAccountStatisticsAccumulator {
   private ledger: StatisticsLedger;
   private minute = -1;
   private aggregate: StatisticsRolling24Hours;
+  private accountsByKey = new Map<string, StatisticsAccountUsage>();
+  private sortDirty = false;
 
   public constructor(ledger: StatisticsLedger, now = Date.now()) {
     this.ledger = ledger;
     this.aggregate = aggregateRollingAccountStatistics(ledger, now);
+    this.indexAggregateAccounts();
     this.minute = minuteStart(now);
   }
 
@@ -356,7 +437,8 @@ export class RollingAccountStatisticsAccumulator {
     accountLabel?: string,
     epochMs = Date.now()
   ): void {
-    this.refresh(epochMs);
+    const recordedMinute = minuteStart(epochMs);
+    this.refreshForMinute(recordedMinute, epochMs);
     const recorded = addStatisticsAccountBytesInPlace(
       this.ledger,
       provider,
@@ -365,27 +447,30 @@ export class RollingAccountStatisticsAccumulator {
       accountLabel,
       epochMs
     );
-    if (!recorded || minuteStart(epochMs) < this.aggregate.from || minuteStart(epochMs) > this.minute) {
+    if (!recorded || recordedMinute < this.aggregate.from || recordedMinute > this.minute) {
       return;
     }
-    const existing = this.aggregate.accounts.find((account) => account.id === recorded.id && account.provider === recorded.provider);
+    const accountKey = `${recorded.provider}\0${recorded.id}`;
+    const existing = this.accountsByKey.get(accountKey);
     if (existing) {
       existing.bytes += recorded.bytes;
       existing.label = recorded.label;
     } else {
-      this.aggregate.accounts.push({ ...recorded });
+      const entry = { ...recorded };
+      this.aggregate.accounts.push(entry);
+      this.accountsByKey.set(accountKey, entry);
     }
     this.aggregate.downloadedBytes += recorded.bytes;
-    this.aggregate.accounts.sort((left, right) =>
-      right.bytes - left.bytes
-      || left.label.localeCompare(right.label, "de-DE", { sensitivity: "base" })
-      || left.id.localeCompare(right.id)
-    );
+    this.sortDirty = true;
     this.aggregate.to = epochMs;
   }
 
   public snapshot(now = Date.now()): StatisticsRolling24Hours {
     this.refresh(now);
+    if (this.sortDirty) {
+      this.aggregate.accounts.sort(compareRollingAccounts);
+      this.sortDirty = false;
+    }
     return {
       ...this.aggregate,
       to: now,
@@ -397,15 +482,29 @@ export class RollingAccountStatisticsAccumulator {
     this.ledger = ledger;
     this.minute = minuteStart(now);
     this.aggregate = aggregateRollingAccountStatistics(ledger, now);
+    this.indexAggregateAccounts();
+    this.sortDirty = false;
+  }
+
+  private indexAggregateAccounts(): void {
+    this.accountsByKey.clear();
+    for (const account of this.aggregate.accounts) {
+      this.accountsByKey.set(`${account.provider}\0${account.id}`, account);
+    }
   }
 
   private refresh(now: number): void {
-    const currentMinute = minuteStart(now);
+    this.refreshForMinute(minuteStart(now), now);
+  }
+
+  private refreshForMinute(currentMinute: number, now: number): void {
     if (currentMinute === this.minute) {
       return;
     }
     this.minute = currentMinute;
     this.aggregate = aggregateRollingAccountStatistics(this.ledger, now);
+    this.indexAggregateAccounts();
+    this.sortDirty = false;
   }
 }
 
@@ -415,7 +514,7 @@ function updateDay(
   update: (day: StatisticsDayBucket) => void
 ): StatisticsLedger {
   const normalized = normalizeStatisticsLedger(ledger, epochMs);
-  const key = getProviderUsageDayKey(epochMs);
+  const key = dayKeyForEpoch(epochMs);
   const days = normalized.days.map((day) => ({ ...day, providers: { ...day.providers } }));
   let day = days.find((entry) => entry.day === key);
   if (!day) {
@@ -428,12 +527,18 @@ function updateDay(
 }
 
 function mutableDay(ledger: StatisticsLedger, epochMs: number): StatisticsDayBucket {
-  const key = getProviderUsageDayKey(epochMs);
+  const key = dayKeyForEpoch(epochMs);
+  const last = ledger.days[ledger.days.length - 1];
+  if (last && last.day === key) {
+    return last;
+  }
   let day = ledger.days.find((entry) => entry.day === key);
   if (!day) {
     day = emptyDay(key);
     ledger.days.push(day);
-    ledger.days.sort((left, right) => left.day.localeCompare(right.day));
+    if (last && key < last.day) {
+      ledger.days.sort((left, right) => left.day.localeCompare(right.day));
+    }
   }
   return day;
 }
@@ -451,7 +556,7 @@ export function seedStatisticsDayProviderBytes(
   epochMs = Date.now()
 ): StatisticsLedger {
   const normalized = normalizeStatisticsLedger(ledger, epochMs);
-  const dayKey = getProviderUsageDayKey(epochMs);
+  const dayKey = dayKeyForEpoch(epochMs);
   if (normalized.providerSeedSuppressedDay === dayKey) {
     const baseline = normalized.providerSeedBaselineBytes;
     if (!baseline) {
@@ -511,7 +616,7 @@ export function rebaseStatisticsProviderSeedBaseline(
   epochMs = Date.now()
 ): StatisticsLedger {
   const normalized = normalizeStatisticsLedger(ledger, epochMs);
-  const dayKey = getProviderUsageDayKey(epochMs);
+  const dayKey = dayKeyForEpoch(epochMs);
   if (!providers.has(provider)) {
     return normalized;
   }
@@ -541,7 +646,7 @@ export function suppressStatisticsProviderSeedForDay(
 ): StatisticsLedger {
   return {
     ...normalizeStatisticsLedger(ledger, epochMs),
-    providerSeedSuppressedDay: getProviderUsageDayKey(epochMs),
+    providerSeedSuppressedDay: dayKeyForEpoch(epochMs),
     providerSeedBaselineBytes: baselineUsage === undefined
       ? undefined
       : normalizeProviderSeedBaseline(baselineUsage) ?? {}

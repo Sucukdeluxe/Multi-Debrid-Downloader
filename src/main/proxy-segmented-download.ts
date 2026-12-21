@@ -15,13 +15,15 @@ import { markFileSparse } from "./sparse-file";
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 const DEFAULT_IDLE_TIMEOUT_MS = 18_000;
-const DEFAULT_MIN_SEGMENT_BYTES = 8 * 1024 * 1024;
-const DEFAULT_MAX_CHUNK_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MIN_SEGMENT_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MAX_CHUNK_BYTES = 32 * 1024 * 1024;
 const DEFAULT_CHUNKS_PER_CONNECTION = 8;
 const DEFAULT_PROXY_ATTEMPTS = 3;
 const MIN_ATTEMPTS_WITH_SPARE_PROXIES = 16;
 const PROXY_QUARANTINE_STEPS_MS = [30_000, 60_000, 180_000, 600_000];
 const GLOBAL_429_RECOVERY_SUCCESSES = 5;
+const GLOBAL_429_RECOVERY_QUIET_MS = 5_000;
+const ORIGIN_503_RECOVERY_QUIET_MS = 15_000;
 const ORIGIN_AFFINITY_BONUS = 2 * 1024 * 1024;
 
 function parseRetryAfterHeaderMs(value: string | string[] | undefined, now = Date.now()): number {
@@ -71,6 +73,9 @@ const DEFAULT_CONNECTION_LIMIT = 32;
 const MAX_CONNECTION_LIMIT = 200;
 const PROXY_PROBE_END = 1;
 const PLACEHOLDER_TOTAL_EXTRA_PROBES = 4;
+const EXACT_REPRESENTATION_ROUNDING_TOLERANCE_BYTES = 8_192;
+const PLACEHOLDER_PROBE_DELAYS_MS = [400, 800, 1_500, 1_500];
+const PLACEHOLDER_SEGMENT_RETRY_DELAYS_MS = [200, 400, 800, 1_500, 2_000, 2_500, 2_500];
 const MEBIBYTE = 1024 * 1024;
 
 function placeholderTotalFor(announcedTotalBytes?: number): number {
@@ -82,9 +87,14 @@ const MAX_SEGMENTS = 4_096;
 const MAX_PROXY_FILE_BYTES = 8 * 1024 * 1024;
 const SEGMENT_READBACK_BUFFER_BYTES = 1024 * 1024;
 const SEGMENT_WRITE_BUFFER_BYTES = 4 * 1024 * 1024;
-const SEGMENT_WRITE_FLUSH_INTERVAL_MS = 500;
-const TRAFFIC_BATCH_BYTES = 256 * 1024;
-const TRAFFIC_BATCH_INTERVAL_MS = 250;
+const MAX_POOLED_WRITE_BUFFERS = 64;
+const SEGMENT_WRITE_FLUSH_INTERVAL_MS = 2_000;
+const TRAFFIC_BATCH_BYTES = 2 * 1024 * 1024;
+const TRAFFIC_BATCH_INTERVAL_MS = 500;
+const SHORT_ERROR_DRAIN_MAX_BYTES = 16 * 1024;
+const SHORT_ERROR_DRAIN_TIMEOUT_MS = 1_000;
+const MAX_TLS_SESSION_CACHE_ENTRIES = 64;
+const IDLE_TIMEOUT_REFRESH_THRESHOLD_MS = 100;
 const SUSPICIOUS_ZERO_RUN_BYTES = 1024;
 const MAX_ZERO_RUN_VERIFICATIONS_PER_SEGMENT = 4;
 const ZERO_RUN_SENTINEL = Buffer.alloc(SUSPICIOUS_ZERO_RUN_BYTES);
@@ -115,6 +125,7 @@ interface ParsedRange {
 interface RangeResponse {
   response: IncomingMessage;
   dispose: () => void;
+  suspendIdleTimeout: () => (elapsedMs?: number) => void;
 }
 
 interface Segment {
@@ -281,7 +292,7 @@ interface ProxyPerformance {
 }
 
 function overloadKey(target: URL): string {
-  return `${target.origin}${target.pathname}${target.search}`;
+  return target.origin;
 }
 
 function overloadOrigin(key: string): string {
@@ -612,7 +623,7 @@ export class SharedProxyCoordinator {
     const state = origin ? this.originThrottle.get(origin) : undefined;
     if (state) {
       state.successes += 1;
-      if (Date.now() - state.lastThrottleAt >= 5_000 && state.successes >= Math.max(2, state.limit)) {
+      if (Date.now() - state.lastThrottleAt >= ORIGIN_503_RECOVERY_QUIET_MS && state.successes >= Math.max(2, state.limit)) {
         state.limit = Math.min(this.configuredConnectionLimit, state.limit + Math.max(1, Math.ceil(state.limit / 4)));
         state.successes = 0;
         if (state.limit >= this.configuredConnectionLimit) this.originThrottle.delete(origin!);
@@ -620,7 +631,7 @@ export class SharedProxyCoordinator {
     }
     if (this.adaptiveConnectionLimit >= this.configuredConnectionLimit) return;
     this.successfulTransfersSinceThrottle += 1;
-    if (Date.now() - this.lastThrottleAt < 5_000 || this.successfulTransfersSinceThrottle < GLOBAL_429_RECOVERY_SUCCESSES) return;
+    if (Date.now() - this.lastThrottleAt < GLOBAL_429_RECOVERY_QUIET_MS || this.successfulTransfersSinceThrottle < GLOBAL_429_RECOVERY_SUCCESSES) return;
     const step = Math.max(1, Math.min(2, Math.ceil((this.configuredConnectionLimit - this.adaptiveConnectionLimit) / 16)));
     this.adaptiveConnectionLimit = Math.min(this.configuredConnectionLimit, this.adaptiveConnectionLimit + step);
     this.successfulTransfersSinceThrottle = 0;
@@ -697,6 +708,114 @@ export function getProxyTransferSnapshot() {
   return { ...sharedProxyCoordinator.snapshot(), readback: sharedReadbackLimiter.snapshot(), sparseAllocations: { ...sparseAllocations }, representationChanges: representationChanges.map(entry => ({ ...entry })) };
 }
 
+class SegmentWriteBufferPool {
+  private readonly pool: Buffer[] = [];
+  private allocated = 0;
+  private reused = 0;
+  private inUse = 0;
+
+  public acquire(): Buffer {
+    this.inUse += 1;
+    const cached = this.pool.pop();
+    if (cached) {
+      this.reused += 1;
+      return cached;
+    }
+    this.allocated += 1;
+    return Buffer.allocUnsafe(SEGMENT_WRITE_BUFFER_BYTES);
+  }
+
+  public release(buffer: Buffer): void {
+    this.inUse = Math.max(0, this.inUse - 1);
+    if (buffer.byteLength === SEGMENT_WRITE_BUFFER_BYTES && this.pool.length < MAX_POOLED_WRITE_BUFFERS) {
+      this.pool.push(buffer);
+    }
+  }
+
+  public clear(): void {
+    this.pool.length = 0;
+  }
+
+  public stats() {
+    return {
+      pooled: this.pool.length,
+      allocated: this.allocated,
+      reused: this.reused,
+      inUse: this.inUse
+    };
+  }
+}
+
+const sharedWriteBufferPool = new SegmentWriteBufferPool();
+
+export function getProxyWriteBufferPoolStats() {
+  return sharedWriteBufferPool.stats();
+}
+
+class OriginTlsSessionCache {
+  private readonly sessions = new Map<string, Buffer>();
+  private hits = 0;
+  private stores = 0;
+
+  public get(key: string): Buffer | undefined {
+    const session = this.sessions.get(key);
+    if (!session) return undefined;
+    this.sessions.delete(key);
+    this.sessions.set(key, session);
+    this.hits += 1;
+    return session;
+  }
+
+  public set(key: string, session: Buffer): void {
+    if (!Buffer.isBuffer(session) || session.length === 0) return;
+    this.sessions.delete(key);
+    this.sessions.set(key, session);
+    this.stores += 1;
+    while (this.sessions.size > MAX_TLS_SESSION_CACHE_ENTRIES) {
+      const oldest = this.sessions.keys().next().value;
+      if (oldest === undefined) break;
+      this.sessions.delete(oldest);
+    }
+  }
+
+  public stats() {
+    return {
+      size: this.sessions.size,
+      hits: this.hits,
+      stores: this.stores
+    };
+  }
+}
+
+const sharedTlsSessionCache = new OriginTlsSessionCache();
+
+export function getProxyTlsSessionCacheStats() {
+  return sharedTlsSessionCache.stats();
+}
+
+class TlsSessionCachingProxyAgent extends HttpsProxyAgent<string> {
+  private readonly tlsSessionKey: string;
+
+  public constructor(proxyUrl: string, tlsSessionKey: string, opts?: ConstructorParameters<typeof HttpsProxyAgent>[1]) {
+    super(proxyUrl, opts);
+    this.tlsSessionKey = tlsSessionKey;
+  }
+
+  public override async connect(req: http.ClientRequest, opts: Parameters<HttpsProxyAgent<string>["connect"]>[1]) {
+    const cachedSession = opts.secureEndpoint ? sharedTlsSessionCache.get(this.tlsSessionKey) : undefined;
+    const connectOpts = cachedSession && !("session" in opts && opts.session)
+      ? { ...opts, session: cachedSession }
+      : opts;
+    const socket = await super.connect(req, connectOpts);
+    if (opts.secureEndpoint && socket) {
+      socket.on("session", (session: Buffer) => {
+        sharedTlsSessionCache.set(this.tlsSessionKey, session);
+      });
+    }
+    return socket;
+  }
+}
+
 interface ProxyConnectionEntry {
   agent: HttpsProxyAgent<string>;
   origin: string;
@@ -727,6 +846,7 @@ class ProxyConnectionPool {
       if (this.references === 0) {
         for (const entry of this.entries.values()) entry.agent.destroy();
         this.entries.clear();
+        sharedWriteBufferPool.clear();
       }
     };
   }
@@ -735,8 +855,9 @@ class ProxyConnectionPool {
     const key = `${proxyEndpointKey(proxy)}\0${target.origin}\0${skipTlsVerify ? "1" : "0"}`;
     let entry = this.entries.get(key);
     if (!entry) {
+      const tlsSessionKey = `${target.origin}|${skipTlsVerify ? "1" : "0"}`;
       entry = {
-        agent: new HttpsProxyAgent(proxy.url, {
+        agent: new TlsSessionCachingProxyAgent(proxy.url, tlsSessionKey, {
           keepAlive: true,
           keepAliveMsecs: 15_000,
           maxSockets: 1,
@@ -985,6 +1106,8 @@ async function openRangeResponse(
 
   return runtimePerformance.measure("proxy.response", () => new Promise<RangeResponse>((resolve, reject) => {
     let settled = false;
+    let responseStarted = false;
+    let cleanedUp = false;
     let responseRef: IncomingMessage | null = null;
     const requestFn: typeof http.request = target.protocol === "https:" ? https.request : http.request;
     const request = requestFn(target, requestOptions, (response) => {
@@ -994,6 +1117,7 @@ async function openRangeResponse(
       const location = response.headers.location;
       if (status >= 300 && status < 400 && location) {
         settled = true;
+        responseStarted = true;
         let drained = false;
         let failure: Error | undefined;
         response.setTimeout(idleTimeoutMs, () => response.destroy(new Error("proxy_idle_timeout")));
@@ -1037,22 +1161,90 @@ async function openRangeResponse(
         return;
       }
       settled = true;
+      responseStarted = true;
       let responseEnded = false;
+      let disposed = false;
+      let idleSuspended = 0;
+      let idleTimedOutWhileSuspended = false;
       response.once("end", () => { responseEnded = true; });
-      response.setTimeout(idleTimeoutMs, () => response.destroy(new Error("proxy_idle_timeout")));
+      response.setTimeout(idleTimeoutMs, () => {
+        if (idleSuspended > 0) {
+          idleTimedOutWhileSuspended = true;
+          return;
+        }
+        response.destroy(new Error("proxy_idle_timeout"));
+      });
       response.once("close", cleanup);
       resolve({
         response,
+        suspendIdleTimeout: () => {
+          idleSuspended += 1;
+          let resumed = false;
+          return (elapsedMs = 0) => {
+            if (resumed) return;
+            resumed = true;
+            idleSuspended = Math.max(0, idleSuspended - 1);
+            if (idleSuspended === 0 && (idleTimedOutWhileSuspended || elapsedMs >= IDLE_TIMEOUT_REFRESH_THRESHOLD_MS)) {
+              idleTimedOutWhileSuspended = false;
+              if (response.socket && !response.destroyed && !responseEnded) {
+                response.setTimeout(idleTimeoutMs);
+              }
+            }
+          };
+        },
         dispose: () => {
-          cleanup();
-          if (!responseEnded) {
-            response.destroy();
+          if (disposed) return;
+          disposed = true;
+          if (responseEnded || response.destroyed) {
+            cleanup();
+            return;
           }
+          const rawLength = response.headers["content-length"];
+          const parsedLength = rawLength !== undefined ? Number(rawLength) : Number.NaN;
+          const canDrain = !signal.aborted
+            && status >= 400
+            && (rawLength === undefined || (Number.isFinite(parsedLength) && parsedLength >= 0 && parsedLength <= SHORT_ERROR_DRAIN_MAX_BYTES));
+          if (!canDrain) {
+            cleanup();
+            response.destroy();
+            return;
+          }
+          let drainedBytes = 0;
+          let drainFinished = false;
+          const finishDrain = (destroy: boolean): void => {
+            if (drainFinished) return;
+            drainFinished = true;
+            clearTimeout(drainTimer);
+            response.off("data", onDrainData);
+            response.off("end", onDrainEnd);
+            response.off("close", onDrainClose);
+            if (destroy && !response.destroyed) {
+              response.destroy();
+            }
+            cleanup();
+          };
+          const onDrainData = (chunk: Buffer | string): void => {
+            drainedBytes += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+            if (drainedBytes > SHORT_ERROR_DRAIN_MAX_BYTES) {
+              finishDrain(true);
+            }
+          };
+          const onDrainEnd = (): void => finishDrain(false);
+          const onDrainClose = (): void => finishDrain(false);
+          const drainTimer = setTimeout(() => finishDrain(true), SHORT_ERROR_DRAIN_TIMEOUT_MS);
+          drainTimer.unref?.();
+          response.on("error", () => finishDrain(false));
+          response.on("data", onDrainData);
+          response.once("end", onDrainEnd);
+          response.once("close", onDrainClose);
+          response.resume();
         }
       });
     });
 
     const cleanup = (): void => {
+      if (cleanedUp) return;
+      cleanedUp = true;
       clearTimeout(connectTimer);
       signal.removeEventListener("abort", onAbort);
       connection.release();
@@ -1069,7 +1261,10 @@ async function openRangeResponse(
         reject(signal.aborted ? abortError() : error);
       }
     });
-    request.setTimeout(idleTimeoutMs, () => request.destroy(new Error("proxy_idle_timeout")));
+    request.setTimeout(idleTimeoutMs, () => {
+      if (responseStarted) return;
+      request.destroy(new Error("proxy_idle_timeout"));
+    });
     request.end();
   }));
 }
@@ -1118,6 +1313,7 @@ async function probeRangeSupport(
       lease = await sharedProxyCoordinator.acquire(poolKey, groupId, proxies, excluded, signal);
       if (!lease) break;
       excluded.add(proxyEndpointKey(lease.proxy));
+      const requestStartedAt = Date.now();
       opened = await openRangeResponse(
         target,
         lease.proxy,
@@ -1148,6 +1344,9 @@ async function probeRangeSupport(
         opened = null;
         lease.release({ succeeded: true });
         lease = null;
+        if (status === 429 || status === 503) {
+          sharedProxyCoordinator.reportOriginStatus(status, overloadKey(target), requestStartedAt);
+        }
         if ((status === 429 || status === 503) && originFailures < options.proxyAttempts && !signal.aborted) {
           const jitterDelayMs = 200 + Math.floor(Math.random() * 400);
           const waitOp = () => waitWithSignal(jitterDelayMs, signal);
@@ -1189,6 +1388,12 @@ async function probeRangeSupport(
         }
         placeholderSeen = true;
         placeholderProbes += 1;
+        if (excluded.size >= proxies.length) {
+          excluded.clear();
+        }
+        const delayMs = PLACEHOLDER_PROBE_DELAYS_MS[Math.min(placeholderProbes - 1, PLACEHOLDER_PROBE_DELAYS_MS.length - 1)];
+        const waitOp = () => waitWithSignal(delayMs, signal);
+        await (withOriginBackoffWait ? withOriginBackoffWait(waitOp) : waitOp());
         continue;
       }
       lastErrorCode = "proxy_probe_underflow";
@@ -1216,7 +1421,6 @@ async function probeRangeSupport(
     return { status: "ok", totalBytes: placeholderTotal };
   }
   if (lastHttpStatus > 0) {
-    sharedProxyCoordinator.reportOriginStatus(lastHttpStatus, overloadKey(target));
     return { status: "origin_error", httpStatus: lastHttpStatus, ...(lastRetryAfterMs > 0 ? { retryAfterMs: lastRetryAfterMs } : {}) };
   }
   return { status: "unavailable", ...(lastErrorCode ? { errorCode: lastErrorCode } : {}) };
@@ -1444,15 +1648,15 @@ async function downloadSegmentOnce(
   let receivedChecksum = 0;
   const suspiciousZeroRanges: Segment[] = [];
   let trailingZeros = 0;
-  let writeBuffer = Buffer.allocUnsafe(Math.min(SEGMENT_WRITE_BUFFER_BYTES, expectedBytes));
+  const pooledBuffer = sharedWriteBufferPool.acquire();
+  const writeBuffer = expectedBytes < SEGMENT_WRITE_BUFFER_BYTES
+    ? pooledBuffer.subarray(0, expectedBytes)
+    : pooledBuffer;
   let bufferedBytes = 0;
   let writtenBytes = 0;
   let lastFlushAt = performance.now();
   let pendingTrafficBytes = 0;
   let lastTrafficAt = lastFlushAt;
-  const setIdleTimeout = (ms: number): void => {
-    if (response.socket && !response.destroyed) response.setTimeout(ms);
-  };
   const reportTraffic = (): number => {
     const bytes = pendingTrafficBytes;
     pendingTrafficBytes = 0;
@@ -1463,26 +1667,39 @@ async function downloadSegmentOnce(
   const settleTraffic = async (): Promise<void> => {
     const bytes = reportTraffic();
     if (bytes <= 0) return;
-    if (callbacks.waitWhilePaused) {
-      setIdleTimeout(0);
-      await callbacks.waitWhilePaused();
-      setIdleTimeout(options.idleTimeoutMs);
-    }
-    if (callbacks.throttle) {
-      setIdleTimeout(0);
-      await callbacks.throttle(bytes);
-      setIdleTimeout(options.idleTimeoutMs);
+    if (!callbacks.waitWhilePaused && !callbacks.throttle) return;
+    const startedAt = performance.now();
+    const resumeIdle = opened.suspendIdleTimeout();
+    try {
+      if (callbacks.waitWhilePaused) {
+        await callbacks.waitWhilePaused();
+      }
+      if (callbacks.throttle) {
+        await callbacks.throttle(bytes);
+      }
+    } finally {
+      resumeIdle(performance.now() - startedAt);
     }
   };
   const flushBuffered = async (): Promise<void> => {
     if (!bufferedBytes) return;
     if (signal.aborted) throw abortError();
     const length = bufferedBytes;
-    setIdleTimeout(0);
+    const block = writeBuffer.subarray(0, length);
+    if (suspiciousZeroRanges.length < MAX_ZERO_RUN_VERIFICATIONS_PER_SEGMENT) {
+      trailingZeros = collectSuspiciousZeroRanges(
+        block,
+        segment.start + writtenBytes,
+        trailingZeros,
+        suspiciousZeroRanges
+      );
+    }
+    const flushStartedAt = performance.now();
+    const resumeIdle = opened.suspendIdleTimeout();
     try {
-      await callbacks.withDiskActivity(() => withProcessingBudget("downloadWrites", signal, () => runtimePerformance.measure("proxy.write", () => writeBufferAt(handle, writeBuffer.subarray(0, length), segment.start + writtenBytes))));
+      await callbacks.withDiskActivity(() => withProcessingBudget("downloadWrites", signal, () => runtimePerformance.measure("proxy.write", () => writeBufferAt(handle, block, segment.start + writtenBytes))));
     } finally {
-      setIdleTimeout(options.idleTimeoutMs);
+      resumeIdle(performance.now() - flushStartedAt);
     }
     writtenBytes += length;
     bufferedBytes = 0;
@@ -1502,13 +1719,9 @@ async function downloadSegmentOnce(
       if (pendingTrafficBytes >= TRAFFIC_BATCH_BYTES || performance.now() - lastTrafficAt >= TRAFFIC_BATCH_INTERVAL_MS) {
         await settleTraffic();
       }
-      receivedChecksum = crc32(chunk, receivedChecksum);
-      trailingZeros = collectSuspiciousZeroRanges(
-        chunk,
-        segment.start + received,
-        trailingZeros,
-        suspiciousZeroRanges
-      );
+      if (options.verifyDiskReadback) {
+        receivedChecksum = crc32(chunk, receivedChecksum);
+      }
       received += chunk.length;
       let offset = 0;
       while (offset < chunk.length) {
@@ -1518,7 +1731,7 @@ async function downloadSegmentOnce(
         offset += length;
         if (bufferedBytes === writeBuffer.length) await flushBuffered();
       }
-      if (performance.now() - lastFlushAt >= SEGMENT_WRITE_FLUSH_INTERVAL_MS) await flushBuffered();
+      if (bufferedBytes > 0 && performance.now() - lastFlushAt >= SEGMENT_WRITE_FLUSH_INTERVAL_MS) await flushBuffered();
     }
     if (received !== expectedBytes) {
       throw new Error("proxy_segment_underflow");
@@ -1528,7 +1741,7 @@ async function downloadSegmentOnce(
   } finally {
     reportTraffic();
     opened.dispose();
-    writeBuffer = Buffer.alloc(0);
+    sharedWriteBufferPool.release(pooledBuffer);
   }
   callbacks.onTransferWritten?.();
   if (options.verifyDiskReadback) {
@@ -1561,10 +1774,17 @@ export async function downloadWithProxySegments(options: ProxySegmentedDownloadO
   if (options.signal.aborted) throw abortError();
   const announced = placeholderTotalFor(options.announcedTotalBytes);
   const placeholderSeen = announced > 0 && (result.representation?.expectedTotal === announced || result.representation?.receivedTotal === announced);
-  return downloadWithProxySegmentsOnce(options, withDiskActivity, placeholderSeen ? announced : undefined);
+  const receivedTotal = result.representation?.receivedTotal ?? 0;
+  const knownExactTotal = announced > 0
+    && receivedTotal > 0
+    && receivedTotal !== announced
+    && Math.abs(receivedTotal - announced) <= EXACT_REPRESENTATION_ROUNDING_TOLERANCE_BYTES
+    ? receivedTotal
+    : undefined;
+  return downloadWithProxySegmentsOnce(options, withDiskActivity, placeholderSeen ? announced : undefined, knownExactTotal);
 }
 
-async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOptions, withDiskActivity: DiskOperation, placeholderTotal?: number): Promise<ProxySegmentedDownloadResult> {
+async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOptions, withDiskActivity: DiskOperation, placeholderTotal?: number, knownTotalBytes?: number): Promise<ProxySegmentedDownloadResult> {
   const proxyPath = String(options.proxyListPath || "").trim();
   if (!proxyPath) {
     return { status: "fallback", reason: "proxy_file_unavailable" };
@@ -1616,20 +1836,26 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
     try { return await operation(); }
     finally { if (--pendingBackoffWaits === 0) options.onWaitingOnOriginBackoff?.(false); }
   };
-  const probe = await probeRangeSupport(target, poolKey, groupId, segmentProxies, options.signal, normalized, options.onTrafficBytes, placeholderTotal, withOriginBackoffWait);
   const announcedTotal = placeholderTotalFor(options.announcedTotalBytes);
-  if (probe.status === "unsupported") {
-    return { status: "fallback", reason: "range_unsupported" };
-  }
-  if (probe.status === "unavailable") {
-    return { status: "fallback", reason: "proxy_unavailable", ...(probe.errorCode ? { errorCode: probe.errorCode } : {}) };
-  }
-  if (probe.status === "origin_error") {
-    return { status: "fallback", reason: "origin_http_error", httpStatus: probe.httpStatus, ...(probe.retryAfterMs ? { retryAfterMs: probe.retryAfterMs } : {}) };
+  let targetTotalBytes: number;
+  if (knownTotalBytes && knownTotalBytes > 0) {
+    targetTotalBytes = knownTotalBytes;
+  } else {
+    const probe = await probeRangeSupport(target, poolKey, groupId, segmentProxies, options.signal, normalized, options.onTrafficBytes, placeholderTotal, withOriginBackoffWait);
+    if (probe.status === "unsupported") {
+      return { status: "fallback", reason: "range_unsupported" };
+    }
+    if (probe.status === "unavailable") {
+      return { status: "fallback", reason: "proxy_unavailable", ...(probe.errorCode ? { errorCode: probe.errorCode } : {}) };
+    }
+    if (probe.status === "origin_error") {
+      return { status: "fallback", reason: "origin_http_error", httpStatus: probe.httpStatus, ...(probe.retryAfterMs ? { retryAfterMs: probe.retryAfterMs } : {}) };
+    }
+    targetTotalBytes = probe.totalBytes;
   }
 
   const minSegmentBytes = Math.max(1, Math.floor(options.minSegmentBytes ?? DEFAULT_MIN_SEGMENT_BYTES));
-  const connections = Math.min(requestedConnections, segmentProxies.length, Math.floor(probe.totalBytes / minSegmentBytes));
+  const connections = Math.min(requestedConnections, segmentProxies.length, Math.floor(targetTotalBytes / minSegmentBytes));
   if (connections < 2) {
     return {
       status: "fallback",
@@ -1667,10 +1893,10 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
     tempCreated = true;
       if (await markFileSparse(tempPath)) sparseAllocations.ok += 1;
       else sparseAllocations.failed += 1;
-      await runtimePerformance.measure("proxy.allocate", () => fileHandle!.truncate(probe.totalBytes));
+      await runtimePerformance.measure("proxy.allocate", () => fileHandle!.truncate(targetTotalBytes));
     });
 
-    const segments = buildSegments(probe.totalBytes, connections, minSegmentBytes);
+    const segments = buildSegments(targetTotalBytes, connections, minSegmentBytes);
     const segmentController = new AbortController();
     const cascadeAbort = (): void => segmentController.abort("parent_abort");
     options.signal.addEventListener("abort", cascadeAbort, { once: true });
@@ -1687,6 +1913,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
       let originFailures = 0;
       let throttledSince = 0;
       let throttleRetries = 0;
+      let placeholderRetries = 0;
       for (let attempt = 0; attempt < attempts && originFailures < normalized.proxyAttempts; attempt += 1) {
         if (signal.aborted) {
           throw abortError();
@@ -1723,7 +1950,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
                 updateProgress(deltaBytes, downloadedBytes, totalBytes);
               }
             },
-            probe.totalBytes,
+            targetTotalBytes,
             () => committedProgress
           );
           lease.release({
@@ -1746,7 +1973,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
                 target,
                 lease.proxy,
                 suspiciousRange,
-                probe.totalBytes,
+                targetTotalBytes,
                 signal,
                 normalized,
                 (bytes) => {
@@ -1788,17 +2015,23 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
           if (error instanceof OriginHttpError && (error.statusCode === 503 || error.statusCode === 429)) stats.busyAnswers += 1;
           const exactTotalAvailable = error instanceof RepresentationChangedError
             && announcedTotal > 0
-            && probe.totalBytes === announcedTotal
+            && targetTotalBytes === announcedTotal
             && error.receivedTotal !== announcedTotal;
+          const transientPlaceholderResponse = error instanceof RepresentationChangedError
+            && announcedTotal > 0
+            && targetTotalBytes !== announcedTotal
+            && error.receivedTotal === announcedTotal;
           if (error instanceof RepresentationChangedError) {
             if (exactTotalAvailable) representationSeen = { expectedTotal: error.expectedTotal, receivedTotal: error.receivedTotal };
             else representationSeen ??= { expectedTotal: error.expectedTotal, receivedTotal: error.receivedTotal };
-            otherRepresentationProxies.add(proxyEndpointKey(primaryProxy));
+            if (!transientPlaceholderResponse) {
+              otherRepresentationProxies.add(proxyEndpointKey(primaryProxy));
+            }
           }
           lease?.release({ succeeded: originError || representationChanged || signal.aborted, reason: proxyFailureCode(error) });
           lease = null;
           if (attemptProgress > 0) {
-            updateProgress(-attemptProgress, committedProgress - attemptProgress, probe.totalBytes);
+            updateProgress(-attemptProgress, committedProgress - attemptProgress, targetTotalBytes);
           }
           if (originError) {
             sharedProxyCoordinator.reportOriginStatus(error.statusCode, overloadKey(target), startedAt);
@@ -1818,6 +2051,17 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
               }
             }
             originFailures += 1;
+          }
+          if (transientPlaceholderResponse && !options.signal.aborted && placeholderRetries < PLACEHOLDER_SEGMENT_RETRY_DELAYS_MS.length) {
+            placeholderRetries += 1;
+            attempt -= 1;
+            lastError = error;
+            if (excluded.size >= segmentProxies.length) {
+              excluded.clear();
+            }
+            const delayMs = PLACEHOLDER_SEGMENT_RETRY_DELAYS_MS[placeholderRetries - 1];
+            await withOriginBackoffWait(() => waitWithSignal(delayMs, signal));
+            continue;
           }
           if (options.signal.aborted || isDiskError(error) || isOriginCertificateError(error) || exactTotalAvailable) {
             throw error;
@@ -1902,7 +2146,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
       await runtimePerformance.measure("proxy.flush", () => fileHandle!.datasync());
     }
     const finalStat = await fileHandle!.stat();
-    if (finalStat.size !== probe.totalBytes) {
+    if (finalStat.size !== targetTotalBytes) {
       return { status: "fallback", reason: "segment_failed" } as const;
     }
     await runtimePerformance.measure("proxy.close", () => fileHandle!.close());
@@ -1912,7 +2156,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
     }
     await runtimePerformance.measure("proxy.commit", () => fs.promises.rename(tempPath, options.targetPath));
     tempCreated = false;
-    return { status: "completed", totalBytes: probe.totalBytes, connections, stats } as const;
+    return { status: "completed", totalBytes: targetTotalBytes, connections, stats } as const;
     });
   } catch (error) {
     if (options.signal.aborted || String(error).includes("aborted:proxy_download")) {
@@ -1934,7 +2178,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
       }
     }
     if (committedProgress > 0 && tempCreated) {
-      updateProgress(-committedProgress, 0, probe.totalBytes);
+      updateProgress(-committedProgress, 0, targetTotalBytes);
     }
   }
   } finally {

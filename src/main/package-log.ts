@@ -7,6 +7,7 @@ import { appendDiagnosticLog, finishDiagnosticLog, flushDiagnosticLogWrites } fr
 const PACKAGE_LOG_FLUSH_INTERVAL_MS = 1000;
 const PACKAGE_LOG_RETENTION_DAYS = 30;
 const PACKAGE_LOG_MAX_FILE_BYTES = 8 * 1024 * 1024;
+const PACKAGE_LOG_MAX_TRACKED_ENTRIES = 4000;
 
 type PackageLogLevel = "INFO" | "WARN" | "ERROR";
 
@@ -24,6 +25,30 @@ const pendingLinesByPackage = new Map<string, string[]>();
 const initializedThisProcess = new Set<string>();
 let flushTimer: NodeJS.Timeout | null = null;
 
+function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= PACKAGE_LOG_MAX_TRACKED_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) {
+      map.delete(oldest);
+    }
+  }
+  map.set(key, value);
+}
+
+function addBoundedSetEntry<T>(set: Set<T>, value: T): void {
+  if (set.has(value)) {
+    set.delete(value);
+  } else if (set.size >= PACKAGE_LOG_MAX_TRACKED_ENTRIES) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) {
+      set.delete(oldest);
+    }
+  }
+  set.add(value);
+}
+
 function normalizePackageId(packageId: string): string {
   const trimmed = String(packageId || "").trim();
   if (!trimmed) {
@@ -40,7 +65,7 @@ function normalizePackageId(packageId: string): string {
     .replace(/^_+|_+$/g, "");
   const hash = crypto.createHash("sha1").update(trimmed).digest("hex").slice(0, 12);
   const normalized = `${safePrefix || "pkg"}_${hash}`;
-  normalizedPackageIds.set(trimmed, normalized);
+  setBoundedMapEntry(normalizedPackageIds, trimmed, normalized);
   return normalized;
 }
 
@@ -65,9 +90,16 @@ function formatFields(fields?: Record<string, unknown>): string {
   if (!fields) {
     return "";
   }
-  const parts = Object.entries(fields)
-    .filter(([, value]) => value !== undefined && value !== null && sanitizeFieldValue(value) !== "")
-    .map(([key, value]) => `${key}=${sanitizeFieldValue(value)}`);
+  const parts: string[] = [];
+  for (const [key, value] of Object.entries(fields)) {
+    if (value === undefined || value === null) {
+      continue;
+    }
+    const sanitized = sanitizeFieldValue(value);
+    if (sanitized !== "") {
+      parts.push(`${key}=${sanitized}`);
+    }
+  }
   return parts.length > 0 ? ` | ${parts.join(" | ")}` : "";
 }
 
@@ -80,12 +112,8 @@ function getPackageLogFilePathFromNormalized(normalized: string): string | null 
     return existing;
   }
   const logPath = path.join(packageLogsDir, `package_${normalized}.txt`);
-  knownLogPaths.set(normalized, logPath);
+  setBoundedMapEntry(knownLogPaths, normalized, logPath);
   return logPath;
-}
-
-function getPackageLogFilePath(packageId: string): string | null {
-  return getPackageLogFilePathFromNormalized(normalizePackageId(packageId));
 }
 
 function flushPending(asynchronous = false): void {
@@ -139,8 +167,7 @@ async function cleanupOldPackageLogs(dir: string): Promise<void> {
   }
 }
 
-function appendLine(packageId: string, line: string): void {
-  const normalized = normalizePackageId(packageId);
+function appendLineFromNormalized(normalized: string, line: string): void {
   if (!normalized) {
     return;
   }
@@ -163,12 +190,12 @@ export function initPackageLogs(baseDir: string): void {
 
 export function ensurePackageLog(meta: PackageLogMeta): string | null {
   const normalizedPackageId = normalizePackageId(meta.packageId);
-  const logPath = getPackageLogFilePath(meta.packageId);
+  const logPath = getPackageLogFilePathFromNormalized(normalizedPackageId);
   if (!logPath) {
     return null;
   }
   if (initializedThisProcess.has(normalizedPackageId)) return logPath;
-  initializedThisProcess.add(normalizedPackageId);
+  addBoundedSetEntry(initializedThisProcess, normalizedPackageId);
   const startedAt = logTimestamp();
   void appendDiagnosticLog(logPath,
     `=== Paket-Log Start: ${startedAt} | packageId=${sanitizeFieldValue(String(meta.packageId || ""))} | logKey=${normalizedPackageId} | name=${sanitizeFieldValue(meta.name)} ===\n`
@@ -186,20 +213,22 @@ export function logPackageEvent(
   message: string,
   fields?: Record<string, unknown>
 ): void {
-  const logPath = getPackageLogFilePath(packageId);
+  const normalized = normalizePackageId(packageId);
+  const logPath = getPackageLogFilePathFromNormalized(normalized);
   if (!logPath) {
     return;
   }
   const line = `${logTimestamp()} [${level}] ${message}${formatFields(fields)}\n`;
-  appendLine(packageId, line);
+  appendLineFromNormalized(normalized, line);
 }
 
 export function getPackageLogPath(packageId: string): string | null {
-  const logPath = getPackageLogFilePath(packageId);
+  const normalized = normalizePackageId(packageId);
+  const logPath = getPackageLogFilePathFromNormalized(normalized);
   if (!logPath) {
     return null;
   }
-  return initializedThisProcess.has(normalizePackageId(packageId)) || fs.existsSync(logPath) ? logPath : null;
+  return initializedThisProcess.has(normalized) || fs.existsSync(logPath) ? logPath : null;
 }
 
 export function flushPackageLogs(filePath?: string): Promise<void> {
