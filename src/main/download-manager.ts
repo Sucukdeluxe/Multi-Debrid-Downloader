@@ -17620,7 +17620,10 @@ export class DownloadManager extends EventEmitter {
       this.emitState();
 
       await this.deobfuscateArchiveFiles(pkg, completedItems, signal);
-      if (signal?.aborted) return;
+      if (signal?.aborted) {
+        this.setPackagePostProcessLabel(packageId, pkg, undefined);
+        return;
+      }
 
       const extractionStartMs = nowMs();
       const preExtractStatuses = new Map<string, string>();
@@ -17999,7 +18002,7 @@ export class DownloadManager extends EventEmitter {
               }
             }
             pkg.status = (pkg.enabled && !this.session.paused) ? "queued" : "paused";
-            pkg.updatedAt = nowMs();
+            this.setPackagePostProcessLabel(packageId, pkg, undefined);
             logger.info(`Post-Processing Entpacken abgebrochen: pkg=${pkg.name}`);
             return;
           }
@@ -18029,9 +18032,7 @@ export class DownloadManager extends EventEmitter {
       pkg.status = "completed";
     }
 
-    if (!this.hasSpecificDeferredPostProcessLabel(pkg.postProcessLabel)) {
-      pkg.postProcessLabel = undefined;
-    }
+    pkg.postProcessLabel = this.getActiveHybridPostProcessLabel(packageId);
     pkg.updatedAt = nowMs();
     this.markPackageDirty(packageId);
 
@@ -18053,10 +18054,6 @@ export class DownloadManager extends EventEmitter {
     });
 
     void this.runDeferredPostExtraction(packageId, pkg, success, failed, alreadyMarkedExtracted, extractedCount);
-  }
-
-  private hasSpecificDeferredPostProcessLabel(label: string | undefined): boolean {
-    return Boolean(label && /^(Tonspur-Bereinigung|Videos verschieben|Aufräumen|Dateien umbenennen|Verschachtelte Archive entpacken)/i.test(label));
   }
 
   private getActiveHybridPostProcessLabel(packageId: string): string | undefined {
@@ -18102,9 +18099,14 @@ export class DownloadManager extends EventEmitter {
         this.packageHybridPostProcessLabels.delete(packageId);
       }
     }
+    if (pkg.status === "extracting") {
+      return;
+    }
     const activeLabel = this.getActiveHybridPostProcessLabel(packageId);
     if (activeLabel && this.areAllPackageItemRefsFinished(pkg)) {
       this.setPackagePostProcessLabel(packageId, pkg, activeLabel);
+    } else if (!label && !activeLabel && !this.hasDeferredPostProcessPending(packageId)) {
+      this.setPackagePostProcessLabel(packageId, pkg, undefined);
     }
   }
 
@@ -18141,13 +18143,12 @@ export class DownloadManager extends EventEmitter {
     pkg.postProcessCompletedAt = undefined;
     pkg.terminalAt = undefined;
     const activeHybridLabel = this.getActiveHybridPostProcessLabel(packageId);
-    if (activeHybridLabel) {
-      this.setPackagePostProcessLabel(packageId, pkg, activeHybridLabel);
-    } else if (!this.hasSpecificDeferredPostProcessLabel(pkg.postProcessLabel)) {
-      this.setPackagePostProcessLabel(packageId, pkg, "Nachbearbeitung");
-    } else {
+    const nextLabel = activeHybridLabel || "Nachbearbeitung";
+    if (pkg.postProcessLabel === nextLabel) {
       this.markPackageDirty(packageId);
       this.emitState();
+    } else {
+      this.setPackagePostProcessLabel(packageId, pkg, nextLabel);
     }
     const task = this.executeDeferredPostExtraction(packageId, pkg, success, failed, alreadyMarkedExtracted, extractedCount)
       .finally(() => {

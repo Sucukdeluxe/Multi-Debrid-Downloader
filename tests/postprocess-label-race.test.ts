@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { DownloadManager } from "../src/main/download-manager";
+import { buildDownloadsViewModel } from "../src/renderer/views/downloads/downloads-model";
 import { defaultSettings } from "../src/main/constants";
 import { createStoragePaths, emptySession } from "../src/main/storage";
 import { shutdownItemLogs } from "../src/main/item-log";
@@ -190,6 +191,76 @@ describe("postProcessLabel hybrid/deferred visibility and delta dirty sync", () 
     internals.packageHybridPostProcessTasks.delete(pkg.id);
     releaseHybrid();
 
+    await deferredTask;
+    expect(pkg.postProcessLabel).toBeUndefined();
+  });
+
+  it("does not overwrite an active extraction label while pkg.status is extracting", () => {
+    const { internals, session, downloadsRoot, extractRoot } = createTestContext();
+    const pkg = addTestPackage(session, downloadsRoot, extractRoot, "Extract.Collision.S01", [
+      { id: "e1", fileName: "Extract.Collision.S01E01.rar", status: "completed", fullStatus: "Entpacken - Ausstehend" }
+    ]);
+    pkg.status = "extracting";
+    pkg.postProcessLabel = "Entpacken 45% (1/1)";
+
+    const hybridController = new AbortController();
+    internals.setHybridPostProcessPhaseLabel(pkg.id, pkg, hybridController, "Tonspur-Bereinigung 1/1");
+    expect(pkg.postProcessLabel).toBe("Entpacken 45% (1/1)");
+    expect(internals.getActiveHybridPostProcessLabel(pkg.id)).toBe("Tonspur-Bereinigung 1/1");
+  });
+
+  it("clears pkg.postProcessLabel when the last hybrid task ends without pending deferred work so hideExtractedItems and sidebar counts stay accurate", () => {
+    const { internals, session, downloadsRoot, extractRoot } = createTestContext();
+    const pkg = addTestPackage(session, downloadsRoot, extractRoot, "Zombie.Clear.S01", [
+      { id: "z1", fileName: "Zombie.Clear.S01E01.rar", status: "completed", fullStatus: "Entpackt" }
+    ]);
+    pkg.status = "completed";
+
+    const hybridController = new AbortController();
+    internals.setHybridPostProcessPhaseLabel(pkg.id, pkg, hybridController, "Videos verschieben");
+    expect(pkg.postProcessLabel).toBe("Videos verschieben");
+
+    internals.setHybridPostProcessPhaseLabel(pkg.id, pkg, hybridController, undefined);
+    expect(pkg.postProcessLabel).toBeUndefined();
+
+    const vm = buildDownloadsViewModel({
+      packages: { [pkg.id]: pkg },
+      items: { z1: session.items.z1 },
+      packageOrder: [pkg.id],
+      filter: "all",
+      providerFilter: "",
+      query: "",
+      displayMode: "packages",
+      hideExtractedItems: true,
+      collapsedPackageIds: [],
+      selectedIds: [],
+      showAllPackages: true,
+      renderLimit: 100
+    });
+    expect(vm.packageRows).toHaveLength(0);
+    expect(vm.counts.active).toBe(0);
+    expect(vm.counts.completed).toBe(0);
+  });
+
+  it("does not carry a finished hybrid label into runDeferredPostExtraction when no hybrid phase is active", async () => {
+    const { internals, session, downloadsRoot, extractRoot } = createTestContext();
+    const pkg = addTestPackage(session, downloadsRoot, extractRoot, "Stale.Deferred.S01", [
+      { id: "s1", fileName: "Stale.Deferred.S01E01.rar", status: "completed", fullStatus: "Entpackt" }
+    ]);
+    pkg.status = "completed";
+    pkg.postProcessLabel = "Videos verschieben";
+
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    internals.packageHybridPostProcessTasks.set(pkg.id, new Set([gate]));
+
+    const deferredTask = internals.runDeferredPostExtraction(pkg.id, pkg, 1, 0, true, 1);
+    expect(pkg.postProcessLabel).toBe("Nachbearbeitung");
+
+    internals.packageHybridPostProcessTasks.delete(pkg.id);
+    releaseGate();
     await deferredTask;
     expect(pkg.postProcessLabel).toBeUndefined();
   });
