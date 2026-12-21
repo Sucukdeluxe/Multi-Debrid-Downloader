@@ -53,14 +53,15 @@ describe("Real-Debrid download failure isolation", () => {
     expect(items[1].status).toBe("downloading");
   });
 
-  it("parks only the failing item, renews its link and completes with exact bytes", async () => {
+  it("parks only the failing item, reuses its cached direct link and completes with exact bytes", async () => {
     const { internal, items, tasks } = fixture();
     const payload = Buffer.alloc(65536, 37);
     let conversions = 0;
+    let fetchAttempts = 0;
     internal.debridService.unrestrictLink = vi.fn(async () => ({ fileName: items[0].fileName, directUrl: `https://download.example.test/link-${++conversions}`, fileSize: payload.length, retriesUsed: 0, provider: "realdebrid", providerLabel: "Real-Debrid" }));
-    const fetcher = vi.fn(async () => conversions === 1
+    const fetcher = vi.fn(async () => (++fetchAttempts === 1
       ? new Response("unavailable", { status: 503, headers: { "Retry-After": "12" } })
-      : new Response(payload, { headers: { "Content-Length": String(payload.length), "Accept-Ranges": "bytes" } }));
+      : new Response(payload, { headers: { "Content-Length": String(payload.length), "Accept-Ranges": "bytes" } })));
     vi.stubGlobal("fetch", fetcher);
     const before = Date.now();
     await internal.processItem(tasks[0]);
@@ -72,7 +73,8 @@ describe("Real-Debrid download failure isolation", () => {
     expect(internal.session.reconnectUntil).toBe(0);
     internal.retryAfterByItem.delete(items[0].id);
     await internal.processItem(tasks[0]);
-    expect(conversions).toBe(2);
+    expect(conversions).toBe(1);
+    expect(fetcher).toHaveBeenCalledTimes(2);
     expect(items[0].status).toBe("completed");
     expect(fs.readFileSync(items[0].targetPath)).toEqual(payload);
   });

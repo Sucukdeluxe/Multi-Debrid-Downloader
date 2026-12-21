@@ -36,13 +36,15 @@ const DEFAULT_SLOW_SEGMENT_MIN_BPS = 512 * 1024;
 const DEFAULT_SLOW_SEGMENT_MIN_REMAINING_BYTES = 1024 * 1024;
 const DEFAULT_SLOW_SEGMENT_MAX_ABORTS = 2;
 const SLOW_SEGMENT_CHECK_INTERVAL_MS = 1_000;
-const DEFAULT_TAIL_SPLIT_AFTER_MS = 2_000;
+const DEFAULT_TAIL_SPLIT_AFTER_MS = 2_500;
 const DEFAULT_TAIL_SPLIT_MIN_REMAINING_BYTES = 8 * 1024 * 1024;
 const DEFAULT_TAIL_SPLIT_MIN_SLICE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_TAIL_SPLIT_HEADROOM_BYTES = 2 * 1024 * 1024;
 const DEFAULT_TAIL_SPLIT_ALIGN_BYTES = 1024 * 1024;
-const DEFAULT_TAIL_SPLIT_MIN_ETA_MS = 2_500;
-const MAX_SPLITS_PER_SEGMENT = 3;
+const DEFAULT_TAIL_SPLIT_MIN_ETA_MS = 3_500;
+const MAX_SPLITS_PER_SEGMENT = 2;
+const DEFAULT_ORIGIN_NO_PROGRESS_BUDGET_MS = 30_000;
+const FAST_POOL_EXPLORE_INTERVAL = 32;
 
 function parseRetryAfterHeaderMs(value: string | string[] | undefined, now = Date.now()): number {
   const raw = Array.isArray(value) ? value[0] : value;
@@ -182,8 +184,10 @@ export interface ProxySegmentedDownloadOptions {
   proxyAttempts?: number;
   originRetryBaseMs?: number;
   originRetryBudgetMs?: number;
+  originNoProgressBudgetMs?: number;
   waitWhilePaused?: () => Promise<void>;
   throttle?: (bytes: number) => Promise<void>;
+  isSpeedLimited?: () => boolean;
   onTrafficBytes?: (bytes: number) => void;
   onProgress?: (deltaBytes: number, downloadedBytes: number, totalBytes: number) => void;
   onValidationRetry?: (event: ProxySegmentValidationRetry) => void;
@@ -385,6 +389,23 @@ export class SharedProxyCoordinator {
     return cooling;
   }
 
+  public isOriginThrottled(origin: string): boolean {
+    const state = this.originThrottle.get(origin);
+    return Boolean(state && state.limit < this.configuredConnectionLimit);
+  }
+
+  public hasFastHealthyPeers(minCount = SLOW_PROXY_FAST_POOL_MIN_COUNT, minBps = SLOW_PROXY_FAST_POOL_BPS): boolean {
+    const now = Date.now();
+    let fast = 0;
+    for (const [key, metric] of this.performance) {
+      if (metric.consecutiveFailures === 0 && metric.ewmaBytesPerSecond >= minBps && (this.cooldownUntil.get(key) || 0) <= now) {
+        fast += 1;
+        if (fast >= minCount) return true;
+      }
+    }
+    return false;
+  }
+
   public setConnectionLimit(limit: number): void {
     const normalized = normalizeProxyConnectionLimit(limit);
     if (normalized !== this.configuredConnectionLimit) {
@@ -523,6 +544,7 @@ export class SharedProxyCoordinator {
     const select = (allowCooldown: boolean): ProxyEndpoint | null => {
       let candidateCount = 0;
       let unknownCount = 0;
+      let fastHealthyCount = 0;
       let firstUnknownIndex = -1;
       let bestIndex = -1;
       let bestScore = Number.NEGATIVE_INFINITY;
@@ -539,6 +561,8 @@ export class SharedProxyCoordinator {
         if (!metric) {
           unknownCount += 1;
           if (firstUnknownIndex < 0) firstUnknownIndex = index;
+        } else if (metric.consecutiveFailures === 0 && metric.ewmaBytesPerSecond >= SLOW_PROXY_FAST_POOL_BPS) {
+          fastHealthyCount += 1;
         }
         const affinityBonus = targetOrigin
           && this.lastOriginByProxy.get(key) === targetOrigin
@@ -555,8 +579,10 @@ export class SharedProxyCoordinator {
       }
       if (candidateCount === 0) return null;
       this.acquisitionCount += 1;
+      const warmFastPoolTarget = Math.max(8, Math.ceil(this.configuredConnectionLimit * 1.5));
+      const exploreInterval = fastHealthyCount >= warmFastPoolTarget ? FAST_POOL_EXPLORE_INTERVAL : 8;
       const exploreUnknown = unknownCount > 0
-        && (unknownCount === candidateCount || (!waiter.preferFastOnly && this.acquisitionCount % 8 === 0));
+        && (unknownCount === candidateCount || (!waiter.preferFastOnly && this.acquisitionCount % exploreInterval === 0));
       const selectedIndex = exploreUnknown ? firstUnknownIndex : bestIndex;
       this.cursors.set(waiter.poolKey, (selectedIndex + 1) % waiter.proxies.length);
       return waiter.proxies[selectedIndex];
@@ -1654,7 +1680,10 @@ interface ActiveSegmentTransfer {
 interface SlowSegmentGuardConfig {
   graceMs: number;
   minBps: number;
+  fastPoolMinBps: number;
   minRemainingBytes: number;
+  hasFastPeers?: () => boolean;
+  isThrottled?: () => boolean;
 }
 
 async function downloadSegmentOnce(
@@ -1727,22 +1756,39 @@ async function downloadSegmentOnce(
     liveState.startedAt = transferStartedAt;
     liveState.suspendedMs = 0;
   }
+  const progressSamples: Array<{ activeMs: number; received: number }> = [{ activeMs: 0, received: 0 }];
+  const recentWindowMs = slowGuard ? Math.min(4_000, Math.max(150, slowGuard.graceMs)) : 4_000;
+  const sampleStepMs = Math.min(500, Math.max(30, Math.floor(recentWindowMs / 4)));
   const checkSlowStall = (): boolean => {
-    if (!slowGuard || callbacks.throttle || suspendedDepth > 0 || response.destroyed) return false;
-    const activeMs = (performance.now() - transferStartedAt) - suspendedMs;
+    if (!slowGuard || slowGuard.isThrottled?.() || suspendedDepth > 0 || response.destroyed) return false;
+    const activeMs = Math.max(0, (performance.now() - transferStartedAt) - suspendedMs);
+    const lastSample = progressSamples[progressSamples.length - 1];
+    if (!lastSample || activeMs - lastSample.activeMs >= sampleStepMs) {
+      progressSamples.push({ activeMs, received });
+      const cutoff = activeMs - recentWindowMs;
+      while (progressSamples.length > 2 && progressSamples[1].activeMs <= cutoff) {
+        progressSamples.shift();
+      }
+    }
     if (activeMs < slowGuard.graceMs) return false;
     const currentExpected = segment.end - segment.start + 1;
     const remaining = currentExpected - received;
     if (remaining < slowGuard.minRemainingBytes) return false;
+    const effectiveMinBps = slowGuard.hasFastPeers?.() ? slowGuard.fastPoolMinBps : slowGuard.minBps;
     const avgBps = (received * 1_000) / Math.max(1, activeMs);
-    if (avgBps < slowGuard.minBps) {
+    const oldest = progressSamples[0];
+    const recentSpanMs = oldest ? activeMs - oldest.activeMs : 0;
+    const recentBps = recentSpanMs >= recentWindowMs * 0.8
+      ? ((received - oldest.received) * 1_000) / Math.max(1, recentSpanMs)
+      : null;
+    if (avgBps < effectiveMinBps || (recentBps !== null && recentBps < effectiveMinBps)) {
       response.destroy(new Error("proxy_slow_segment_stall"));
       return true;
     }
     return false;
   };
   let slowWatchdog: ReturnType<typeof setInterval> | null = null;
-  if (slowGuard && !callbacks.throttle) {
+  if (slowGuard) {
     const checkIntervalMs = Math.min(SLOW_SEGMENT_CHECK_INTERVAL_MS, Math.max(50, Math.floor(slowGuard.graceMs / 4)));
     slowWatchdog = setInterval(() => {
       checkSlowStall();
@@ -1950,7 +1996,8 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
     idleTimeoutMs: Math.max(2_000, Math.floor(options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS)),
     proxyAttempts: Math.max(1, Math.min(10, Math.floor(options.proxyAttempts ?? DEFAULT_PROXY_ATTEMPTS))),
     originRetryBaseMs: Math.max(1, Math.floor(options.originRetryBaseMs ?? 1_000)),
-    originRetryBudgetMs: Math.max(0, Math.floor(options.originRetryBudgetMs ?? DEFAULT_ORIGIN_THROTTLE_RETRY_BUDGET_MS))
+    originRetryBudgetMs: Math.max(0, Math.floor(options.originRetryBudgetMs ?? DEFAULT_ORIGIN_THROTTLE_RETRY_BUDGET_MS)),
+    originNoProgressBudgetMs: Math.max(0, Math.floor(options.originNoProgressBudgetMs ?? DEFAULT_ORIGIN_NO_PROGRESS_BUDGET_MS))
   };
   let pendingBackoffWaits = 0;
   const withOriginBackoffWait: DiskOperation = async (operation) => {
@@ -2002,10 +2049,15 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
   }
   const tempPath = `${options.targetPath}.proxy-${process.pid}-${randomUUID()}.part`;
   let committedProgress = 0;
+  let downloadLastProgressAt = Date.now();
+  let downloadThrottledSince = 0;
   let tempCreated = false;
   let fileHandle: fs.promises.FileHandle | null = null;
   const updateProgress = (deltaBytes: number, _downloadedBytes: number, totalBytes: number): void => {
     committedProgress = Math.max(0, Math.min(totalBytes, committedProgress + deltaBytes));
+    if (deltaBytes > 0) {
+      downloadLastProgressAt = Date.now();
+    }
     options.onProgress?.(deltaBytes, committedProgress, totalBytes);
   };
 
@@ -2029,15 +2081,21 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
     const stats: ProxyTransferStats = { busyAnswers: 0, representationAnswers: 0, zeroRunChecks: 0, zeroRunsConfirmed: 0 };
     const otherRepresentationProxies = new Set<string>();
     const activeTransfers = new Set<ActiveSegmentTransfer>();
+    const isThrottled = (): boolean => Boolean(options.isSpeedLimited ? options.isSpeedLimited() : options.throttle);
     const hasExplicitSlowGuard = options.slowSegmentGraceMs !== undefined || options.slowSegmentMinBps !== undefined;
-    const allowSlowGuard = !options.throttle && (hasExplicitSlowGuard || (segmentProxies.length >= 4 && segmentProxies.length > connections));
+    const hasExplicitSlowMinBps = options.slowSegmentMinBps !== undefined;
+    const allowSlowGuard = (options.isSpeedLimited ? true : !options.throttle) && (hasExplicitSlowGuard || (segmentProxies.length >= 4 && segmentProxies.length > connections));
+    const configuredSlowMinBps = Math.max(1, Math.floor(options.slowSegmentMinBps ?? DEFAULT_SLOW_SEGMENT_MIN_BPS));
     const slowGuardBase: SlowSegmentGuardConfig = {
       graceMs: Math.max(100, Math.floor(options.slowSegmentGraceMs ?? DEFAULT_SLOW_SEGMENT_GRACE_MS)),
-      minBps: Math.max(1, Math.floor(options.slowSegmentMinBps ?? DEFAULT_SLOW_SEGMENT_MIN_BPS)),
-      minRemainingBytes: Math.max(1, Math.floor(options.slowSegmentMinRemainingBytes ?? DEFAULT_SLOW_SEGMENT_MIN_REMAINING_BYTES))
+      minBps: configuredSlowMinBps,
+      fastPoolMinBps: hasExplicitSlowMinBps ? configuredSlowMinBps : Math.max(configuredSlowMinBps, SLOW_PROXY_BPS_THRESHOLD),
+      minRemainingBytes: Math.max(1, Math.floor(options.slowSegmentMinRemainingBytes ?? DEFAULT_SLOW_SEGMENT_MIN_REMAINING_BYTES)),
+      hasFastPeers: () => sharedProxyCoordinator.hasFastHealthyPeers(),
+      isThrottled
     };
     const hasExplicitTailSplit = options.tailSplitAfterMs !== undefined || options.tailSplitMinRemainingBytes !== undefined;
-    const allowTailSplit = !options.throttle && (hasExplicitTailSplit || segmentProxies.length > connections);
+    const allowTailSplit = (options.isSpeedLimited ? true : !options.throttle) && (hasExplicitTailSplit || segmentProxies.length > connections);
     const tailSplitAfterMs = Math.max(50, Math.floor(options.tailSplitAfterMs ?? DEFAULT_TAIL_SPLIT_AFTER_MS));
     const tailSplitMinRemainingBytes = Math.max(2, Math.floor(options.tailSplitMinRemainingBytes ?? DEFAULT_TAIL_SPLIT_MIN_REMAINING_BYTES));
     const tailSplitMinSliceBytes = Math.max(1, Math.floor(options.tailSplitMinSliceBytes ?? DEFAULT_TAIL_SPLIT_MIN_SLICE_BYTES));
@@ -2046,7 +2104,8 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
     const tailSplitMinEtaMs = Math.max(50, Math.floor(options.tailSplitMinEtaMs ?? DEFAULT_TAIL_SPLIT_MIN_ETA_MS));
 
     const tryStealTailSlice = (): Segment | null => {
-      if (!allowTailSplit || activeTransfers.size === 0) return null;
+      if (!allowTailSplit || isThrottled() || activeTransfers.size === 0) return null;
+      if (sharedProxyCoordinator.isOriginThrottled(overloadKey(target))) return null;
       const nowPerf = performance.now();
       let best: ActiveSegmentTransfer | null = null;
       let bestSplitStart = 0;
@@ -2060,9 +2119,16 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
         const bps = activeMs > 0 ? (entry.received * 1_000) / activeMs : 0;
         const etaMs = bps > 0 ? (remaining * 1_000) / bps : Number.POSITIVE_INFINITY;
         if (etaMs < tailSplitMinEtaMs) continue;
-        const rawSplitOffset = entry.received + tailSplitHeadroomBytes;
-        const alignedOffset = Math.ceil(rawSplitOffset / tailSplitAlignBytes) * tailSplitAlignBytes;
-        const splitStart = entry.segment.start + alignedOffset;
+        const minSplitOffset = entry.received + tailSplitHeadroomBytes;
+        const preferredOffset = bps >= 2 * 1024 * 1024
+          ? Math.max(minSplitOffset, entry.received + Math.floor(remaining / 2))
+          : minSplitOffset;
+        let alignedOffset = Math.ceil(preferredOffset / tailSplitAlignBytes) * tailSplitAlignBytes;
+        let splitStart = entry.segment.start + alignedOffset;
+        if (entry.segment.end - splitStart + 1 < tailSplitMinSliceBytes && preferredOffset > minSplitOffset) {
+          alignedOffset = Math.ceil(minSplitOffset / tailSplitAlignBytes) * tailSplitAlignBytes;
+          splitStart = entry.segment.start + alignedOffset;
+        }
         if (splitStart <= entry.segment.start + entry.received) continue;
         const sliceBytes = entry.segment.end - splitStart + 1;
         if (sliceBytes < tailSplitMinSliceBytes) continue;
@@ -2146,6 +2212,8 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
             slowGuard
           );
           activeTransfers.delete(activeTransfer);
+          downloadThrottledSince = 0;
+          downloadLastProgressAt = Date.now();
           lease.release({
             succeeded: true,
             transferredBytes: outcome.bytes,
@@ -2237,7 +2305,13 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
             const now = Date.now();
             if ((error.statusCode === 503 || error.statusCode === 429 || error.statusCode === 502 || error.statusCode === 504) && !options.signal.aborted) {
               throttledSince ||= now;
-              if (now - throttledSince < normalized.originRetryBudgetMs) {
+              downloadThrottledSince ||= now;
+              const noProgressBudgetMs = normalized.originNoProgressBudgetMs;
+              const stalledWithoutProgress = noProgressBudgetMs > 0
+                && (options.originRetryBudgetMs === undefined || options.originNoProgressBudgetMs !== undefined)
+                && now - downloadLastProgressAt >= noProgressBudgetMs
+                && now - downloadThrottledSince >= noProgressBudgetMs;
+              if (!stalledWithoutProgress && now - throttledSince < normalized.originRetryBudgetMs) {
                 throttleRetries += 1;
                 excluded.delete(proxyEndpointKey(primaryProxy));
                 attempt -= 1;
@@ -2247,6 +2321,11 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
                 const delayMs = Math.max(expDelayMs, serverDelayMs);
                 await withOriginBackoffWait(() => waitWithSignal(delayMs + Math.floor(Math.random() * Math.min(500, delayMs)), signal));
                 continue;
+              }
+              if (stalledWithoutProgress) {
+                lastError = error;
+                originFailures = normalized.proxyAttempts;
+                break;
               }
             }
             originFailures += 1;

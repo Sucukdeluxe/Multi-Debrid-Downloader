@@ -339,4 +339,257 @@ describe("proxy slow-segment stall guard, non-overlapping tail split, and proxy 
     const actualHash = crypto.createHash("sha256").update(fs.readFileSync(targetPath)).digest("hex");
     expect(actualHash).toBe(expectedHash);
   }, 15_000);
+
+  it("keeps slow guard and tail split active when throttle callback is always wired but isSpeedLimited returns false, and suppresses both when true", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mdd-speed-limit-cb-"));
+    cleanups.push(async () => fs.rmSync(root, { recursive: true, force: true }));
+
+    const payload = crypto.randomBytes(512 * 1024);
+    const expectedHash = crypto.createHash("sha256").update(payload).digest("hex");
+    const origin = await createRangeOrigin(payload);
+
+    const trickle = await createConnectProxy("trickleCb", 60, 1024);
+    const fast1 = await createConnectProxy("fastCb1", 0);
+    const fast2 = await createConnectProxy("fastCb2", 0);
+    const fast3 = await createConnectProxy("fastCb3", 0);
+    const fast4 = await createConnectProxy("fastCb4", 0);
+    const proxyListPath = path.join(root, "proxies.txt");
+    fs.writeFileSync(proxyListPath, [fast1.line, trickle.line, fast2.line, fast3.line, fast4.line].join("\n"), "utf8");
+
+    const unlimitedTarget = path.join(root, "unlimited.bin");
+    const unlimitedRes = await downloadWithProxySegments({
+      directUrl: origin.url,
+      targetPath: unlimitedTarget,
+      proxyListPath,
+      connections: 2,
+      totalConnectionLimit: 4,
+      minSegmentBytes: 128 * 1024,
+      signal: new AbortController().signal,
+      throttle: async () => {},
+      isSpeedLimited: () => false,
+      slowSegmentGraceMs: 180,
+      slowSegmentMinBps: 128 * 1024,
+      slowSegmentMinRemainingBytes: 16 * 1024
+    });
+    expect(unlimitedRes.status).toBe("completed");
+    if (unlimitedRes.status === "completed") {
+      expect((unlimitedRes.stats?.slowSegmentAborts || 0)).toBeGreaterThanOrEqual(1);
+    }
+    expect(crypto.createHash("sha256").update(fs.readFileSync(unlimitedTarget)).digest("hex")).toBe(expectedHash);
+
+    const limitedProxyList = path.join(root, "proxies-limited.txt");
+    const slowA = await createConnectProxy("limSlowA", 20, 4 * 1024);
+    const slowB = await createConnectProxy("limSlowB", 20, 4 * 1024);
+    const slowC = await createConnectProxy("limSlowC", 20, 4 * 1024);
+    const slowD = await createConnectProxy("limSlowD", 20, 4 * 1024);
+    fs.writeFileSync(limitedProxyList, [slowA.line, slowB.line, slowC.line, slowD.line].join("\n"), "utf8");
+
+    const limitedTarget = path.join(root, "limited.bin");
+    const limitedRes = await downloadWithProxySegments({
+      directUrl: origin.url,
+      targetPath: limitedTarget,
+      proxyListPath: limitedProxyList,
+      connections: 2,
+      totalConnectionLimit: 4,
+      minSegmentBytes: 256 * 1024,
+      signal: new AbortController().signal,
+      throttle: async () => {},
+      isSpeedLimited: () => true,
+      slowSegmentGraceMs: 120,
+      slowSegmentMinBps: 50 * 1024 * 1024,
+      slowSegmentMinRemainingBytes: 4 * 1024,
+      tailSplitAfterMs: 60,
+      tailSplitMinRemainingBytes: 32 * 1024,
+      tailSplitMinSliceBytes: 16 * 1024,
+      tailSplitHeadroomBytes: 8 * 1024,
+      tailSplitAlignBytes: 4 * 1024,
+      tailSplitMinEtaMs: 50
+    });
+    expect(limitedRes.status).toBe("completed");
+    if (limitedRes.status === "completed") {
+      expect(limitedRes.stats?.slowSegmentAborts).toBeUndefined();
+      expect(limitedRes.stats?.tailSplits).toBeUndefined();
+    }
+    expect(crypto.createHash("sha256").update(fs.readFileSync(limitedTarget)).digest("hex")).toBe(expectedHash);
+  }, 15_000);
+
+  it("aborts a proxy that starts fast and then collapses to a mid-segment trickle via sliding-window speed check", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mdd-fast-then-stall-"));
+    cleanups.push(async () => fs.rmSync(root, { recursive: true, force: true }));
+
+    const payload = crypto.randomBytes(512 * 1024);
+    const expectedHash = crypto.createHash("sha256").update(payload).digest("hex");
+    const origin = await createRangeOrigin(payload);
+
+    const burstThenStallServer = http.createServer((_req, res) => { res.writeHead(405).end(); });
+    burstThenStallServer.on("connect", (req, clientSocket, head) => {
+      const [host, rawPort] = String(req.url || "").split(":");
+      const upstream = net.connect(Number(rawPort || 80), host, () => {
+        clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head.length > 0) upstream.write(head);
+        clientSocket.pipe(upstream);
+        let sentFast = 0;
+        let queue = Buffer.alloc(0);
+        let ended = false;
+        let timer: ReturnType<typeof setInterval> | null = null;
+        const stop = () => { if (timer) { clearInterval(timer); timer = null; } };
+        const flushTrickle = () => {
+          if (clientSocket.destroyed) { stop(); upstream.destroy(); return; }
+          if (queue.length > 0) {
+            const chunk = queue.subarray(0, Math.min(512, queue.length));
+            queue = queue.subarray(chunk.length);
+            clientSocket.write(chunk);
+          } else if (ended) {
+            stop();
+            clientSocket.end();
+          }
+        };
+        upstream.on("data", (buf: Buffer) => {
+          if (sentFast < 180 * 1024) {
+            const allow = Math.min(buf.length, 180 * 1024 - sentFast);
+            sentFast += allow;
+            clientSocket.write(buf.subarray(0, allow));
+            if (allow < buf.length) {
+              queue = Buffer.concat([queue, buf.subarray(allow)]);
+              if (!timer) timer = setInterval(flushTrickle, 80);
+            }
+          } else {
+            queue = Buffer.concat([queue, buf]);
+            if (!timer) timer = setInterval(flushTrickle, 80);
+          }
+        });
+        upstream.on("end", () => { ended = true; if (!timer && queue.length === 0) clientSocket.end(); });
+        clientSocket.on("close", () => { stop(); upstream.destroy(); });
+        clientSocket.on("error", () => { stop(); upstream.destroy(); });
+      });
+      upstream.on("error", () => clientSocket.destroy());
+      clientSocket.on("error", () => upstream.destroy());
+    });
+    const stallPort = await listenServer(burstThenStallServer);
+    cleanups.push(() => closeServer(burstThenStallServer));
+
+    const fast1 = await createConnectProxy("fBurst1", 0);
+    const fast2 = await createConnectProxy("fBurst2", 0);
+    const fast3 = await createConnectProxy("fBurst3", 0);
+    const fast4 = await createConnectProxy("fBurst4", 0);
+    const proxyListPath = path.join(root, "proxies.txt");
+    fs.writeFileSync(
+      proxyListPath,
+      [fast1.line, `http://burststall:pw@127.0.0.1:${stallPort}`, fast2.line, fast3.line, fast4.line].join("\n"),
+      "utf8"
+    );
+
+    const targetPath = path.join(root, "burst-stall.bin");
+    const startedAt = Date.now();
+    const result = await downloadWithProxySegments({
+      directUrl: origin.url,
+      targetPath,
+      proxyListPath,
+      connections: 2,
+      totalConnectionLimit: 4,
+      minSegmentBytes: 256 * 1024,
+      signal: new AbortController().signal,
+      verifyDiskReadback: true,
+      slowSegmentGraceMs: 240,
+      slowSegmentMinBps: 128 * 1024,
+      slowSegmentMinRemainingBytes: 16 * 1024,
+      tailSplitAfterMs: 60_000
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(result.status).toBe("completed");
+    if (result.status === "completed") {
+      expect((result.stats?.slowSegmentAborts || 0)).toBeGreaterThanOrEqual(1);
+    }
+    expect(elapsedMs).toBeLessThan(3_000);
+    expect(crypto.createHash("sha256").update(fs.readFileSync(targetPath)).digest("hex")).toBe(expectedHash);
+  }, 15_000);
+
+  it("fast-fails a persistently 503 origin when no segment makes progress within originNoProgressBudgetMs", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mdd-503-fastfail-"));
+    cleanups.push(async () => fs.rmSync(root, { recursive: true, force: true }));
+
+    const totalSize = 512 * 1024;
+    const server = http.createServer((req, res) => {
+      const rangeHeader = String(req.headers.range || "");
+      if (rangeHeader === "bytes=0-1") {
+        res.writeHead(206, { "Content-Range": `bytes 0-1/${totalSize}`, "Content-Length": 2 });
+        res.end(Buffer.from([1, 2]));
+        return;
+      }
+      res.writeHead(503, { "Content-Length": 11 });
+      res.end("Unavailable");
+    });
+    const port = await listenServer(server);
+    cleanups.push(() => closeServer(server));
+
+    const p1 = await createConnectProxy("p503a", 0);
+    const p2 = await createConnectProxy("p503b", 0);
+    const p3 = await createConnectProxy("p503c", 0);
+    const p4 = await createConnectProxy("p503d", 0);
+    const proxyListPath = path.join(root, "proxies.txt");
+    fs.writeFileSync(proxyListPath, [p1.line, p2.line, p3.line, p4.line].join("\n"), "utf8");
+
+    const startedAt = Date.now();
+    const result = await downloadWithProxySegments({
+      directUrl: `http://127.0.0.1:${port}/dead-503.bin`,
+      targetPath: path.join(root, "dead-503.bin"),
+      proxyListPath,
+      connections: 2,
+      totalConnectionLimit: 4,
+      minSegmentBytes: 128 * 1024,
+      originRetryBaseMs: 30,
+      originRetryBudgetMs: 60_000,
+      originNoProgressBudgetMs: 250,
+      signal: new AbortController().signal
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(result).toEqual({ status: "fallback", reason: "origin_http_error", httpStatus: 503 });
+    expect(elapsedMs).toBeLessThan(3_000);
+  }, 15_000);
+
+  it("reduces unknown-proxy exploration from 1/8 to 1/32 once fast healthy pool exceeds 1.5x connection limit", async () => {
+    const coordinator = new SharedProxyCoordinator();
+    coordinator.setConnectionLimit(4);
+    const signal = new AbortController().signal;
+    const proxies: ProxyEndpoint[] = Array.from({ length: 30 }, (_, id) => ({
+      id,
+      url: `http://127.0.0.1:${31000 + id}`,
+      authorization: "",
+      username: "",
+      password: "",
+      hostname: "127.0.0.1",
+      port: 31000 + id
+    }));
+    coordinator.registerGroup("gWarm", "https://cdn-warm.example.test");
+
+    const warmIds = new Set<number>();
+    for (let i = 0; i < 10; i += 1) {
+      const lease = await coordinator.acquire("warmPool", "gWarm", proxies, new Set([...warmIds].map((id) => `${proxies[id].url}\0`)), signal);
+      warmIds.add(lease!.proxy.id);
+      lease!.release({ succeeded: true, transferredBytes: 16 * 1024 * 1024, durationMs: 500 });
+    }
+
+    let unknownPicks = 0;
+    for (let step = 0; step < 32; step += 1) {
+      const lease = await coordinator.acquire("warmPool", "gWarm", proxies, new Set(), signal, false);
+      if (!warmIds.has(lease!.proxy.id)) {
+        unknownPicks += 1;
+        warmIds.add(lease!.proxy.id);
+      }
+      lease!.release({ succeeded: true, transferredBytes: 16 * 1024 * 1024, durationMs: 500 });
+    }
+    expect(unknownPicks).toBeLessThanOrEqual(2);
+  });
+
+  it("reports origin throttle state accurately via isOriginThrottled", () => {
+    const coordinator = new SharedProxyCoordinator();
+    coordinator.setConnectionLimit(8);
+    coordinator.registerGroup("g503", "https://node-42.example.test");
+    expect(coordinator.isOriginThrottled("https://node-42.example.test")).toBe(false);
+    coordinator.reportOriginStatus(503, "https://node-42.example.test");
+    expect(coordinator.isOriginThrottled("https://node-42.example.test")).toBe(true);
+    expect(coordinator.isOriginThrottled("https://other-node.example.test")).toBe(false);
+  });
 });
