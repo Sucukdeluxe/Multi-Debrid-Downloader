@@ -705,7 +705,10 @@ export function resetRealDebridFairUseRuntimeState(): void {
   realDebridLockedFiles.clear();
   realDebridFairUsePacing = { lastFairUseAt: 0, nextAt: 0 };
   realDebridConsecutiveFairUseFiles = 0;
+  realDebridConsecutiveSuccessFiles = 0;
   realDebridLastConsecutiveFairUseLink = "";
+  realDebridAccountLastFairUseAt.clear();
+  wakeRealDebridFairUsePacingWaiters();
   for (const [accountId, detail] of realDebridAccountCooldowns) {
     if (/fair[ _-]?use/i.test(detail.message)) {
       realDebridAccountCooldowns.delete(accountId);
@@ -800,12 +803,53 @@ export const REAL_DEBRID_FAIR_USAGE_PACING_MAX_WAIT_MS = 30_000;
 export const REAL_DEBRID_FAIR_USAGE_PACING_WINDOW_MS = 10 * 60 * 1000;
 const REAL_DEBRID_LOCKED_FILES_LIMIT = 20_000;
 const REAL_DEBRID_LINK_CHECK_TIMEOUT_MS = 15_000;
+const REAL_DEBRID_ACCOUNT_FAIR_USE_DEPRIORITY_MS = 60_000;
 const realDebridLockedFiles = new Map<string, number>();
 let realDebridFairUsePacing = { lastFairUseAt: 0, nextAt: 0 };
 let realDebridConsecutiveFairUseFiles = 0;
+let realDebridConsecutiveSuccessFiles = 0;
 let realDebridLastConsecutiveFairUseLink = "";
+const realDebridFairUsePacingWaiters = new Set<() => void>();
+const realDebridAccountLastFairUseAt = new Map<string, number>();
+
+function wakeRealDebridFairUsePacingWaiters(): void {
+  for (const wake of realDebridFairUsePacingWaiters) {
+    wake();
+  }
+  realDebridFairUsePacingWaiters.clear();
+}
+
+function waitForRealDebridFairUsePacing(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) {
+    return Promise.reject(new Error(`aborted:${String(signal.reason || "caller")}`));
+  }
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      realDebridFairUsePacingWaiters.delete(finish);
+      resolve();
+    };
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      realDebridFairUsePacingWaiters.delete(finish);
+      reject(new Error(`aborted:${String(signal?.reason || "caller")}`));
+    };
+    const timer = setTimeout(finish, ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    realDebridFairUsePacingWaiters.add(finish);
+  });
+}
 
 function noteRealDebridLockedFile(link: string): number {
+  realDebridConsecutiveSuccessFiles = 0;
   const key = canonicalRealDebridLink(link);
   const count = (realDebridLockedFiles.get(key) || 0) + 1;
   realDebridLockedFiles.delete(key);
@@ -821,7 +865,12 @@ function noteRealDebridUnlockedFile(link: string): number {
   const key = canonicalRealDebridLink(link);
   const lockedBefore = realDebridLockedFiles.get(key) || 0;
   realDebridLockedFiles.delete(key);
+  realDebridConsecutiveSuccessFiles += 1;
   realDebridFairUsePacing.nextAt = 0;
+  if (realDebridConsecutiveSuccessFiles >= 2) {
+    realDebridFairUsePacing.lastFairUseAt = 0;
+  }
+  wakeRealDebridFairUsePacingWaiters();
   return lockedBefore;
 }
 
@@ -4908,8 +4957,11 @@ export class DebridService {
   }
 
   private selectRealDebridAccount(accounts: RealDebridAccountEntry[]): RealDebridAccountEntry {
-    const minimumInFlight = Math.min(...accounts.map((account) => realDebridInFlight.get(account.id) || 0));
-    const leastBusy = accounts.filter((account) => (realDebridInFlight.get(account.id) || 0) === minimumInFlight);
+    const now = Date.now();
+    const freshAccounts = accounts.filter((account) => now - (realDebridAccountLastFairUseAt.get(account.id) || 0) >= REAL_DEBRID_ACCOUNT_FAIR_USE_DEPRIORITY_MS);
+    const pool = freshAccounts.length > 0 ? freshAccounts : accounts;
+    const minimumInFlight = Math.min(...pool.map((account) => realDebridInFlight.get(account.id) || 0));
+    const leastBusy = pool.filter((account) => (realDebridInFlight.get(account.id) || 0) === minimumInFlight);
     const sticky = leastBusy.find((account) => account.id === realDebridStickyAccountId);
     if (sticky && realDebridStickyCount < REAL_DEBRID_STICKY_LINKS) {
       return sticky;
@@ -4975,7 +5027,7 @@ export class DebridService {
     if (initialAvailableCount > 0) {
       const pacingWaitMs = reserveRealDebridFairUsePacingWait();
       if (pacingWaitMs > 0) {
-        await sleepWithSignal(pacingWaitMs, signal);
+        await waitForRealDebridFairUsePacing(pacingWaitMs, signal);
       }
     }
     while (true) {
@@ -5008,6 +5060,7 @@ export class DebridService {
           signal
         );
         realDebridAccountCooldowns.delete(account.id);
+        realDebridAccountLastFairUseAt.delete(account.id);
         realDebridConsecutiveFairUseFiles = 0;
         realDebridLastConsecutiveFairUseLink = "";
         const lockedBefore = noteRealDebridUnlockedFile(link);
@@ -5040,6 +5093,8 @@ export class DebridService {
         if (isRealDebridFairUsageError(error)) {
           lastFairUsageError = error;
           lastFairUsageAccountLabel = account.label;
+          realDebridAccountLastFairUseAt.set(account.id, Date.now());
+          realDebridConsecutiveSuccessFiles = 0;
           const detailTag = error instanceof RealDebridApiError
             ? `${account.label}:${error.status}/${error.apiErrorCode ?? error.apiError}`
             : `${account.label}:${compactErrorText(error).slice(0, 40)}`;
