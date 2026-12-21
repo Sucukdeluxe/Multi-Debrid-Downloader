@@ -6824,7 +6824,7 @@ export function App(): ReactElement {
           </div>
         ) : tab === "statistics" && statisticsViewModel ? (
           <div>
-            {statisticsViewModel.message} Für sieben und 30 Tage bleiben Kennzahlen leer, solange keine historischen Buckets gespeichert werden.
+            {statisticsViewModel.message}
           </div>
         ) : null}
         footer={tab === "downloads" ? <DownloadsFooter actions={downloadsActions} model={downloadsViewModel} /> : tab === "history" ? <HistoryFooter model={historyViewModel} /> : null}

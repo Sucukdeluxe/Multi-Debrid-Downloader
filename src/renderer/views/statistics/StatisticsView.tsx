@@ -1,10 +1,11 @@
-import type { ReactElement, ReactNode } from "react";
+import { useEffect, useState, type ReactElement, type ReactNode } from "react";
 import type {
   StatisticsMetric,
   StatisticsProviderScope,
   StatisticsRange,
   StatisticsViewModel
 } from "./statistics-model";
+import { StatisticsVolumeChart } from "./StatisticsVolumeChart";
 import { SlidingSelection } from "../../ui/SlidingSelection";
 import { formatSpeed } from "../../../shared/speed-format";
 import "./statistics.css";
@@ -50,7 +51,7 @@ function formatBytes(bytes: number, maximumUnitIndex = Number.POSITIVE_INFINITY)
 
 function formatMetric(metric: StatisticsMetric, kind: "bytes" | "count" | "percent" | "speed"): string {
   if (!metric.available || metric.value === null) {
-    return "–";
+    return "-";
   }
   if (kind === "bytes") {
     return formatBytes(metric.value, 2);
@@ -164,9 +165,108 @@ export function StatisticsSidebarStatus({ model }: Pick<StatisticsViewProps, "mo
   );
 }
 
-export function StatisticsContent({ model, actions, chart }: StatisticsViewProps): ReactElement {
+function StatisticsDetailGrid({
+  model,
+  chart
+}: Pick<StatisticsViewProps, "model" | "chart">): ReactElement {
+  const [highlightedAccountId, setHighlightedAccountId] = useState<string | null>(null);
+  const [pinnedAccountId, setPinnedAccountId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setHighlightedAccountId(null);
+    setPinnedAccountId(null);
+  }, [model.range]);
+
+  const activeAccountId = pinnedAccountId ?? highlightedAccountId;
+  const togglePinAccount = (accountId: string): void => {
+    setPinnedAccountId((prev) => (prev === accountId ? null : accountId));
+  };
+
   const usageHeading = model.usageKind === "accounts" ? "Accounts" : "Provider";
   const usageColumnHeading = model.usageKind === "accounts" ? "Account" : "Provider";
+  const showInteractiveChart = model.chart.kind === "volume";
+
+  return (
+    <div className="statistics-detail-grid">
+      <section className="statistics-chart" data-visual-region="statistics-chart">
+        <div className="statistics-section-heading">
+          <h3>{model.chart.title}</h3>
+          <span>{model.chart.subtitle}</span>
+        </div>
+        <div className="statistics-chart-canvas">
+          {showInteractiveChart ? (
+            <StatisticsVolumeChart
+              accounts={model.providers}
+              chart={model.chart}
+              highlightedAccountId={highlightedAccountId}
+              onHighlightAccount={setHighlightedAccountId}
+              onTogglePinAccount={togglePinAccount}
+              pinnedAccountId={pinnedAccountId}
+            />
+          ) : chart}
+        </div>
+      </section>
+
+      <section className="statistics-providers">
+        <div className="statistics-section-heading">
+          <h3>{usageHeading}</h3>
+          <span>{providerScopeLabel(model.providerScope)}</span>
+        </div>
+        <div aria-label={`${usageColumnHeading}-Nutzung`} className="statistics-provider-table" role="table">
+          <div className="statistics-provider-header" role="row">
+            <span role="columnheader">{usageColumnHeading}</span>
+            <span role="columnheader">Daten</span>
+            <span role="columnheader">Ergebnisse</span>
+          </div>
+          <div className="statistics-provider-body" role="rowgroup">
+            {model.providers.length > 0 ? model.providers.map((provider) => {
+              const isPinned = pinnedAccountId === provider.id;
+              const isDimmed = showInteractiveChart && activeAccountId !== null && activeAccountId !== provider.id;
+              const showShare = model.providers.length > 1 && typeof provider.sharePercent === "number" && provider.sharePercent > 0;
+              return (
+                <div
+                  className={`statistics-provider-row${showInteractiveChart ? " statistics-provider-row-interactive" : ""}${isPinned ? " statistics-provider-row-pinned" : ""}${isDimmed ? " statistics-provider-row-dimmed" : ""}`}
+                  key={provider.id}
+                  onClick={showInteractiveChart ? () => togglePinAccount(provider.id) : undefined}
+                  onMouseEnter={showInteractiveChart ? () => setHighlightedAccountId(provider.id) : undefined}
+                  onMouseLeave={showInteractiveChart ? () => setHighlightedAccountId(null) : undefined}
+                  role="row"
+                >
+                  <span className="statistics-provider-identity" role="cell">
+                    {provider.color && (
+                      <span className="statistics-color-swatch statistics-color-swatch-row" style={{ backgroundColor: provider.color }} />
+                    )}
+                    <span className="statistics-provider-label-stack">
+                      <span className="statistics-provider-name">{provider.displayLabel || provider.label}</span>
+                      {provider.sublabel && <span className="statistics-provider-sublabel">{provider.sublabel}</span>}
+                    </span>
+                  </span>
+                  <span className="statistics-provider-bytes" role="cell">
+                    <span>{formatBytes(provider.bytes)}</span>
+                    {showShare && (
+                      <span className="statistics-provider-share">{numberFormatter.format(provider.sharePercent!)} %</span>
+                    )}
+                  </span>
+                  <span className={provider.failed && provider.failed > 0 ? "statistics-provider-errors" : undefined} role="cell">
+                    {provider.completed === null || provider.failed === null
+                      ? "-"
+                      : `${numberFormatter.format(provider.completed)} fertig · ${numberFormatter.format(provider.failed)} Fehler`}
+                  </span>
+                </div>
+              );
+            }) : (
+              <div className="statistics-provider-empty" role="row">
+                <span aria-colspan={3} role="cell">{emptyProviderMessage(model)}</span>
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+export function StatisticsContent({ model, actions, chart }: StatisticsViewProps): ReactElement {
   return (
     <section aria-label="Statistik-Dashboard" className="statistics-content">
       <header className="statistics-heading">
@@ -194,46 +294,7 @@ export function StatisticsContent({ model, actions, chart }: StatisticsViewProps
         <StatisticsMetricCard kind="count" label="Fehler" metric={model.metrics.errors} />
       </div>
 
-      <div className="statistics-detail-grid">
-        <section className="statistics-chart" data-visual-region="statistics-chart">
-          <div className="statistics-section-heading">
-            <h3>Bandbreitenverlauf</h3>
-            <span>Live aus der aktuellen Renderer-Sitzung</span>
-          </div>
-          <div className="statistics-chart-canvas">{chart}</div>
-        </section>
-
-        <section className="statistics-providers">
-          <div className="statistics-section-heading">
-            <h3>{usageHeading}</h3>
-            <span>{providerScopeLabel(model.providerScope)}</span>
-          </div>
-          <div aria-label={`${usageColumnHeading}-Nutzung`} className="statistics-provider-table" role="table">
-            <div className="statistics-provider-header" role="row">
-              <span role="columnheader">{usageColumnHeading}</span>
-              <span role="columnheader">Daten</span>
-              <span role="columnheader">Ergebnisse</span>
-            </div>
-            <div className="statistics-provider-body" role="rowgroup">
-              {model.providers.length > 0 ? model.providers.map((provider) => (
-                <div className="statistics-provider-row" key={provider.id} role="row">
-                  <span className="statistics-provider-name" role="cell">{provider.label}</span>
-                  <span role="cell">{formatBytes(provider.bytes)}</span>
-                  <span className={provider.failed && provider.failed > 0 ? "statistics-provider-errors" : undefined} role="cell">
-                    {provider.completed === null || provider.failed === null
-                      ? "–"
-                      : `${numberFormatter.format(provider.completed)} fertig · ${numberFormatter.format(provider.failed)} Fehler`}
-                  </span>
-                </div>
-              )) : (
-                <div className="statistics-provider-empty" role="row">
-                  <span aria-colspan={3} role="cell">{emptyProviderMessage(model)}</span>
-                </div>
-              )}
-            </div>
-          </div>
-        </section>
-      </div>
+      <StatisticsDetailGrid chart={chart} model={model} />
     </section>
   );
 }

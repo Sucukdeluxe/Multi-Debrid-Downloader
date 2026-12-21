@@ -5,15 +5,17 @@ import { runtimePerformance } from "./runtime-performance";
 import { getProviderUsageDayKey } from "../shared/provider-daily-limits";
 import type {
   DebridProvider,
+  StatisticsAccountBucket,
   StatisticsAccountMinuteUsage,
   StatisticsAccountUsage,
   StatisticsDayBucket,
+  StatisticsHourBucket,
   StatisticsLedger,
   StatisticsMinuteBucket,
   StatisticsProviderBucket,
   StatisticsRolling24Hours
 } from "../shared/types";
-export { aggregateStatisticsRange } from "../shared/statistics-aggregation";
+export { aggregateStatisticsHours, aggregateStatisticsRange } from "../shared/statistics-aggregation";
 
 const providers = new Set<DebridProvider>([
   "realdebrid",
@@ -31,8 +33,10 @@ const providers = new Set<DebridProvider>([
 
 const renameRetryDelaysMs = [15, 40, 90];
 const minuteMs = 60_000;
-const rollingWindowMs = 24 * 60 * minuteMs;
+const hourMs = 60 * minuteMs;
+const rollingWindowMs = 24 * hourMs;
 const retainedMinuteCount = 48 * 60;
+const retainedHourCount = 48;
 const maximumAccountIdLength = 128;
 const maximumAccountLabelLength = 96;
 const maximumMemoEntries = 512;
@@ -77,6 +81,14 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 
 function minuteStart(epochMs: number): number {
   return Math.floor(finiteNonNegative(epochMs) / minuteMs) * minuteMs;
+}
+
+function hourStart(epochMs: number): number {
+  return Math.floor(finiteNonNegative(epochMs) / hourMs) * hourMs;
+}
+
+function minimumRetainedHour(now: number): number {
+  return hourStart(now) - ((retainedHourCount - 1) * hourMs);
 }
 
 function dayKeyForEpoch(epochMs: number): string {
@@ -230,6 +242,145 @@ function normalizeMinutes(value: unknown, now: number): StatisticsMinuteBucket[]
     .slice(-retainedMinuteCount);
 }
 
+function normalizeAccountBuckets(value: unknown): Record<string, StatisticsAccountBucket> {
+  const accounts: Record<string, StatisticsAccountBucket> = {};
+  for (const [rawId, rawUsage] of Object.entries(asRecord(value) ?? {})) {
+    const id = validAccountId(rawId);
+    const usage = asRecord(rawUsage);
+    const provider = String(usage?.provider || "") as DebridProvider;
+    const bytes = finiteNonNegative(usage?.bytes);
+    const completed = finiteNonNegative(usage?.completed);
+    const failed = finiteNonNegative(usage?.failed);
+    if (!id || !providers.has(provider) || (bytes <= 0 && completed <= 0 && failed <= 0)) {
+      continue;
+    }
+    accounts[id] = {
+      provider,
+      label: safeAccountLabel(usage?.label, provider),
+      bytes,
+      completed,
+      failed
+    };
+  }
+  return accounts;
+}
+
+function normalizeHours(
+  value: unknown,
+  minutes: readonly StatisticsMinuteBucket[],
+  now: number
+): StatisticsHourBucket[] {
+  const currentHour = hourStart(now);
+  const minimumHour = minimumRetainedHour(now);
+  const buckets = new Map<number, StatisticsHourBucket>();
+  for (const rawValue of Array.isArray(value) ? value : []) {
+    const record = asRecord(rawValue);
+    const hour = hourStart(Number(record?.hour));
+    if (!record || hour < minimumHour || hour > currentHour) {
+      continue;
+    }
+    const accounts = normalizeAccountBuckets(record.accounts);
+    const downloadedBytes = finiteNonNegative(record.downloadedBytes);
+    const measuredBytes = finiteNonNegative(record.measuredBytes);
+    const completedFiles = finiteNonNegative(record.completedFiles);
+    const failedFiles = finiteNonNegative(record.failedFiles);
+    const activeDownloadMs = finiteNonNegative(record.activeDownloadMs);
+    if (
+      Object.keys(accounts).length === 0
+      && downloadedBytes <= 0
+      && completedFiles <= 0
+      && failedFiles <= 0
+      && activeDownloadMs <= 0
+    ) {
+      continue;
+    }
+    const target = buckets.get(hour) ?? {
+      hour,
+      downloadedBytes: 0,
+      measuredBytes: 0,
+      completedFiles: 0,
+      failedFiles: 0,
+      activeDownloadMs: 0,
+      accounts: {}
+    };
+    target.downloadedBytes += downloadedBytes;
+    target.measuredBytes += measuredBytes;
+    target.completedFiles += completedFiles;
+    target.failedFiles += failedFiles;
+    target.activeDownloadMs += activeDownloadMs;
+    for (const [id, usage] of Object.entries(accounts)) {
+      const existing = target.accounts[id];
+      if (existing && existing.provider === usage.provider) {
+        existing.bytes += usage.bytes;
+        existing.completed += usage.completed;
+        existing.failed += usage.failed;
+        existing.label = usage.label;
+      } else {
+        target.accounts[id] = { ...usage };
+      }
+    }
+    const accountsBytes = Object.values(target.accounts).reduce((sum, entry) => sum + entry.bytes, 0);
+    target.downloadedBytes = Math.max(target.downloadedBytes, accountsBytes);
+    buckets.set(hour, target);
+  }
+
+  const minuteSumsByHour = new Map<number, Record<string, StatisticsAccountMinuteUsage>>();
+  for (const minuteBucket of minutes) {
+    const hour = hourStart(minuteBucket.minute);
+    if (hour < minimumHour || hour > currentHour) {
+      continue;
+    }
+    let hourMap = minuteSumsByHour.get(hour);
+    if (!hourMap) {
+      hourMap = {};
+      minuteSumsByHour.set(hour, hourMap);
+    }
+    for (const [id, usage] of Object.entries(minuteBucket.accounts)) {
+      const existing = hourMap[id];
+      if (existing && existing.provider === usage.provider) {
+        existing.bytes += usage.bytes;
+        existing.label = usage.label;
+      } else {
+        hourMap[id] = { ...usage };
+      }
+    }
+  }
+
+  for (const [hour, minuteAccounts] of minuteSumsByHour.entries()) {
+    const target = buckets.get(hour) ?? {
+      hour,
+      downloadedBytes: 0,
+      measuredBytes: 0,
+      completedFiles: 0,
+      failedFiles: 0,
+      activeDownloadMs: 0,
+      accounts: {}
+    };
+    for (const [id, usage] of Object.entries(minuteAccounts)) {
+      const existing = target.accounts[id];
+      if (existing && existing.provider === usage.provider) {
+        existing.bytes = Math.max(existing.bytes, usage.bytes);
+        existing.label = usage.label;
+      } else {
+        target.accounts[id] = {
+          provider: usage.provider,
+          label: usage.label,
+          bytes: usage.bytes,
+          completed: 0,
+          failed: 0
+        };
+      }
+    }
+    const accountsBytes = Object.values(target.accounts).reduce((sum, entry) => sum + entry.bytes, 0);
+    target.downloadedBytes = Math.max(target.downloadedBytes, accountsBytes);
+    buckets.set(hour, target);
+  }
+
+  return [...buckets.values()]
+    .sort((left, right) => left.hour - right.hour)
+    .slice(-retainedHourCount);
+}
+
 function emptyProviderBucket(): StatisticsProviderBucket {
   return { bytes: 0, completed: 0, failed: 0 };
 }
@@ -282,6 +433,7 @@ function normalizeDay(value: unknown): StatisticsDayBucket | null {
       normalizedProviders[provider as DebridProvider] = normalizeProviderBucket(bucket);
     }
   }
+  const normalizedAccounts = normalizeAccountBuckets(record?.accounts);
   return {
     day,
     downloadedBytes: finiteNonNegative(record?.downloadedBytes),
@@ -289,8 +441,13 @@ function normalizeDay(value: unknown): StatisticsDayBucket | null {
     completedFiles: finiteNonNegative(record?.completedFiles),
     failedFiles: finiteNonNegative(record?.failedFiles),
     activeDownloadMs: finiteNonNegative(record?.activeDownloadMs),
-    providers: normalizedProviders
+    providers: normalizedProviders,
+    ...(Object.keys(normalizedAccounts).length > 0 ? { accounts: normalizedAccounts } : {})
   };
+}
+
+function isPureBytesOnlyDay(day: StatisticsDayBucket): boolean {
+  return day.completedFiles === 0 && day.failedFiles === 0 && day.activeDownloadMs === 0;
 }
 
 export function createStatisticsLedger(now = Date.now()): StatisticsLedger {
@@ -309,13 +466,50 @@ export function normalizeStatisticsLedger(value: unknown, now = Date.now()): Sta
       byDay.set(day.day, day);
     }
   }
+  const normalizedMinutes = normalizeMinutes(record.minutes, now);
+  const normalizedHours = normalizeHours(record.hours, normalizedMinutes, now);
+  for (const minuteBucket of normalizedMinutes) {
+    const dayKey = getProviderUsageDayKey(minuteBucket.minute);
+    const day = byDay.get(dayKey);
+    if (!day || (day.accounts && Object.keys(day.accounts).length > 0)) {
+      continue;
+    }
+    let backfilled = byDay.get(dayKey);
+    if (!backfilled) continue;
+    const accounts: Record<string, StatisticsAccountBucket> = {};
+    for (const candidate of normalizedMinutes) {
+      if (getProviderUsageDayKey(candidate.minute) !== dayKey) continue;
+      for (const [id, usage] of Object.entries(candidate.accounts)) {
+        const existing = accounts[id];
+        if (existing && existing.provider === usage.provider) {
+          existing.bytes += usage.bytes;
+          existing.label = usage.label;
+        } else {
+          accounts[id] = {
+            provider: usage.provider,
+            label: usage.label,
+            bytes: usage.bytes,
+            completed: 0,
+            failed: 0
+          };
+        }
+      }
+    }
+    if (Object.keys(accounts).length > 0) {
+      backfilled.accounts = accounts;
+    }
+  }
   const providerSeedSuppressedDay = /^\d{4}-\d{2}-\d{2}$/.test(String(record.providerSeedSuppressedDay || ""))
     ? String(record.providerSeedSuppressedDay)
     : undefined;
   const providerBytesOnlyDays = [...new Set(
     (Array.isArray(record.providerBytesOnlyDays) ? record.providerBytesOnlyDays : [])
       .map((day) => String(day || ""))
-      .filter((day) => /^\d{4}-\d{2}-\d{2}$/.test(day) && byDay.has(day))
+      .filter((day) => {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+        const entry = byDay.get(day);
+        return Boolean(entry && isPureBytesOnlyDay(entry));
+      })
   )].sort();
   return {
     version: 2,
@@ -327,12 +521,73 @@ export function normalizeStatisticsLedger(value: unknown, now = Date.now()): Sta
       : undefined,
     providerBytesOnlyDays: providerBytesOnlyDays.length > 0 ? providerBytesOnlyDays : undefined,
     days: [...byDay.values()].sort((left, right) => left.day.localeCompare(right.day)),
-    minutes: normalizeMinutes(record.minutes, now)
+    ...(normalizedHours.length > 0 ? { hours: normalizedHours } : {}),
+    minutes: normalizedMinutes
   };
 }
 
 export function projectStatisticsLedger(ledger: StatisticsLedger, now = Date.now()): StatisticsLedger {
-  return normalizeStatisticsLedger({ ...ledger, minutes: [] }, now);
+  const normalized = normalizeStatisticsLedger(ledger, now);
+  return { ...normalized, minutes: [] };
+}
+
+function mutableHour(ledger: StatisticsLedger, epochMs: number): StatisticsHourBucket {
+  const hour = hourStart(epochMs);
+  if (!ledger.hours) {
+    ledger.hours = [];
+  }
+  const last = ledger.hours[ledger.hours.length - 1];
+  if (last && last.hour === hour) {
+    return last;
+  }
+  const minimumHour = minimumRetainedHour(epochMs);
+  ledger.hours = ledger.hours.filter((entry) => entry.hour >= minimumHour && entry.hour <= hour);
+  let bucket = ledger.hours.find((entry) => entry.hour === hour);
+  if (!bucket) {
+    const previousLast = ledger.hours[ledger.hours.length - 1];
+    bucket = {
+      hour,
+      downloadedBytes: 0,
+      measuredBytes: 0,
+      completedFiles: 0,
+      failedFiles: 0,
+      activeDownloadMs: 0,
+      accounts: {}
+    };
+    ledger.hours.push(bucket);
+    if (previousLast && hour < previousLast.hour) {
+      ledger.hours.sort((left, right) => left.hour - right.hour);
+    }
+    if (ledger.hours.length > retainedHourCount) {
+      ledger.hours.splice(0, ledger.hours.length - retainedHourCount);
+    }
+  }
+  return bucket;
+}
+
+function addAccountUsageToMap(
+  accounts: Record<string, StatisticsAccountBucket>,
+  id: string,
+  provider: DebridProvider,
+  label: string,
+  byteDelta: number,
+  outcome?: "completed" | "failed"
+): void {
+  const existing = accounts[id];
+  if (existing && existing.provider === provider) {
+    existing.bytes += byteDelta;
+    existing.label = label;
+    if (outcome === "completed") existing.completed += 1;
+    else if (outcome === "failed") existing.failed += 1;
+    return;
+  }
+  accounts[id] = {
+    provider,
+    label,
+    bytes: byteDelta,
+    completed: outcome === "completed" ? 1 : 0,
+    failed: outcome === "failed" ? 1 : 0
+  };
 }
 
 export function addStatisticsAccountBytesInPlace(
@@ -380,6 +635,10 @@ export function addStatisticsAccountBytesInPlace(
     bucket.accounts[id] = { provider, label, bytes };
     bucket.downloadedBytes = Math.max(0, bucket.downloadedBytes - previousBytes) + bytes;
   }
+  const hourBucket = mutableHour(ledger, epochMs);
+  hourBucket.downloadedBytes += bytes;
+  hourBucket.measuredBytes += bytes;
+  addAccountUsageToMap(hourBucket.accounts, id, provider, label, bytes);
   return { id, provider, label, bytes };
 }
 
@@ -586,7 +845,8 @@ export function seedStatisticsDayProviderBytes(
         Object.values(day.providers).reduce((total, bucket) => total + finiteNonNegative(bucket?.bytes), 0)
       );
     });
-    return recovered ? markProviderBytesOnlyDay(seeded, dayKey) : seeded;
+    const seededDay = seeded.days.find((entry) => entry.day === dayKey);
+    return recovered && seededDay && isPureBytesOnlyDay(seededDay) ? markProviderBytesOnlyDay(seeded, dayKey) : seeded;
   }
   let recovered = false;
   const seeded = updateDay(normalized, epochMs, (day) => {
@@ -606,7 +866,8 @@ export function seedStatisticsDayProviderBytes(
   const current = normalized.providerSeedSuppressedDay && normalized.providerSeedSuppressedDay !== dayKey
     ? { ...seeded, providerSeedSuppressedDay: undefined, providerSeedBaselineBytes: undefined }
     : seeded;
-  return recovered ? markProviderBytesOnlyDay(current, dayKey) : current;
+  const currentDay = current.days.find((entry) => entry.day === dayKey);
+  return recovered && currentDay && isPureBytesOnlyDay(currentDay) ? markProviderBytesOnlyDay(current, dayKey) : current;
 }
 
 export function rebaseStatisticsProviderSeedBaseline(
@@ -657,26 +918,45 @@ export function recordStatisticsBytes(
   ledger: StatisticsLedger,
   provider: DebridProvider,
   byteDelta: number,
-  epochMs = Date.now()
+  epochMs = Date.now(),
+  accountId?: string,
+  accountLabel?: string
 ): StatisticsLedger {
   const bytes = finiteNonNegative(byteDelta);
   if (bytes <= 0 || !providers.has(provider)) {
     return normalizeStatisticsLedger(ledger, epochMs);
   }
-  return updateDay(ledger, epochMs, (day) => {
+  const updated = updateDay(ledger, epochMs, (day) => {
     day.downloadedBytes += bytes;
     day.measuredBytes += bytes;
     const bucket = day.providers[provider] ?? emptyProviderBucket();
     bucket.bytes += bytes;
     day.providers[provider] = bucket;
+    if (accountId !== undefined || accountLabel !== undefined) {
+      const id = validAccountId(accountId) ?? fallbackAccountId(provider);
+      const label = safeAccountLabel(accountLabel, provider);
+      if (!day.accounts) {
+        day.accounts = {};
+      }
+      addAccountUsageToMap(day.accounts, id, provider, label, bytes);
+    }
   });
+  const hourBucket = mutableHour(updated, epochMs);
+  hourBucket.downloadedBytes += bytes;
+  hourBucket.measuredBytes += bytes;
+  const id = validAccountId(accountId) ?? fallbackAccountId(provider);
+  const label = safeAccountLabel(accountLabel, provider);
+  addAccountUsageToMap(hourBucket.accounts, id, provider, label, bytes);
+  return updated;
 }
 
 export function addStatisticsBytesInPlace(
   ledger: StatisticsLedger,
   provider: DebridProvider,
   byteDelta: number,
-  epochMs = Date.now()
+  epochMs = Date.now(),
+  accountId?: string,
+  accountLabel?: string
 ): void {
   const bytes = finiteNonNegative(byteDelta);
   if (bytes <= 0 || !providers.has(provider)) return;
@@ -686,15 +966,25 @@ export function addStatisticsBytesInPlace(
   const bucket = day.providers[provider] ?? emptyProviderBucket();
   bucket.bytes += bytes;
   day.providers[provider] = bucket;
+  if (accountId !== undefined || accountLabel !== undefined) {
+    const id = validAccountId(accountId) ?? fallbackAccountId(provider);
+    const label = safeAccountLabel(accountLabel, provider);
+    if (!day.accounts) {
+      day.accounts = {};
+    }
+    addAccountUsageToMap(day.accounts, id, provider, label, bytes);
+  }
 }
 
 export function recordStatisticsOutcome(
   ledger: StatisticsLedger,
   provider: DebridProvider | null | undefined,
   outcome: "completed" | "failed",
-  epochMs = Date.now()
+  epochMs = Date.now(),
+  accountId?: string,
+  accountLabel?: string
 ): StatisticsLedger {
-  return updateDay(ledger, epochMs, (day) => {
+  const updated = updateDay(ledger, epochMs, (day) => {
     if (outcome === "completed") {
       day.completedFiles += 1;
     } else {
@@ -706,27 +996,58 @@ export function recordStatisticsOutcome(
     const bucket = day.providers[provider] ?? emptyProviderBucket();
     bucket[outcome] += 1;
     day.providers[provider] = bucket;
+    if (accountId !== undefined || accountLabel !== undefined) {
+      const id = validAccountId(accountId) ?? fallbackAccountId(provider);
+      const label = safeAccountLabel(accountLabel, provider);
+      if (!day.accounts) {
+        day.accounts = {};
+      }
+      addAccountUsageToMap(day.accounts, id, provider, label, 0, outcome);
+    }
   });
+  const hourBucket = mutableHour(updated, epochMs);
+  hourBucket[outcome === "completed" ? "completedFiles" : "failedFiles"] += 1;
+  if (provider && providers.has(provider)) {
+    const id = validAccountId(accountId) ?? fallbackAccountId(provider);
+    const label = safeAccountLabel(accountLabel, provider);
+    addAccountUsageToMap(hourBucket.accounts, id, provider, label, 0, outcome);
+  }
+  return updated;
 }
 
 export function addStatisticsOutcomeInPlace(
   ledger: StatisticsLedger,
   provider: DebridProvider | null | undefined,
   outcome: "completed" | "failed",
-  epochMs = Date.now()
+  epochMs = Date.now(),
+  accountId?: string,
+  accountLabel?: string
 ): void {
   const day = mutableDay(ledger, epochMs);
   day[outcome === "completed" ? "completedFiles" : "failedFiles"] += 1;
+  const hourBucket = mutableHour(ledger, epochMs);
+  hourBucket[outcome === "completed" ? "completedFiles" : "failedFiles"] += 1;
   if (!provider || !providers.has(provider)) return;
   const bucket = day.providers[provider] ?? emptyProviderBucket();
   bucket[outcome] += 1;
   day.providers[provider] = bucket;
+  const id = validAccountId(accountId) ?? fallbackAccountId(provider);
+  const label = safeAccountLabel(accountLabel, provider);
+  if (!day.accounts) {
+    day.accounts = {};
+  }
+  addAccountUsageToMap(day.accounts, id, provider, label, 0, outcome);
+  addAccountUsageToMap(hourBucket.accounts, id, provider, label, 0, outcome);
 }
 
 function startOfNextLocalDay(epochMs: number): number {
   const date = new Date(epochMs);
   date.setHours(24, 0, 0, 0);
   return date.getTime();
+}
+
+function startOfNextHour(epochMs: number): number {
+  return hourStart(epochMs) + hourMs;
 }
 
 export function recordStatisticsActiveInterval(
@@ -745,6 +1066,13 @@ export function recordStatisticsActiveInterval(
     });
     cursor = boundary;
   }
+  let hourCursor = finiteNonNegative(startMs);
+  while (hourCursor < end) {
+    const boundary = Math.min(end, startOfNextHour(hourCursor));
+    const duration = Math.max(0, boundary - hourCursor);
+    mutableHour(next, hourCursor).activeDownloadMs += duration;
+    hourCursor = boundary;
+  }
   return next;
 }
 
@@ -759,6 +1087,12 @@ export function addStatisticsActiveIntervalInPlace(
     const boundary = Math.min(end, startOfNextLocalDay(cursor));
     mutableDay(ledger, cursor).activeDownloadMs += Math.max(0, boundary - cursor);
     cursor = boundary;
+  }
+  let hourCursor = finiteNonNegative(startMs);
+  while (hourCursor < end) {
+    const boundary = Math.min(end, startOfNextHour(hourCursor));
+    mutableHour(ledger, hourCursor).activeDownloadMs += Math.max(0, boundary - hourCursor);
+    hourCursor = boundary;
   }
 }
 
@@ -776,7 +1110,17 @@ export function loadStatisticsLedger(filePath: string, now = Date.now()): Statis
 export const STATISTICS_PERSIST_INTERVAL_MS = 30_000;
 
 function statisticsPayload(ledger: StatisticsLedger): string {
-  return runtimePerformance.measureSync("statistics.encode", () => JSON.stringify(normalizeStatisticsLedger(ledger)));
+  const latestHour = ledger.hours && ledger.hours.length > 0
+    ? ledger.hours[ledger.hours.length - 1].hour
+    : 0;
+  const latestMinute = ledger.minutes.length > 0
+    ? ledger.minutes[ledger.minutes.length - 1].minute
+    : 0;
+  const now = Date.now();
+  const referenceNow = latestHour > 0 && latestHour < now - (retainedHourCount * hourMs)
+    ? Math.max(latestHour, latestMinute, ledger.startedAt || 0)
+    : now;
+  return runtimePerformance.measureSync("statistics.encode", () => JSON.stringify(normalizeStatisticsLedger(ledger, referenceNow)));
 }
 
 function renameErrorCode(error: unknown): string {

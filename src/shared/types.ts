@@ -52,6 +52,14 @@ export interface StatisticsProviderBucket {
   failed: number;
 }
 
+export interface StatisticsAccountBucket {
+  provider: DebridProvider;
+  label: string;
+  bytes: number;
+  completed: number;
+  failed: number;
+}
+
 export interface StatisticsDayBucket {
   day: string;
   downloadedBytes: number;
@@ -60,6 +68,17 @@ export interface StatisticsDayBucket {
   failedFiles: number;
   activeDownloadMs: number;
   providers: Partial<Record<DebridProvider, StatisticsProviderBucket>>;
+  accounts?: Record<string, StatisticsAccountBucket>;
+}
+
+export interface StatisticsHourBucket {
+  hour: number;
+  downloadedBytes: number;
+  measuredBytes: number;
+  completedFiles: number;
+  failedFiles: number;
+  activeDownloadMs: number;
+  accounts: Record<string, StatisticsAccountBucket>;
 }
 
 export interface StatisticsAccountMinuteUsage {
@@ -79,6 +98,8 @@ export interface StatisticsAccountUsage {
   provider: DebridProvider;
   label: string;
   bytes: number;
+  completed?: number;
+  failed?: number;
 }
 
 export interface StatisticsRolling24Hours {
@@ -96,6 +117,7 @@ export interface StatisticsLedger {
   providerSeedBaselineBytes?: Partial<Record<DebridProvider, number>>;
   providerBytesOnlyDays?: string[];
   days: StatisticsDayBucket[];
+  hours?: StatisticsHourBucket[];
   minutes: StatisticsMinuteBucket[];
 }
 

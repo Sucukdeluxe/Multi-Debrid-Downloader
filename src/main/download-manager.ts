@@ -9643,7 +9643,12 @@ export class DownloadManager extends EventEmitter {
     const item = this.session.items[itemId];
     const provider = item?.provider ? resolveMegaDebridProvider(this.settings, item.provider) : null;
     if ((status === "completed" || status === "failed") && previous !== status) {
-      addStatisticsOutcomeInPlace(this.statisticsLedger, provider, status);
+      const accountId = item?.providerAccountId;
+      const accountStatus = accountId ? this.settings.debridAccountStatuses[accountId] : undefined;
+      const accountLabel = accountStatus?.username?.trim()
+        || accountStatus?.email?.trim()
+        || item?.providerAccountLabel;
+      addStatisticsOutcomeInPlace(this.statisticsLedger, provider, status, nowMs(), accountId, accountLabel);
       this.statisticsDirty = true;
       this.statisticsUrgent = true;
     }
@@ -11819,7 +11824,14 @@ export class DownloadManager extends EventEmitter {
     const statisticsAccountLabel = accountStatus?.username?.trim()
       || accountStatus?.email?.trim()
       || providerAccountLabel;
-    addStatisticsBytesInPlace(this.statisticsLedger, effectiveProvider, byteDelta, recordedAt);
+    addStatisticsBytesInPlace(
+      this.statisticsLedger,
+      effectiveProvider,
+      byteDelta,
+      recordedAt,
+      providerAccountId,
+      statisticsAccountLabel
+    );
     this.rollingAccountStatistics.record(
       effectiveProvider,
       byteDelta,
