@@ -822,13 +822,6 @@ function ensureBaseDir(baseDir: string): void {
   }
 }
 
-function safeJsonReplacer(_key: string, value: unknown): unknown {
-  if (typeof value === "number" && !Number.isFinite(value)) {
-    return null;
-  }
-  return value;
-}
-
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return null;
@@ -1259,7 +1252,7 @@ function syncRenameWithExdevFallback(tempPath: string, targetPath: string): void
 }
 
 function settingsPayload(settings: AppSettings): string {
-  return runtimePerformance.measureSync("settings.encode", () => JSON.stringify(protectPersistedSettings(normalizeSettings(settings)), safeJsonReplacer, 2));
+  return runtimePerformance.measureSync("settings.encode", () => JSON.stringify(protectPersistedSettings(normalizeSettings(settings)), null, 2));
 }
 
 interface SettingsSavePayloads {
@@ -1622,7 +1615,7 @@ export function loadSessionWithStatus(paths: StoragePaths): SessionLoadResult {
   if (backup) {
     logger.warn("Session defekt, Backup-Datei wird verwendet");
     try {
-      const payload = JSON.stringify({ ...backup.session, updatedAt: Date.now() }, safeJsonReplacer);
+      const payload = JSON.stringify({ ...backup.session, updatedAt: Date.now() });
       fs.writeFileSync(syncTempFile, payload, "utf8");
       syncRenameWithExdevFallback(syncTempFile, paths.sessionFile);
     } catch {
@@ -1637,7 +1630,7 @@ export function loadSessionWithStatus(paths: StoragePaths): SessionLoadResult {
       if (tmpSession && Object.keys(tmpSession.session.packages).length > 0) {
         logger.warn(`Session aus temporaerer Datei wiederhergestellt: ${tmpPath} (${Object.keys(tmpSession.session.packages).length} Pakete)`);
         try {
-          const payload = JSON.stringify({ ...tmpSession.session, updatedAt: Date.now() }, safeJsonReplacer);
+          const payload = JSON.stringify({ ...tmpSession.session, updatedAt: Date.now() });
           fs.writeFileSync(paths.sessionFile, payload, "utf8");
         } catch {
         }
@@ -1669,7 +1662,7 @@ export function saveSession(paths: StoragePaths, session: SessionState): void {
     } catch {
     }
   }
-  const payload = JSON.stringify({ ...session, updatedAt: Date.now() }, safeJsonReplacer);
+  const payload = JSON.stringify({ ...session, updatedAt: Date.now() });
   const tempPath = sessionTempPath(paths.sessionFile, "sync");
   try {
     const fd = fs.openSync(tempPath, "w");
@@ -2208,7 +2201,7 @@ export async function saveSessionAsync(
   const durable = Boolean(options?.durable);
   const encode = (): string => runtimePerformance.measureSync(
     "session.encode",
-    () => JSON.stringify({ ...session, updatedAt: Date.now() }, safeJsonReplacer)
+    () => JSON.stringify({ ...session, updatedAt: Date.now() })
   );
   if (activePersistenceBarrier) {
     return blockSessionSave(activePersistenceBarrier, paths, encode, durable);
@@ -2607,7 +2600,7 @@ async function loadHistoryAsync(paths: StoragePaths, limits: HistoryLimits | und
   if (backup) {
     const repairTemp = `${paths.historyFile}.repair.tmp`;
     try {
-      await fsp.writeFile(repairTemp, JSON.stringify(backup, safeJsonReplacer, 2), "utf8");
+      await fsp.writeFile(repairTemp, JSON.stringify(backup), "utf8");
       if (expectedGeneration < syncHistorySaveGeneration) {
         await fsp.rm(repairTemp, { force: true }).catch(() => {});
         return [];
@@ -2646,7 +2639,7 @@ export async function flushPendingHistorySaves(): Promise<void> {
 
 export async function saveHistoryAsync(paths: StoragePaths, entries: HistoryEntry[], limits?: HistoryLimits): Promise<void> {
   const trimmed = normalizeHistoryEntries(pruneHistoryEntries(entries, limits));
-  const payload = runtimePerformance.measureSync("io.history.encode", () => JSON.stringify(trimmed, safeJsonReplacer, 2));
+  const payload = runtimePerformance.measureSync("io.history.encode", () => JSON.stringify(trimmed));
   const generation = syncHistorySaveGeneration;
   if (activePersistenceBarrier) {
     await blockHistorySave(activePersistenceBarrier, paths, trimmed, payload, generation);
@@ -2676,7 +2669,7 @@ export function addHistoryEntryForRetentionAsync(
         return { updated: [] as HistoryEntry[], writePromise: Promise.resolve(false) };
       }
       const updated = normalizeHistoryEntries(pruneHistoryEntries([entry, ...existing], limits));
-      const payload = runtimePerformance.measureSync("io.history.encode", () => JSON.stringify(updated, safeJsonReplacer, 2));
+      const payload = runtimePerformance.measureSync("io.history.encode", () => JSON.stringify(updated));
       if (activePersistenceBarrier) {
         const writePromise = blockHistorySave(activePersistenceBarrier, paths, updated, payload, generation);
         return { updated, writePromise };
@@ -2707,7 +2700,7 @@ export function loadHistory(paths: StoragePaths, limits?: HistoryLimits): Histor
   const backup = backupExists ? readHistoryFile(backupFile) : null;
   if (backup) {
     try {
-      writeHistoryPayload(paths.historyFile, JSON.stringify(backup, safeJsonReplacer, 2));
+      writeHistoryPayload(paths.historyFile, JSON.stringify(backup));
     } catch (error) {
       logger.warn(`Verlauf konnte aus dem Backup gelesen, aber nicht repariert werden: ${String(error)}`);
     }
@@ -2725,13 +2718,13 @@ export function saveHistory(paths: StoragePaths, entries: HistoryEntry[], limits
   activeHistoryWriteSnapshot = null;
   ensureBaseDir(paths.baseDir);
   const trimmed = normalizeHistoryEntries(pruneHistoryEntries(entries, limits));
-  const payload = JSON.stringify(trimmed, safeJsonReplacer, 2);
+  const payload = JSON.stringify(trimmed);
   if (cachedHistoryFile(paths.historyFile)) {
     replaceHistoryKeepingBackup(paths.historyFile, payload);
   } else {
     const previous = fs.existsSync(paths.historyFile) ? readHistoryFile(paths.historyFile) : null;
     if (previous) {
-      writeHistoryPayload(`${paths.historyFile}.bak`, JSON.stringify(previous, safeJsonReplacer, 2), true);
+      writeHistoryPayload(`${paths.historyFile}.bak`, JSON.stringify(previous), true);
     }
     writeHistoryPayload(paths.historyFile, payload, true);
   }
@@ -2768,7 +2761,7 @@ export function replaceHistory(paths: StoragePaths, entries: HistoryEntry[], lim
   activeHistoryWriteSnapshot = null;
   ensureBaseDir(paths.baseDir);
   historyFileCache = null;
-  const payload = JSON.stringify(pruneHistoryEntries(entries, limits), safeJsonReplacer, 2);
+  const payload = JSON.stringify(pruneHistoryEntries(entries, limits));
   const backupFile = `${paths.historyFile}.bak`;
   const rollback = createHistoryRollback(paths);
   writeHistoryPayload(backupFile, payload);
