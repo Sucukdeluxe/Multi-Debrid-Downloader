@@ -2208,6 +2208,8 @@ export class DownloadManager extends EventEmitter {
 
   private packageHybridPostProcessTasks = new Map<string, Set<Promise<void>>>();
 
+  private packageHybridPostProcessLabels = new Map<string, Map<AbortController, string>>();
+
   private packagePostProcessVersions = new Map<string, number>();
 
   private hybridExtractRequeue = new Set<string>();
@@ -3444,6 +3446,8 @@ export class DownloadManager extends EventEmitter {
       const pkgCandidates = new Set<string>(this.dirtyPackageIds);
       for (const active of this.activeTasks.values()) pkgCandidates.add(active.packageId);
       for (const pkgId of this.packagePostProcessTasks.keys()) pkgCandidates.add(pkgId);
+      for (const pkgId of this.packageDeferredPostProcessTasks.keys()) pkgCandidates.add(pkgId);
+      for (const pkgId of this.packageHybridPostProcessTasks.keys()) pkgCandidates.add(pkgId);
       for (const id of pkgCandidates) {
         inspectPackage(id);
       }
@@ -3694,6 +3698,7 @@ export class DownloadManager extends EventEmitter {
     const hybridTasks = this.packageHybridPostProcessTasks.get(packageId);
     if (hybridTasks) tasks.push(...hybridTasks);
     this.packageHybridPostProcessTasks.delete(packageId);
+    this.packageHybridPostProcessLabels.delete(packageId);
 
     this.hybridExtractRequeue.delete(packageId);
     this.clearHybridArchiveState(packageId);
@@ -4445,6 +4450,7 @@ export class DownloadManager extends EventEmitter {
     this.packageDeferredPostProcessTasks.clear();
     this.packageHybridPostProcessControllers.clear();
     this.packageHybridPostProcessTasks.clear();
+    this.packageHybridPostProcessLabels.clear();
     this.hybridExtractRequeue.clear();
     this.hybridExtractedPaths.clear();
     this.hybridFailedArchives.clear();
@@ -17331,14 +17337,18 @@ export class DownloadManager extends EventEmitter {
                 const remuxLimit = Math.max(1, getProcessingBudget().remux.limit);
                 let releaseHybridAudioSlot: (() => void) | null = null;
                 try {
+                  this.setHybridPostProcessPhaseLabel(packageId, pkg, hybridController, "Tonspur-Bereinigung (Warteschlange)");
                   releaseHybridAudioSlot = await this.deferredAudioStripLimiter.acquire(remuxLimit, hybridController.signal);
                   if (!hybridShouldAbort()) {
+                    this.setHybridPostProcessPhaseLabel(packageId, pkg, hybridController, "Tonspur-Bereinigung");
                     await this.keepGermanAudioOnlyImpl(
                       pkg.extractDir,
                       pkg,
                       hybridShouldAbort,
                       hybridController.signal,
-                      undefined,
+                      (current, total) => {
+                        this.setHybridPostProcessPhaseLabel(packageId, pkg, hybridController, `Tonspur-Bereinigung ${current}/${total}`);
+                      },
                       { streamToLibrary: this.settings.collectMkvToLibrary, deferFreshFiles: true }
                     );
                   }
@@ -17352,6 +17362,9 @@ export class DownloadManager extends EventEmitter {
               }
             }
             if (!hybridShouldAbort()) {
+              if (this.settings.collectMkvToLibrary) {
+                this.setHybridPostProcessPhaseLabel(packageId, pkg, hybridController, "Videos verschieben");
+              }
               await this.chainPackageFileOp(pkg.id, async () => {
                 await this.runHybridArtifactCleanup(pkg, hybridShouldAbort);
                 await this.collectMkvFilesToLibrary(packageId, pkg, hybridShouldAbort, true);
@@ -17360,6 +17373,7 @@ export class DownloadManager extends EventEmitter {
           } catch (err) {
             logger.warn(`Hybrid Post-Extract (Rename+Collect) Fehler: pkg=${pkg.name}, reason=${compactErrorText(err)}`);
           } finally {
+            this.setHybridPostProcessPhaseLabel(packageId, pkg, hybridController, undefined);
             const set = this.packageHybridPostProcessControllers.get(packageId);
             if (set) {
               set.delete(hybridController);
@@ -17371,6 +17385,7 @@ export class DownloadManager extends EventEmitter {
             if (hybridHandle.task) tasks?.delete(hybridHandle.task);
             if (tasks?.size === 0) {
               this.packageHybridPostProcessTasks.delete(packageId);
+              this.packageHybridPostProcessLabels.delete(packageId);
             }
             if (this.settings.completedCleanupPolicy === "immediate") {
               const currentPkg = this.session.packages[packageId];
@@ -18014,8 +18029,11 @@ export class DownloadManager extends EventEmitter {
       pkg.status = "completed";
     }
 
-    pkg.postProcessLabel = undefined;
+    if (!this.hasSpecificDeferredPostProcessLabel(pkg.postProcessLabel)) {
+      pkg.postProcessLabel = undefined;
+    }
     pkg.updatedAt = nowMs();
+    this.markPackageDirty(packageId);
 
     if (this.runPackageIds.has(packageId)) {
       if (pkg.status === "completed" || pkg.status === "failed") {
@@ -18037,6 +18055,80 @@ export class DownloadManager extends EventEmitter {
     void this.runDeferredPostExtraction(packageId, pkg, success, failed, alreadyMarkedExtracted, extractedCount);
   }
 
+  private hasSpecificDeferredPostProcessLabel(label: string | undefined): boolean {
+    return Boolean(label && /^(Tonspur-Bereinigung|Videos verschieben|Aufräumen|Dateien umbenennen|Verschachtelte Archive entpacken)/i.test(label));
+  }
+
+  private getActiveHybridPostProcessLabel(packageId: string): string | undefined {
+    const labelMap = this.packageHybridPostProcessLabels.get(packageId);
+    if (!labelMap || labelMap.size === 0) {
+      return undefined;
+    }
+    const rank = (label: string): number => {
+      if (/^Tonspur-Bereinigung\s+\d+\/\d+/i.test(label)) return 4;
+      if (label === "Tonspur-Bereinigung") return 3;
+      if (label === "Videos verschieben") return 2;
+      if (label === "Tonspur-Bereinigung (Warteschlange)") return 1;
+      return 0;
+    };
+    let bestLabel: string | undefined;
+    let bestRank = -1;
+    for (const label of labelMap.values()) {
+      const currentRank = rank(label);
+      if (currentRank >= bestRank) {
+        bestRank = currentRank;
+        bestLabel = label;
+      }
+    }
+    return bestLabel;
+  }
+
+  private setHybridPostProcessPhaseLabel(
+    packageId: string,
+    pkg: PackageEntry,
+    controller: AbortController,
+    label: string | undefined
+  ): void {
+    let labelMap = this.packageHybridPostProcessLabels.get(packageId);
+    if (label) {
+      if (!labelMap) {
+        labelMap = new Map<AbortController, string>();
+        this.packageHybridPostProcessLabels.set(packageId, labelMap);
+      }
+      labelMap.set(controller, label);
+    } else if (labelMap) {
+      labelMap.delete(controller);
+      if (labelMap.size === 0) {
+        this.packageHybridPostProcessLabels.delete(packageId);
+      }
+    }
+    const activeLabel = this.getActiveHybridPostProcessLabel(packageId);
+    if (activeLabel && this.areAllPackageItemRefsFinished(pkg)) {
+      this.setPackagePostProcessLabel(packageId, pkg, activeLabel);
+    }
+  }
+
+  private setPackagePostProcessLabel(
+    packageId: string,
+    pkg: PackageEntry,
+    label: string | undefined,
+    persist = false
+  ): void {
+    if (this.session.packages[packageId] !== pkg) {
+      return;
+    }
+    if (pkg.postProcessLabel === label) {
+      return;
+    }
+    pkg.postProcessLabel = label;
+    pkg.updatedAt = nowMs();
+    this.markPackageDirty(packageId);
+    if (persist) {
+      this.persistSoon();
+    }
+    this.emitState();
+  }
+
   private runDeferredPostExtraction(
     packageId: string,
     pkg: PackageEntry,
@@ -18048,8 +18140,15 @@ export class DownloadManager extends EventEmitter {
     this.trackPackagePostProcessResult(packageId);
     pkg.postProcessCompletedAt = undefined;
     pkg.terminalAt = undefined;
-    pkg.postProcessLabel = "Nachbearbeitung";
-    this.emitState();
+    const activeHybridLabel = this.getActiveHybridPostProcessLabel(packageId);
+    if (activeHybridLabel) {
+      this.setPackagePostProcessLabel(packageId, pkg, activeHybridLabel);
+    } else if (!this.hasSpecificDeferredPostProcessLabel(pkg.postProcessLabel)) {
+      this.setPackagePostProcessLabel(packageId, pkg, "Nachbearbeitung");
+    } else {
+      this.markPackageDirty(packageId);
+      this.emitState();
+    }
     const task = this.executeDeferredPostExtraction(packageId, pkg, success, failed, alreadyMarkedExtracted, extractedCount)
       .finally(() => {
         this.finalizeActiveArchiveOperations(pkg);
@@ -18140,8 +18239,7 @@ export class DownloadManager extends EventEmitter {
       if (hasExtractedWork && this.settings.autoExtract) {
         const nestedCandidates = await findNestedArchiveCandidates(pkg.extractDir);
         if (nestedCandidates.length > 0) {
-          pkg.postProcessLabel = "Verschachtelte Archive entpacken";
-          this.emitState();
+          this.setPackagePostProcessLabel(packageId, pkg, "Verschachtelte Archive entpacken");
           logger.info(`Deferred Nested-Extraction: ${nestedCandidates.length} Archive in ${pkg.extractDir}`);
           this.logPackageForPackage(pkg, "INFO", "Deferred Nested-Extraction gestartet", {
             nestedCandidates: nestedCandidates.length,
@@ -18283,8 +18381,7 @@ export class DownloadManager extends EventEmitter {
 
       let freedOuterSpace = false;
       if (hasExtractedWork && this.settings.cleanupMode !== "none") {
-        pkg.postProcessLabel = "Aufräumen";
-        this.emitState();
+        this.setPackagePostProcessLabel(packageId, pkg, "Aufräumen");
         throwIfAborted();
         const sourceAndTargetEqual = path.resolve(pkg.outputDir).toLowerCase() === path.resolve(pkg.extractDir).toLowerCase();
         if (hasOutputIntegrityBlocker) {
@@ -18324,8 +18421,7 @@ export class DownloadManager extends EventEmitter {
       }
 
       if (hasExtractedWork) {
-        pkg.postProcessLabel = "Dateien umbenennen";
-        this.emitState();
+        this.setPackagePostProcessLabel(packageId, pkg, "Dateien umbenennen");
         this.logPackageForPackage(pkg, "INFO", "Deferred Auto-Rename gestartet", {
           extractDir: pkg.extractDir
         });
@@ -18342,18 +18438,15 @@ export class DownloadManager extends EventEmitter {
               );
             }
             const remuxLimit = Math.max(1, getProcessingBudget().remux.limit);
-            pkg.postProcessLabel = "Tonspur-Bereinigung (Warteschlange)";
-            this.emitState();
+            this.setPackagePostProcessLabel(packageId, pkg, "Tonspur-Bereinigung (Warteschlange)", true);
             throwIfAborted();
             let releaseAudioSlot: (() => void) | null = null;
             try {
               releaseAudioSlot = await this.deferredAudioStripLimiter.acquire(remuxLimit, deferredController.signal);
               throwIfAborted();
-              pkg.postProcessLabel = "Tonspur-Bereinigung";
-              this.emitState();
+              this.setPackagePostProcessLabel(packageId, pkg, "Tonspur-Bereinigung");
               await this.keepGermanAudioOnly(pkg.extractDir, pkg, shouldAbort, deferredController.signal, (current, total) => {
-                pkg.postProcessLabel = `Tonspur-Bereinigung ${current}/${total}`;
-                this.emitState();
+                this.setPackagePostProcessLabel(packageId, pkg, `Tonspur-Bereinigung ${current}/${total}`);
               }, { streamToLibrary: canStreamToLibrary, deferFreshFiles: false });
             } finally {
               releaseAudioSlot?.();
@@ -18404,16 +18497,12 @@ export class DownloadManager extends EventEmitter {
 
       if (success > 0 && (pkg.status === "completed" || pkg.status === "failed")) {
         throwIfAborted();
-        pkg.postProcessLabel = "Videos verschieben";
-        this.emitState();
+        this.setPackagePostProcessLabel(packageId, pkg, "Videos verschieben");
         await this.chainPackageFileOp(pkg.id, () => this.collectMkvFilesToLibrary(packageId, pkg, shouldAbort));
       }
 
       throwIfAborted();
-      pkg.postProcessLabel = undefined;
-      pkg.updatedAt = nowMs();
-      this.persistSoon();
-      this.emitState();
+      this.setPackagePostProcessLabel(packageId, pkg, undefined, true);
 
     } catch (error) {
       const reason = compactErrorText(error);
@@ -18430,10 +18519,7 @@ export class DownloadManager extends EventEmitter {
         this.packageDeferredPostProcessAbortControllers.delete(packageId);
       }
       if (this.session.packages[packageId] === pkg && this.getPackagePostProcessVersion(packageId) === deferredVersion) {
-        pkg.postProcessLabel = undefined;
-        pkg.updatedAt = nowMs();
-        this.persistSoon();
-        this.emitState();
+        this.setPackagePostProcessLabel(packageId, pkg, undefined, true);
       }
     }
   }
