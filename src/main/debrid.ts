@@ -13,6 +13,7 @@ import { logger } from "./logger";
 import { logAccountRotation } from "./account-rotation-log";
 import { traceConversionPhase } from "./conversion-trace";
 import { RealDebridApiError, RealDebridClient, UnrestrictedLink } from "./realdebrid";
+import { resolveDirectHttpDownload, shouldTryDirectHttpFallback } from "./direct-http-fallback";
 import { MEGA_DEBRID_NO_SERVER_RE } from "./mega-web-fallback";
 import { isMegaFileUrl, resolveMegaFilename } from "./mega-public-api";
 import { compactErrorText, filenameFromUrl, looksLikeOpaqueFilename, sleep } from "./utils";
@@ -607,7 +608,7 @@ const PROVIDER_LABELS: Record<DebridProvider, string> = {
 };
 
 interface ProviderUnrestrictedLink extends UnrestrictedLink {
-  provider: DebridProvider;
+  provider: DebridProvider | null;
   providerLabel: string;
 }
 
@@ -4641,6 +4642,34 @@ export class DebridService {
     return `${PROVIDER_LABELS[effectiveProvider]} Tageslimit erreicht`;
   }
 
+  private async tryDirectHttpFallback(
+    link: string,
+    errorText: string,
+    signal?: AbortSignal
+  ): Promise<ProviderUnrestrictedLink | null> {
+    if (signal?.aborted || !shouldTryDirectHttpFallback(errorText)) {
+      return null;
+    }
+    const startedAt = Date.now();
+    const direct = await resolveDirectHttpDownload(link, signal);
+    if (!direct) {
+      return null;
+    }
+    const label = direct.sourceLabel ? `Direkt-Download (${direct.sourceLabel})` : "Direkt-Download";
+    logger.info(`Direkt-Download-Fallback aktiv: ${direct.fileName || "?"} (${direct.sourceLabel || "HTTP"})`);
+    traceConversionPhase({
+      phase: "direct-http-fallback",
+      workMs: Date.now() - startedAt,
+      outcome: "ok",
+      detail: direct.sourceLabel || "direct"
+    });
+    return {
+      ...direct,
+      provider: null,
+      providerLabel: label
+    };
+  }
+
   public async unrestrictLink(link: string, signal?: AbortSignal, settingsSnapshot?: AppSettings, preferredLeadProvider?: DebridProvider | null): Promise<ProviderUnrestrictedLink> {
     const settings = settingsSnapshot ? cloneSettings(settingsSnapshot) : cloneSettings(this.settings);
 
@@ -4669,6 +4698,10 @@ export class DebridService {
             throw error;
           }
           if (!settings.autoProviderFallback) {
+            const directFallback = await this.tryDirectHttpFallback(link, errorText, signal);
+            if (directFallback) {
+              return directFallback;
+            }
             throw new Error(`Hoster-Zuordnung fehlgeschlagen (${hosterKey} → ${PROVIDER_LABELS[routedProvider]}): ${errorText}`);
           }
           logger.warn(`Hoster-Zuordnung ${hosterKey} → ${PROVIDER_LABELS[routedProvider]} fehlgeschlagen, Fallback auf Provider-Kette: ${errorText}`);
@@ -4754,6 +4787,10 @@ export class DebridService {
         if (signal?.aborted || (/aborted/i.test(errorText) && !/timeout/i.test(errorText))) {
           throw error;
         }
+        const directFallback = await this.tryDirectHttpFallback(link, errorText, signal);
+        if (directFallback) {
+          return directFallback;
+        }
         throw new Error(`Unrestrict fehlgeschlagen: ${PROVIDER_LABELS[selectedProvider]}: ${errorText}`);
       }
     }
@@ -4817,6 +4854,10 @@ export class DebridService {
     }
 
     if (!configuredFound) {
+      const directFallback = await this.tryDirectHttpFallback(link, "Kein Debrid-Provider konfiguriert", signal);
+      if (directFallback) {
+        return directFallback;
+      }
       throw new Error("Kein Debrid-Provider konfiguriert");
     }
     if (attempts.length === 0 && unavailableProviders.length > 0) {
@@ -4825,7 +4866,12 @@ export class DebridService {
         : `Alle konfigurierten Provider sind nicht verfügbar: ${unavailableProviders.join(" | ")}`);
     }
 
-    throw new Error(`Unrestrict fehlgeschlagen: ${attempts.join(" | ")}`);
+    const combinedAttempts = attempts.join(" | ");
+    const directFallback = await this.tryDirectHttpFallback(link, combinedAttempts, signal);
+    if (directFallback) {
+      return directFallback;
+    }
+    throw new Error(`Unrestrict fehlgeschlagen: ${combinedAttempts}`);
   }
 
   private isProviderConfiguredFor(settings: AppSettings, provider: DebridProvider): boolean {
