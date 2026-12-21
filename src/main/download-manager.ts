@@ -820,7 +820,7 @@ export function getAuthoritativeRealDebridTotal(
         return null;
       }
     } else if (responseStatus === 200) {
-      if (!resumeHardResetUsed || source !== "content-length") {
+      if ((!resumeHardResetUsed && existingBytes > 0) || source !== "content-length") {
         return null;
       }
     } else {
@@ -6559,19 +6559,37 @@ export class DownloadManager extends EventEmitter {
     );
   }
 
+  private async findAudioStripTargets(extractDir: string): Promise<string[]> {
+    if (!this.settings.keepGermanAudioOnly || !extractDir) {
+      return [];
+    }
+    const mkvLibraryDir = String(this.settings.mkvLibraryDir || "").trim();
+    if (mkvLibraryDir && (isPathInsideDir(mkvLibraryDir, extractDir) || isPathInsideDir(extractDir, mkvLibraryDir))) {
+      return [];
+    }
+    const videoFiles = await this.collectVideoFiles(extractDir);
+    const sampleTokenRe = /(^|[._\-\s])sample([._\-\s]|$)/i;
+    return videoFiles.filter((p) => {
+      const name = path.basename(p);
+      if (!isRemuxableVideoFile(name) || !hasDualLangMarker(name)) {
+        return false;
+      }
+      if (sampleTokenRe.test(name) || ["sample", "samples"].includes(path.basename(path.dirname(p)).toLowerCase())) {
+        return false;
+      }
+      return true;
+    });
+  }
+
   private async keepGermanAudioOnly(
     extractDir: string,
     pkg?: PackageEntry,
     shouldAbort?: () => boolean,
     signal?: AbortSignal,
-    onProgress?: (current: number, total: number) => void
+    onProgress?: (current: number, total: number) => void,
+    options?: { streamToLibrary?: boolean; deferFreshFiles?: boolean }
   ): Promise<number> {
-    if (!pkg) {
-      return this.keepGermanAudioOnlyImpl(extractDir, undefined, shouldAbort, signal, onProgress);
-    }
-    return this.chainPackageFileOp(pkg.id, () =>
-      this.keepGermanAudioOnlyImpl(extractDir, pkg, shouldAbort, signal, onProgress)
-    );
+    return this.keepGermanAudioOnlyImpl(extractDir, pkg, shouldAbort, signal, onProgress, options);
   }
 
   private async keepGermanAudioOnlyImpl(
@@ -6579,7 +6597,8 @@ export class DownloadManager extends EventEmitter {
     pkg?: PackageEntry,
     shouldAbort?: () => boolean,
     signal?: AbortSignal,
-    onProgress?: (current: number, total: number) => void
+    onProgress?: (current: number, total: number) => void,
+    options?: { streamToLibrary?: boolean; deferFreshFiles?: boolean }
   ): Promise<number> {
     const pkgId = pkg?.id;
     const resolvedDir = extractDir ? path.resolve(extractDir) : "";
@@ -6592,7 +6611,7 @@ export class DownloadManager extends EventEmitter {
       this.activeRemuxDirs.set(dirKey, { dir: resolvedDir, count: (existing?.count || 0) + 1 });
     }
     try {
-      return await this.keepGermanAudioOnlyCore(extractDir, pkg, shouldAbort, signal, onProgress);
+      return await this.keepGermanAudioOnlyCore(extractDir, pkg, shouldAbort, signal, onProgress, options);
     } finally {
       if (pkgId) {
         const next = (this.activeRemuxCountByPackage.get(pkgId) || 0) - 1;
@@ -6619,7 +6638,8 @@ export class DownloadManager extends EventEmitter {
     pkg?: PackageEntry,
     shouldAbort?: () => boolean,
     signal?: AbortSignal,
-    onProgress?: (current: number, total: number) => void
+    onProgress?: (current: number, total: number) => void,
+    options?: { streamToLibrary?: boolean; deferFreshFiles?: boolean }
   ): Promise<number> {
     if (!this.settings.keepGermanAudioOnly) {
       return 0;
@@ -6630,18 +6650,7 @@ export class DownloadManager extends EventEmitter {
       return 0;
     }
 
-    const videoFiles = await this.collectVideoFiles(extractDir);
-    const sampleTokenRe = /(^|[._\-\s])sample([._\-\s]|$)/i;
-    const targets = videoFiles.filter((p) => {
-      const name = path.basename(p);
-      if (!isRemuxableVideoFile(name) || !hasDualLangMarker(name)) {
-        return false;
-      }
-      if (sampleTokenRe.test(name) || ["sample", "samples"].includes(path.basename(path.dirname(p)).toLowerCase())) {
-        return false;
-      }
-      return true;
-    });
+    const targets = await this.findAudioStripTargets(extractDir);
     if (targets.length === 0) {
       if (pkg) {
         this.failedAudioStripPathsByPackage.delete(pkg.id);
@@ -6703,146 +6712,182 @@ export class DownloadManager extends EventEmitter {
       if (shouldAbort?.() || signal?.aborted) {
         return processed;
       }
+      const sourceFileKey = pathKey(sourcePath);
+      if (this.activeRemuxFilePaths.has(sourceFileKey)) {
+        continue;
+      }
+      if (!await this.existsAsync(sourcePath)) {
+        continue;
+      }
       onProgress?.(index + 1, targets.length);
       if (!await this.canPostProcessMediaFile(pkg, sourcePath)) continue;
+      this.activeRemuxFilePaths.add(sourceFileKey);
       const sourceName = path.basename(sourcePath);
       const remuxStartedAt = nowMs();
       let result: VideoProcessResult | null = null;
       let remuxLease: DiskReservationLease | null = null;
       try {
-        const sourceBytes = (await fs.promises.stat(sourcePath)).size;
-        const canWaitForDisk = this.session.running || this.hasAnyDeferredPostProcessPending();
-        const maxDiskAttempts = canWaitForDisk ? 4 : 1;
-        for (let diskAttempt = 1; diskAttempt <= maxDiskAttempts; diskAttempt += 1) {
-          if (shouldAbort?.() || signal?.aborted) {
-            result = { action: "aborted", reason: "aborted" };
-            break;
-          }
-          try {
-            remuxLease = await this.diskReservations.reserve({
-              phase: "remux",
-              ownerId: pkg?.id || sourcePath,
-              targetPath: sourcePath,
-              requiredBytes: sourceBytes
-            });
-            break;
-          } catch (error) {
-            if (error instanceof DiskCapacityError) {
-              this.diskWaitEvents = [{
-                ...error.event,
-                ...(pkg ? { packageId: pkg.id } : {})
-              }];
-              if (diskAttempt >= maxDiskAttempts) {
-                result = { action: "skipped-no-space", reason: "zu wenig freier Speicher fuer Remux" };
-                break;
-              }
-              const waitMs = Math.max(10, Math.min(this.remuxDiskRetryDelayMs, Math.max(10, error.event.retryAt - nowMs())));
-              const waitUntil = nowMs() + waitMs;
-              while (nowMs() < waitUntil) {
-                if (shouldAbort?.() || signal?.aborted) {
-                  result = { action: "aborted", reason: "aborted" };
+        try {
+          const sourceBytes = (await fs.promises.stat(sourcePath)).size;
+          const canWaitForDisk = this.session.running || this.hasAnyDeferredPostProcessPending();
+          const maxDiskAttempts = canWaitForDisk ? 4 : 1;
+          for (let diskAttempt = 1; diskAttempt <= maxDiskAttempts; diskAttempt += 1) {
+            if (shouldAbort?.() || signal?.aborted) {
+              result = { action: "aborted", reason: "aborted" };
+              break;
+            }
+            try {
+              remuxLease = await this.diskReservations.reserve({
+                phase: "remux",
+                ownerId: pkg?.id || sourcePath,
+                targetPath: sourcePath,
+                requiredBytes: sourceBytes
+              });
+              break;
+            } catch (error) {
+              if (error instanceof DiskCapacityError) {
+                this.diskWaitEvents = [{
+                  ...error.event,
+                  ...(pkg ? { packageId: pkg.id } : {})
+                }];
+                if (diskAttempt >= maxDiskAttempts) {
+                  result = { action: "skipped-no-space", reason: "zu wenig freier Speicher fuer Remux" };
                   break;
                 }
-                await sleep(Math.min(250, Math.max(5, waitUntil - nowMs())));
+                const waitMs = Math.max(10, Math.min(this.remuxDiskRetryDelayMs, Math.max(10, error.event.retryAt - nowMs())));
+                const waitUntil = nowMs() + waitMs;
+                while (nowMs() < waitUntil) {
+                  if (shouldAbort?.() || signal?.aborted) {
+                    result = { action: "aborted", reason: "aborted" };
+                    break;
+                  }
+                  await sleep(Math.min(250, Math.max(5, waitUntil - nowMs())));
+                }
+                if (result) {
+                  break;
+                }
+                continue;
               }
-              if (result) {
-                break;
-              }
-              continue;
+              throw error;
             }
-            throw error;
           }
+          if (!result) {
+            result = await processVideoFile(sourcePath, { mode, cpuPriority: this.settings.extractCpuPriority, signal });
+          }
+        } catch (error) {
+          result = { action: "error", reason: "exception", error: compactErrorText(error) };
+        } finally {
+          remuxLease?.release();
         }
         if (!result) {
-          result = await processVideoFile(sourcePath, { mode, cpuPriority: this.settings.extractCpuPriority, signal });
+          result = { action: "error", reason: "exception", error: "Unbekannter Remux-Status" };
         }
-      } catch (error) {
-        result = { action: "error", reason: "exception", error: compactErrorText(error) };
-      } finally {
-        remuxLease?.release();
-      }
-      if (!result) {
-        result = { action: "error", reason: "exception", error: "Unbekannter Remux-Status" };
-      }
-      if (result.action === "aborted") {
+        if (result.action === "aborted") {
+          if (pkg) {
+            const completedAt = nowMs();
+            this.upsertRemuxOperation(pkg, {
+              id: uuidv4(),
+              fileName: sourceName,
+              startedAt: remuxStartedAt,
+              completedAt,
+              durationMs: Math.max(0, completedAt - remuxStartedAt),
+              status: "cancelled",
+              errorCategory: "aborted"
+            });
+          }
+          return processed;
+        }
+        const langs = (result.audioLanguages || []).join(",");
+        if (pkg) {
+          const level = result.action === "error" ? "WARN" : "INFO";
+          const resolved = this.inferItemForMediaLog(pkg, sourcePath, sourceName);
+          this.logRenameProcess(pkg, level, "audio-strip", `Tonspur: ${result.action} (${result.reason})`, {
+            sourceName,
+            keptTrack: result.keptTrackIndex,
+            audioTracks: result.totalAudioTracks,
+            languages: langs || undefined,
+            ...(result.error ? { error: result.error } : {})
+          }, resolved.item, resolved.matchedBy);
+        }
+        recordFile(sourceName, result.action, result.error ? `${result.reason} — ${result.error}` : result.reason, langs || undefined);
+        if (result.action === "error") {
+          failed += 1;
+          summary.failed += 1;
+          failedPaths.add(pathKey(sourcePath));
+          logger.warn(`Tonspur-Bereinigung FEHLER: ${sourceName} - ${result.reason}${result.error ? ` - ${result.error}` : ""} (Spuren: ${langs || "?"}, ${result.totalAudioTracks ?? "?"} Audio)`);
+        } else if (result.action === "remuxed") {
+          processed += 1;
+          summary.remuxed += 1;
+          logger.info(`Tonspur-Bereinigung OK: ${sourceName} - Spur ${result.keptTrackIndex} behalten (${langs || "?"})`);
+        } else if (result.action === "kept-single") {
+          summary.keptSingle += 1;
+        } else if (result.action === "skipped-no-german") {
+          summary.skippedNoGerman += 1;
+          logger.info(`Tonspur-Bereinigung uebersprungen (kein Deutsch-Tag, Spuren: ${langs || "?"}): ${sourceName}`);
+        } else if (result.action === "skipped-no-space") {
+          summary.failed += 1;
+          failedPaths.add(pathKey(sourcePath));
+          logger.warn(`Tonspur-Bereinigung uebersprungen (zu wenig Speicher): ${sourceName}`);
+        } else if (result.action === "skipped-no-tool") {
+          summary.skippedNoTool += 1;
+        } else {
+          summary.failed += 1;
+          failedPaths.add(pathKey(sourcePath));
+        }
+        if (result.action === "remuxed" || result.action === "kept-single") {
+          const commitEpisode = async (): Promise<void> => {
+            const root = this.mediaExtractionRoot(pkg, sourcePath);
+            if (root) await recordVerifiedExtractionOutput(root, sourcePath);
+            const renamedPath = await this.stripDualLangFromFileName(sourcePath, pkg);
+            if (
+              options?.streamToLibrary
+              && pkg
+              && this.settings.collectMkvToLibrary
+              && !shouldAbort?.()
+              && !signal?.aborted
+              && (!hasDualLangMarker(path.basename(renamedPath)) || !isRemuxableVideoFile(path.basename(renamedPath)))
+            ) {
+              await this.streamSingleEpisodeToLibrary(pkg.id, pkg, renamedPath, extractDir, shouldAbort, Boolean(options.deferFreshFiles));
+            }
+          };
+          if (pkg) {
+            await this.chainPackageFileOp(pkg.id, commitEpisode);
+          } else {
+            await commitEpisode();
+          }
+        } else if (
+          result.action === "skipped-no-german"
+          && options?.streamToLibrary
+          && !options.deferFreshFiles
+          && pkg
+          && this.settings.collectMkvToLibrary
+          && !shouldAbort?.()
+          && !signal?.aborted
+        ) {
+          await this.chainPackageFileOp(pkg.id, () =>
+            this.streamSingleEpisodeToLibrary(pkg.id, pkg, sourcePath, extractDir, shouldAbort, false)
+          );
+        }
         if (pkg) {
           const completedAt = nowMs();
+          const failedOperation = result.action === "error" || result.action === "skipped-no-space";
+          const errorCategory = result.action === "skipped-no-space"
+            ? projectPackageFailureCategory("remux", "disk_full")
+            : failedOperation
+              ? projectPackageFailureCategory("remux", result.error || result.reason)
+              : "";
           this.upsertRemuxOperation(pkg, {
             id: uuidv4(),
-            fileName: sourceName,
+            fileName: result.action === "remuxed" || result.action === "kept-single" ? stripDualLangMarker(sourceName) : sourceName,
             startedAt: remuxStartedAt,
             completedAt,
             durationMs: Math.max(0, completedAt - remuxStartedAt),
-            status: "cancelled",
-            errorCategory: "aborted"
+            status: failedOperation ? "failed" : "completed",
+            errorCategory
           });
         }
-        return processed;
-      }
-      const langs = (result.audioLanguages || []).join(",");
-      if (pkg) {
-        const level = result.action === "error" ? "WARN" : "INFO";
-        const resolved = this.inferItemForMediaLog(pkg, sourcePath, sourceName);
-        this.logRenameProcess(pkg, level, "audio-strip", `Tonspur: ${result.action} (${result.reason})`, {
-          sourceName,
-          keptTrack: result.keptTrackIndex,
-          audioTracks: result.totalAudioTracks,
-          languages: langs || undefined,
-          ...(result.error ? { error: result.error } : {})
-        }, resolved.item, resolved.matchedBy);
-      }
-      recordFile(sourceName, result.action, result.error ? `${result.reason} — ${result.error}` : result.reason, langs || undefined);
-      // Per-file main-log lines so the cause of any unprocessed file is visible
-      // without opening the rename/item logs.
-      if (result.action === "error") {
-        failed += 1;
-        summary.failed += 1;
-        failedPaths.add(pathKey(sourcePath));
-        logger.warn(`Tonspur-Bereinigung FEHLER: ${sourceName} - ${result.reason}${result.error ? ` - ${result.error}` : ""} (Spuren: ${langs || "?"}, ${result.totalAudioTracks ?? "?"} Audio)`);
-      } else if (result.action === "remuxed") {
-        processed += 1;
-        summary.remuxed += 1;
-        logger.info(`Tonspur-Bereinigung OK: ${sourceName} - Spur ${result.keptTrackIndex} behalten (${langs || "?"})`);
-      } else if (result.action === "kept-single") {
-        summary.keptSingle += 1;
-      } else if (result.action === "skipped-no-german") {
-        summary.skippedNoGerman += 1;
-        logger.info(`Tonspur-Bereinigung uebersprungen (kein Deutsch-Tag, Spuren: ${langs || "?"}): ${sourceName}`);
-      } else if (result.action === "skipped-no-space") {
-        summary.failed += 1;
-        failedPaths.add(pathKey(sourcePath));
-        logger.warn(`Tonspur-Bereinigung uebersprungen (zu wenig Speicher): ${sourceName}`);
-      } else if (result.action === "skipped-no-tool") {
-        summary.skippedNoTool += 1;
-      } else {
-        summary.failed += 1;
-        failedPaths.add(pathKey(sourcePath));
-      }
-      // Only strip ".DL." once the file is confirmed German-only (remuxed) or
-      // already single-track. Skips/errors leave the file fully untouched so the
-      // unprocessed state stays visible.
-      if (result.action === "remuxed" || result.action === "kept-single") {
-        const root = this.mediaExtractionRoot(pkg, sourcePath);
-        if (root) await recordVerifiedExtractionOutput(root, sourcePath);
-        await this.stripDualLangFromFileName(sourcePath, pkg);
-      }
-      if (pkg) {
-        const completedAt = nowMs();
-        const failedOperation = result.action === "error" || result.action === "skipped-no-space";
-        const errorCategory = result.action === "skipped-no-space"
-          ? projectPackageFailureCategory("remux", "disk_full")
-          : failedOperation
-            ? projectPackageFailureCategory("remux", result.error || result.reason)
-            : "";
-        this.upsertRemuxOperation(pkg, {
-          id: uuidv4(),
-          fileName: result.action === "remuxed" || result.action === "kept-single" ? stripDualLangMarker(sourceName) : sourceName,
-          startedAt: remuxStartedAt,
-          completedAt,
-          durationMs: Math.max(0, completedAt - remuxStartedAt),
-          status: failedOperation ? "failed" : "completed",
-          errorCategory
-        });
+      } finally {
+        this.activeRemuxFilePaths.delete(sourceFileKey);
       }
     }
     if (pkg) {
@@ -6860,17 +6905,17 @@ export class DownloadManager extends EventEmitter {
     return processed;
   }
 
-  private async stripDualLangFromFileName(sourcePath: string, pkg?: PackageEntry): Promise<void> {
+  private async stripDualLangFromFileName(sourcePath: string, pkg?: PackageEntry): Promise<string> {
     const dir = path.dirname(sourcePath);
     const name = path.basename(sourcePath);
     const newName = stripDualLangMarker(name);
     if (newName === name) {
-      return;
+      return sourcePath;
     }
     const targetPath = path.join(dir, newName);
     if (pathKey(targetPath) !== pathKey(sourcePath) && await this.existsAsync(targetPath)) {
       logger.warn(`.DL.-Strip uebersprungen (Ziel existiert): ${newName}`);
-      return;
+      return sourcePath;
     }
     try {
       await this.renamePathWithExdevFallback(sourcePath, targetPath, { label: "audio-strip" });
@@ -6880,8 +6925,10 @@ export class DownloadManager extends EventEmitter {
         const resolved = this.inferItemForMediaLog(pkg, targetPath, path.basename(targetPath));
         this.logRenameProcess(pkg, "INFO", "audio-strip", ".DL. aus Dateiname entfernt", { sourcePath, targetPath }, resolved.item, resolved.matchedBy);
       }
+      return targetPath;
     } catch (error) {
       logger.warn(`.DL.-Strip fehlgeschlagen (${name}): ${compactErrorText(error)}`);
+      return sourcePath;
     }
   }
 
@@ -7646,6 +7693,295 @@ export class DownloadManager extends EventEmitter {
     return fallbackPath;
   }
 
+  private async moveSingleMkvFileToLibrary(
+    packageId: string,
+    pkg: PackageEntry,
+    sourcePath: string,
+    sourceRoot: string,
+    targetDir: string,
+    reservedTargets: Set<string>,
+    options: {
+      shouldAbort?: () => boolean;
+      deferFreshFiles?: boolean;
+      skipFreshCheck?: boolean;
+    } = {}
+  ): Promise<{ outcome: "moved" | "duplicate" | "skipped" | "failed"; sourceArtifactsChanged: boolean; sourceCleanupRelevant: boolean }> {
+    const { shouldAbort, deferFreshFiles = false, skipFreshCheck = false } = options;
+    if (shouldAbort?.()) {
+      return { outcome: "skipped", sourceArtifactsChanged: false, sourceCleanupRelevant: false };
+    }
+    if (!await this.canPostProcessMediaFile(pkg, sourcePath)) {
+      return { outcome: "skipped", sourceArtifactsChanged: false, sourceCleanupRelevant: false };
+    }
+    if (isPathInsideDir(sourcePath, targetDir)) {
+      return { outcome: "skipped", sourceArtifactsChanged: false, sourceCleanupRelevant: false };
+    }
+
+    let sourceSize = 0;
+    let sourceMtimeMs = 0;
+    try {
+      const stat = await fs.promises.stat(sourcePath);
+      sourceSize = stat.size;
+      sourceMtimeMs = stat.mtimeMs;
+    } catch {
+      return { outcome: "skipped", sourceArtifactsChanged: false, sourceCleanupRelevant: false };
+    }
+    if (!skipFreshCheck && deferFreshFiles && this.fileStabilizeMinAgeMs > 0) {
+      const ageMs = Date.now() - sourceMtimeMs;
+      if (ageMs >= 0 && ageMs < this.fileStabilizeMinAgeMs) {
+        logger.info(`MKV-Sammelordner: ${path.basename(sourcePath)} uebersprungen — Datei noch frisch (${Math.floor(ageMs)}ms), wird nach Stabilisierung gesammelt`);
+        return { outcome: "skipped", sourceArtifactsChanged: false, sourceCleanupRelevant: false };
+      }
+    }
+    if (this.settings.keepGermanAudioOnly) {
+      const baseName = path.basename(sourcePath);
+      if (isRemuxableVideoFile(baseName) && hasDualLangMarker(baseName)) {
+        if (deferFreshFiles) {
+          logger.info(`MKV-Sammelordner: ${baseName} uebersprungen - .DL. noch nicht tonspur-bereinigt (Race-Schutz), wird im finalen Durchlauf gesammelt`);
+          return { outcome: "skipped", sourceArtifactsChanged: false, sourceCleanupRelevant: false };
+        }
+        const failedAudioPaths = this.failedAudioStripPathsByPackage.get(packageId);
+        const failedInMap = Boolean(failedAudioPaths?.has(pathKey(sourcePath)));
+        const failedInSummary = Boolean(pkg.audioStripSummary?.files?.some((entry) =>
+          entry.name.toLowerCase() === baseName.toLowerCase()
+          && (entry.action === "error" || entry.action === "skipped-no-space")
+        ));
+        if (failedInMap || failedInSummary) {
+          logger.warn(`MKV-Sammelordner: ${baseName} uebersprungen - Tonspur-Bereinigung fehlgeschlagen, unbereinigte .DL.-Datei verbleibt im Entpack-Ordner`);
+          const resolved = this.inferItemForMediaLog(pkg, sourcePath, baseName, targetDir);
+          this.logRenameProcess(pkg, "WARN", "mkv-move", "MKV uebersprungen: Tonspur-Bereinigung fehlgeschlagen", {
+            sourcePath,
+            targetDir
+          }, resolved.item, resolved.matchedBy);
+          return { outcome: "skipped", sourceArtifactsChanged: false, sourceCleanupRelevant: false };
+        }
+      }
+    }
+    if (sourceSize === 0) {
+      logger.warn(`MKV-Sammelordner: überspringe 0-Byte-Datei ${path.basename(sourcePath)}`);
+      const resolved = this.inferItemForMediaLog(pkg, sourcePath, path.basename(sourcePath), targetDir);
+      this.logRenameProcess(pkg, "WARN", "mkv-move", "MKV übersprungen: 0-Byte-Datei", {
+        sourcePath,
+        targetDir,
+        sourceSize
+      }, resolved.item, resolved.matchedBy);
+      return { outcome: "skipped", sourceArtifactsChanged: false, sourceCleanupRelevant: false };
+    }
+
+    const derivedFileName = this.deriveCleanCollectFileName(sourcePath, sourceRoot, pkg);
+    const desiredFileName = derivedFileName || path.basename(sourcePath);
+    if (derivedFileName) {
+      const resolvedDerive = this.inferItemForMediaLog(pkg, sourcePath, path.basename(sourcePath), targetDir);
+      this.logRenameProcess(pkg, "INFO", "mkv-move", "MKV-Name beim Sammeln aus Ordnerkontext abgeleitet (Auto-Rename hatte Datei nicht erfasst)", {
+        sourcePath,
+        rohName: path.basename(sourcePath),
+        sauberName: derivedFileName
+      }, resolvedDerive.item, resolvedDerive.matchedBy);
+    }
+
+    const idealTargetPath = path.join(targetDir, desiredFileName);
+    try {
+      const existingStat = await fs.promises.stat(idealTargetPath);
+      if (existingStat.size === sourceSize && await filesHaveEqualContent(sourcePath, idealTargetPath, shouldAbort)) {
+        logger.info(`MKV-Sammelordner: Duplikat übersprungen (identischer Inhalt, ${humanSize(sourceSize)}): ${path.basename(sourcePath)}`);
+        const resolved = this.inferItemForMediaLog(pkg, sourcePath, path.basename(sourcePath), idealTargetPath);
+        this.logRenameProcess(pkg, "INFO", "mkv-move", "MKV-Duplikat übersprungen", {
+          sourcePath,
+          targetPath: idealTargetPath,
+          sourceSize
+        }, resolved.item, resolved.matchedBy);
+        let sourceArtifactsChanged = false;
+        try {
+          await unlinkWithRetry(sourcePath, { shouldAbort });
+          await this.forgetMediaOutputVerification(pkg, sourcePath);
+          sourceArtifactsChanged = true;
+        } catch {
+        }
+        return { outcome: "duplicate", sourceArtifactsChanged, sourceCleanupRelevant: true };
+      }
+    } catch {
+    }
+
+    if (shouldAbort?.()) {
+      return { outcome: "skipped", sourceArtifactsChanged: false, sourceCleanupRelevant: false };
+    }
+    const targetPath = await this.buildUniqueFlattenTargetPath(targetDir, sourcePath, reservedTargets, desiredFileName);
+    if (pathKey(sourcePath) === pathKey(targetPath)) {
+      return { outcome: "skipped", sourceArtifactsChanged: false, sourceCleanupRelevant: false };
+    }
+
+    try {
+      await this.moveFileWithExdevFallback(sourcePath, targetPath);
+      await this.forgetMediaOutputVerification(pkg, sourcePath);
+      this.logPackageForPackage(pkg, "INFO", "MKV verschoben", {
+        sourcePath,
+        targetPath,
+        sourceSize
+      });
+      const resolved = this.inferItemForMediaLog(pkg, sourcePath, path.basename(sourcePath), targetPath);
+      this.logRenameProcess(pkg, "INFO", "mkv-move", "MKV verschoben", {
+        sourcePath,
+        targetPath,
+        sourceSize
+      }, resolved.item, resolved.matchedBy);
+      await this.moveCompanionFiles(sourcePath, targetPath, pkg);
+      return { outcome: "moved", sourceArtifactsChanged: true, sourceCleanupRelevant: true };
+    } catch (error) {
+      this.recordPostProcessFailure(pkg, "postprocess", error);
+      logger.warn(`MKV verschieben fehlgeschlagen: ${sourcePath} -> ${targetPath} (${compactErrorText(error)})`);
+      this.logPackageForPackage(pkg, "WARN", "MKV verschieben fehlgeschlagen", {
+        sourcePath,
+        targetPath,
+        error: compactErrorText(error)
+      });
+      const resolved = this.inferItemForMediaLog(pkg, sourcePath, path.basename(sourcePath), targetPath);
+      this.logRenameProcess(pkg, "WARN", "mkv-move", "MKV verschieben fehlgeschlagen", {
+        sourcePath,
+        targetPath,
+        sourceSize,
+        error: compactErrorText(error)
+      }, resolved.item, resolved.matchedBy);
+      return { outcome: "failed", sourceArtifactsChanged: false, sourceCleanupRelevant: false };
+    }
+  }
+
+  private async streamSingleEpisodeToLibrary(
+    packageId: string,
+    pkg: PackageEntry,
+    sourcePath: string,
+    sourceRoot: string,
+    shouldAbort?: () => boolean,
+    deferFreshFiles = false
+  ): Promise<boolean> {
+    if (!this.settings.collectMkvToLibrary || shouldAbort?.()) {
+      return false;
+    }
+    const targetDirRaw = String(this.settings.mkvLibraryDir || "").trim();
+    if (!targetDirRaw || !sourceRoot) {
+      return false;
+    }
+    const targetDir = path.resolve(targetDirRaw);
+    if (isPathInsideDir(sourceRoot, targetDir) || isPathInsideDir(targetDir, sourceRoot)) {
+      return false;
+    }
+    const ext = path.extname(sourcePath).toLowerCase();
+    if (!SAMPLE_VIDEO_EXTENSIONS.has(ext)) {
+      return false;
+    }
+    const parentDir = path.basename(path.dirname(sourcePath)).toLowerCase();
+    const stem = path.parse(path.basename(sourcePath)).name;
+    if (["sample", "samples"].includes(parentDir) || /(^|[._\-\s])sample([._\-\s]|$)/i.test(stem)) {
+      return false;
+    }
+    if (isBonusContent(sourcePath, sourceRoot, stem)) {
+      return false;
+    }
+    try {
+      await fs.promises.mkdir(targetDir, { recursive: true });
+    } catch {
+      return false;
+    }
+    const res = await this.moveSingleMkvFileToLibrary(
+      packageId,
+      pkg,
+      sourcePath,
+      sourceRoot,
+      targetDir,
+      new Set<string>(),
+      { shouldAbort, deferFreshFiles, skipFreshCheck: true }
+    );
+    if (res.outcome === "moved" || res.outcome === "duplicate") {
+      const parent = path.dirname(sourcePath);
+      if (pathKey(parent) !== pathKey(sourceRoot) && isPathInsideDir(parent, sourceRoot)) {
+        await this.removeEmptyDirectoryTree(parent, {
+          keepRoot: () => pathKey(parent) === pathKey(sourceRoot) || this.isProtectedWorkspaceRoot(parent),
+          shouldAbort
+        }).catch(() => 0);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  private async streamNonDlMkvFilesToLibrary(
+    packageId: string,
+    pkg: PackageEntry,
+    shouldAbort?: () => boolean,
+    deferFreshFiles = false
+  ): Promise<number> {
+    if (!this.settings.collectMkvToLibrary || !pkg.extractDir || shouldAbort?.()) {
+      return 0;
+    }
+    const targetDirRaw = String(this.settings.mkvLibraryDir || "").trim();
+    if (!targetDirRaw) {
+      return 0;
+    }
+    const targetDir = path.resolve(targetDirRaw);
+    if (isPathInsideDir(pkg.extractDir, targetDir) || isPathInsideDir(targetDir, pkg.extractDir)) {
+      return 0;
+    }
+    if (!await this.existsAsync(pkg.extractDir)) {
+      return 0;
+    }
+    const filesInDir = await this.collectFilesByExtensions(pkg.extractDir, SAMPLE_VIDEO_EXTENSIONS);
+    const sampleDirNames = new Set(["sample", "samples"]);
+    const sampleTokenRe = /(^|[._\-\s])sample([._\-\s]|$)/i;
+    const readyNonDl: string[] = [];
+    for (const filePath of filesInDir) {
+      if (shouldAbort?.()) {
+        return 0;
+      }
+      const name = path.basename(filePath);
+      if (this.settings.keepGermanAudioOnly && isRemuxableVideoFile(name) && hasDualLangMarker(name)) {
+        continue;
+      }
+      const parentDir = path.basename(path.dirname(filePath)).toLowerCase();
+      const stem = path.parse(name).name;
+      if (sampleDirNames.has(parentDir) || sampleTokenRe.test(stem)) {
+        continue;
+      }
+      if (isBonusContent(filePath, pkg.extractDir, stem)) {
+        continue;
+      }
+      readyNonDl.push(filePath);
+    }
+    if (readyNonDl.length === 0) {
+      return 0;
+    }
+    try {
+      await fs.promises.mkdir(targetDir, { recursive: true });
+    } catch {
+      return 0;
+    }
+    const reservedTargets = new Set<string>();
+    let streamed = 0;
+    for (const sourcePath of readyNonDl) {
+      if (shouldAbort?.()) {
+        return streamed;
+      }
+      const res = await this.moveSingleMkvFileToLibrary(
+        packageId,
+        pkg,
+        sourcePath,
+        pkg.extractDir,
+        targetDir,
+        reservedTargets,
+        { shouldAbort, deferFreshFiles, skipFreshCheck: !deferFreshFiles }
+      );
+      if (res.outcome === "moved" || res.outcome === "duplicate") {
+        streamed += 1;
+        const parent = path.dirname(sourcePath);
+        if (pathKey(parent) !== pathKey(pkg.extractDir) && isPathInsideDir(parent, pkg.extractDir)) {
+          await this.removeEmptyDirectoryTree(parent, {
+            keepRoot: () => pathKey(parent) === pathKey(pkg.extractDir) || this.isProtectedWorkspaceRoot(parent),
+            shouldAbort
+          }).catch(() => 0);
+        }
+      }
+    }
+    return streamed;
+  }
+
   private async collectMkvFilesToLibrary(
     packageId: string,
     pkg: PackageEntry,
@@ -7830,144 +8166,23 @@ export class DownloadManager extends EventEmitter {
       if (shouldAbort?.()) {
         return;
       }
-      if (!await this.canPostProcessMediaFile(pkg, sourcePath)) continue;
-      if (isPathInsideDir(sourcePath, targetDir)) {
-        skipped += 1;
-        continue;
-      }
-
-      let sourceSize = 0;
-      let sourceMtimeMs = 0;
-      try {
-        const stat = await fs.promises.stat(sourcePath);
-        sourceSize = stat.size;
-        sourceMtimeMs = stat.mtimeMs;
-      } catch {
-        skipped += 1;
-        continue;
-      }
-      if (deferFreshFiles && this.fileStabilizeMinAgeMs > 0) {
-        const ageMs = Date.now() - sourceMtimeMs;
-        if (ageMs >= 0 && ageMs < this.fileStabilizeMinAgeMs) {
-          logger.info(`MKV-Sammelordner: ${path.basename(sourcePath)} uebersprungen — Datei noch frisch (${Math.floor(ageMs)}ms), wird nach Stabilisierung gesammelt`);
-          skipped += 1;
-          continue;
-        }
-      }
-      if (this.settings.keepGermanAudioOnly) {
-        const baseName = path.basename(sourcePath);
-        if (isRemuxableVideoFile(baseName) && hasDualLangMarker(baseName)) {
-          if (deferFreshFiles) {
-            logger.info(`MKV-Sammelordner: ${baseName} uebersprungen - .DL. noch nicht tonspur-bereinigt (Race-Schutz), wird im finalen Durchlauf gesammelt`);
-            skipped += 1;
-            continue;
-          }
-          const failedAudioPaths = this.failedAudioStripPathsByPackage.get(packageId);
-          const failedInMap = Boolean(failedAudioPaths?.has(pathKey(sourcePath)));
-          const failedInSummary = Boolean(pkg.audioStripSummary?.files?.some((entry) =>
-            entry.name.toLowerCase() === baseName.toLowerCase()
-            && (entry.action === "error" || entry.action === "skipped-no-space")
-          ));
-          if (failedInMap || failedInSummary) {
-            logger.warn(`MKV-Sammelordner: ${baseName} uebersprungen - Tonspur-Bereinigung fehlgeschlagen, unbereinigte .DL.-Datei verbleibt im Entpack-Ordner`);
-            const resolved = this.inferItemForMediaLog(pkg, sourcePath, baseName, targetDir);
-            this.logRenameProcess(pkg, "WARN", "mkv-move", "MKV uebersprungen: Tonspur-Bereinigung fehlgeschlagen", {
-              sourcePath,
-              targetDir
-            }, resolved.item, resolved.matchedBy);
-            skipped += 1;
-            continue;
-          }
-        }
-      }
-      if (sourceSize === 0) {
-        logger.warn(`MKV-Sammelordner: überspringe 0-Byte-Datei ${path.basename(sourcePath)}`);
-        const resolved = this.inferItemForMediaLog(pkg, sourcePath, path.basename(sourcePath), targetDir);
-        this.logRenameProcess(pkg, "WARN", "mkv-move", "MKV übersprungen: 0-Byte-Datei", {
-          sourcePath,
-          targetDir,
-          sourceSize
-        }, resolved.item, resolved.matchedBy);
-        skipped += 1;
-        continue;
-      }
-
-      const derivedFileName = this.deriveCleanCollectFileName(sourcePath, sourceRoot, pkg);
-      const desiredFileName = derivedFileName || path.basename(sourcePath);
-      if (derivedFileName) {
-        const resolvedDerive = this.inferItemForMediaLog(pkg, sourcePath, path.basename(sourcePath), targetDir);
-        this.logRenameProcess(pkg, "INFO", "mkv-move", "MKV-Name beim Sammeln aus Ordnerkontext abgeleitet (Auto-Rename hatte Datei nicht erfasst)", {
-          sourcePath,
-          rohName: path.basename(sourcePath),
-          sauberName: derivedFileName
-        }, resolvedDerive.item, resolvedDerive.matchedBy);
-      }
-
-      const idealTargetPath = path.join(targetDir, desiredFileName);
-      try {
-        const existingStat = await fs.promises.stat(idealTargetPath);
-        if (existingStat.size === sourceSize && await filesHaveEqualContent(sourcePath, idealTargetPath, shouldAbort)) {
-          logger.info(`MKV-Sammelordner: Duplikat übersprungen (identischer Inhalt, ${humanSize(sourceSize)}): ${path.basename(sourcePath)}`);
-          const resolved = this.inferItemForMediaLog(pkg, sourcePath, path.basename(sourcePath), idealTargetPath);
-          this.logRenameProcess(pkg, "INFO", "mkv-move", "MKV-Duplikat übersprungen", {
-            sourcePath,
-            targetPath: idealTargetPath,
-            sourceSize
-          }, resolved.item, resolved.matchedBy);
-          try {
-            await unlinkWithRetry(sourcePath, { shouldAbort });
-            await this.forgetMediaOutputVerification(pkg, sourcePath);
-            sourceArtifactsChanged = true;
-          } catch {
-          }
-          sourceCleanupRelevant = true;
-          skipped += 1;
-          continue;
-        }
-      } catch {
-      }
-
-      if (shouldAbort?.()) return;
-      const targetPath = await this.buildUniqueFlattenTargetPath(targetDir, sourcePath, reservedTargets, desiredFileName);
-      if (pathKey(sourcePath) === pathKey(targetPath)) {
-        skipped += 1;
-        continue;
-      }
-
-      try {
-        await this.moveFileWithExdevFallback(sourcePath, targetPath);
-        await this.forgetMediaOutputVerification(pkg, sourcePath);
+      const res = await this.moveSingleMkvFileToLibrary(
+        packageId,
+        pkg,
+        sourcePath,
+        sourceRoot,
+        targetDir,
+        reservedTargets,
+        { shouldAbort, deferFreshFiles }
+      );
+      if (res.sourceArtifactsChanged) sourceArtifactsChanged = true;
+      if (res.sourceCleanupRelevant) sourceCleanupRelevant = true;
+      if (res.outcome === "moved") {
         moved += 1;
-        sourceArtifactsChanged = true;
-        sourceCleanupRelevant = true;
-        this.logPackageForPackage(pkg, "INFO", "MKV verschoben", {
-          sourcePath,
-          targetPath,
-          sourceSize
-        });
-        const resolved = this.inferItemForMediaLog(pkg, sourcePath, path.basename(sourcePath), targetPath);
-        this.logRenameProcess(pkg, "INFO", "mkv-move", "MKV verschoben", {
-          sourcePath,
-          targetPath,
-          sourceSize
-        }, resolved.item, resolved.matchedBy);
-        await this.moveCompanionFiles(sourcePath, targetPath, pkg);
-      } catch (error) {
+      } else if (res.outcome === "failed") {
         failed += 1;
-        this.recordPostProcessFailure(pkg, "postprocess", error);
-        logger.warn(`MKV verschieben fehlgeschlagen: ${sourcePath} -> ${targetPath} (${compactErrorText(error)})`);
-        this.logPackageForPackage(pkg, "WARN", "MKV verschieben fehlgeschlagen", {
-          sourcePath,
-          targetPath,
-          error: compactErrorText(error)
-        });
-        const resolved = this.inferItemForMediaLog(pkg, sourcePath, path.basename(sourcePath), targetPath);
-        this.logRenameProcess(pkg, "WARN", "mkv-move", "MKV verschieben fehlgeschlagen", {
-          sourcePath,
-          targetPath,
-          sourceSize,
-          error: compactErrorText(error)
-        }, resolved.item, resolved.matchedBy);
+      } else {
+        skipped += 1;
       }
     }
 
@@ -14637,6 +14852,8 @@ export class DownloadManager extends EventEmitter {
           });
         } else if (totalFromRange) {
           item.totalBytes = totalFromRange;
+        } else if (response.status === 200 && existingBytes === 0 && contentLength > 0) {
+          item.totalBytes = contentLength;
         } else if (knownTotal && knownTotal > 0) {
           item.totalBytes = knownTotal;
         } else if (contentLength > 0) {
@@ -15869,7 +16086,8 @@ export class DownloadManager extends EventEmitter {
       || this.hasDeferredPostProcessPending(packageId)
       || (this.packageHybridPostProcessTasks.get(packageId)?.size || 0) > 0
       || this.packageFileOpChain.has(packageId)
-      || this.packageDiskRetryAfterByPackage.has(packageId);
+      || this.packageDiskRetryAfterByPackage.has(packageId)
+      || (this.activeRemuxCountByPackage.get(packageId) || 0) > 0;
   }
 
   private tryFinalizePackageResult(packageId: string): PackageResult | null {
@@ -16039,6 +16257,8 @@ export class DownloadManager extends EventEmitter {
   private activeRemuxCountByPackage = new Map<string, number>();
 
   private activeRemuxDirs = new Map<string, { dir: string; count: number }>();
+
+  private activeRemuxFilePaths = new Set<string>();
 
   private isProtectedWorkspaceRoot(dirPath: string): boolean {
     if (!dirPath) {
@@ -16878,7 +17098,7 @@ export class DownloadManager extends EventEmitter {
         packageId,
         hybridMode: true,
         maxParallel: this.settings.maxParallelExtract || 2,
-        extractCpuPriority: "high",
+        extractCpuPriority: this.settings.extractCpuPriority || "below_normal",
         onLog: (level, message) => this.logExtractionForItems(pkg, items, "Hybrid-Extractor", level, message),
         publishOutput: (commit) => this.chainPackageFileOp(packageId, commit),
         onArchiveFailure: async (failure) => {
@@ -17074,23 +17294,46 @@ export class DownloadManager extends EventEmitter {
         const hybridHandle: { task?: Promise<void> } = {};
         const hybridTask = (async () => {
           try {
-            await this.chainPackageFileOp(pkg.id, async () => {
-              await this.autoRenameExtractedVideoFilesImpl(pkg.extractDir, pkg, hybridShouldAbort);
-              if (this.settings.keepGermanAudioOnly) {
+            await this.chainPackageFileOp(pkg.id, () =>
+              this.autoRenameExtractedVideoFilesImpl(pkg.extractDir, pkg, hybridShouldAbort)
+            );
+            if (!hybridShouldAbort() && this.settings.keepGermanAudioOnly) {
+              const audioTargets = await this.findAudioStripTargets(pkg.extractDir);
+              if (audioTargets.length > 0) {
+                if (this.settings.collectMkvToLibrary && !hybridShouldAbort()) {
+                  await this.chainPackageFileOp(pkg.id, () =>
+                    this.streamNonDlMkvFilesToLibrary(packageId, pkg, hybridShouldAbort, true)
+                  );
+                }
                 const remuxLimit = Math.max(1, getProcessingBudget().remux.limit);
                 let releaseHybridAudioSlot: (() => void) | null = null;
                 try {
                   releaseHybridAudioSlot = await this.deferredAudioStripLimiter.acquire(remuxLimit, hybridController.signal);
-                  await this.keepGermanAudioOnlyImpl(pkg.extractDir, pkg, hybridShouldAbort, hybridController.signal);
+                  if (!hybridShouldAbort()) {
+                    await this.keepGermanAudioOnlyImpl(
+                      pkg.extractDir,
+                      pkg,
+                      hybridShouldAbort,
+                      hybridController.signal,
+                      undefined,
+                      { streamToLibrary: this.settings.collectMkvToLibrary, deferFreshFiles: true }
+                    );
+                  }
                 } finally {
                   releaseHybridAudioSlot?.();
                   this.drainPostProcessWaiters();
                   this.notifyScheduler();
                 }
+              } else {
+                this.failedAudioStripPathsByPackage.delete(pkg.id);
               }
-              await this.runHybridArtifactCleanup(pkg, hybridShouldAbort);
-              await this.collectMkvFilesToLibrary(packageId, pkg, hybridShouldAbort, true);
-            });
+            }
+            if (!hybridShouldAbort()) {
+              await this.chainPackageFileOp(pkg.id, async () => {
+                await this.runHybridArtifactCleanup(pkg, hybridShouldAbort);
+                await this.collectMkvFilesToLibrary(packageId, pkg, hybridShouldAbort, true);
+              });
+            }
           } catch (err) {
             logger.warn(`Hybrid Post-Extract (Rename+Collect) Fehler: pkg=${pkg.name}, reason=${compactErrorText(err)}`);
           } finally {
@@ -17234,9 +17477,9 @@ export class DownloadManager extends EventEmitter {
             );
             try {
               if (persistedBytes > 0) {
-                fs.truncateSync(targetPath, persistedBytes);
+                await fs.promises.truncate(targetPath, persistedBytes);
               } else {
-                fs.rmSync(targetPath, { force: true });
+                await fs.promises.rm(targetPath, { force: true });
               }
             } catch {
             }
@@ -17474,7 +17717,7 @@ export class DownloadManager extends EventEmitter {
           )),
           skipPostCleanup: true,
           maxParallel: this.settings.maxParallelExtract || 2,
-          extractCpuPriority: "high",
+          extractCpuPriority: this.settings.extractCpuPriority || "below_normal",
           onLog: (level, message) => this.logExtractionForItems(pkg, completedItems, "Extractor", level, message),
           publishOutput: (commit) => this.chainPackageFileOp(packageId, commit),
           onArchiveFailure: async (failure) => {
@@ -17917,7 +18160,7 @@ export class DownloadManager extends EventEmitter {
               packageId,
               onlyArchives: new Set(dirCandidates.map((p) => process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p))),
               maxParallel: this.settings.maxParallelExtract || 2,
-              extractCpuPriority: this.settings.extractCpuPriority,
+              extractCpuPriority: this.settings.extractCpuPriority || "below_normal",
               onLog: (level, message) => this.logPackageForPackage(pkg, level, `Nested-Extractor: ${message}`),
               publishOutput: (commit) => this.chainPackageFileOp(packageId, commit),
               onArchiveFailure: (failure) => {
@@ -18066,24 +18309,36 @@ export class DownloadManager extends EventEmitter {
         throwIfAborted();
         await this.autoRenameExtractedVideoFiles(pkg.extractDir, pkg, shouldAbort, true);
         if (this.settings.keepGermanAudioOnly) {
-          const remuxLimit = Math.max(1, getProcessingBudget().remux.limit);
-          pkg.postProcessLabel = "Tonspur-Bereinigung (Warteschlange)";
-          this.emitState();
           throwIfAborted();
-          let releaseAudioSlot: (() => void) | null = null;
-          try {
-            releaseAudioSlot = await this.deferredAudioStripLimiter.acquire(remuxLimit, deferredController.signal);
-            throwIfAborted();
-            pkg.postProcessLabel = "Tonspur-Bereinigung";
+          const audioTargets = await this.findAudioStripTargets(pkg.extractDir);
+          if (audioTargets.length > 0) {
+            const canStreamToLibrary = success > 0 && (pkg.status === "completed" || pkg.status === "failed") && this.settings.collectMkvToLibrary;
+            if (canStreamToLibrary) {
+              await this.chainPackageFileOp(pkg.id, () =>
+                this.streamNonDlMkvFilesToLibrary(packageId, pkg, shouldAbort, false)
+              );
+            }
+            const remuxLimit = Math.max(1, getProcessingBudget().remux.limit);
+            pkg.postProcessLabel = "Tonspur-Bereinigung (Warteschlange)";
             this.emitState();
-            await this.keepGermanAudioOnly(pkg.extractDir, pkg, shouldAbort, deferredController.signal, (current, total) => {
-              pkg.postProcessLabel = `Tonspur-Bereinigung ${current}/${total}`;
+            throwIfAborted();
+            let releaseAudioSlot: (() => void) | null = null;
+            try {
+              releaseAudioSlot = await this.deferredAudioStripLimiter.acquire(remuxLimit, deferredController.signal);
+              throwIfAborted();
+              pkg.postProcessLabel = "Tonspur-Bereinigung";
               this.emitState();
-            });
-          } finally {
-            releaseAudioSlot?.();
-            this.drainPostProcessWaiters();
-            this.notifyScheduler();
+              await this.keepGermanAudioOnly(pkg.extractDir, pkg, shouldAbort, deferredController.signal, (current, total) => {
+                pkg.postProcessLabel = `Tonspur-Bereinigung ${current}/${total}`;
+                this.emitState();
+              }, { streamToLibrary: canStreamToLibrary, deferFreshFiles: false });
+            } finally {
+              releaseAudioSlot?.();
+              this.drainPostProcessWaiters();
+              this.notifyScheduler();
+            }
+          } else {
+            this.failedAudioStripPathsByPackage.delete(pkg.id);
           }
         }
       }

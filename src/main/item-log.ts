@@ -5,6 +5,7 @@ import { appendDiagnosticLog, finishDiagnosticLog, flushDiagnosticLogWrites } fr
 
 const ITEM_LOG_FLUSH_INTERVAL_MS = 1000;
 const ITEM_LOG_RETENTION_DAYS = 30;
+const ITEM_LOG_MAX_TRACKED_ENTRIES = 4000;
 
 type ItemLogLevel = "INFO" | "WARN" | "ERROR";
 
@@ -23,6 +24,30 @@ const pendingLinesByItem = new Map<string, string[]>();
 const initializedThisProcess = new Set<string>();
 let flushTimer: NodeJS.Timeout | null = null;
 
+function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= ITEM_LOG_MAX_TRACKED_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) {
+      map.delete(oldest);
+    }
+  }
+  map.set(key, value);
+}
+
+function addBoundedSetEntry<T>(set: Set<T>, value: T): void {
+  if (set.has(value)) {
+    set.delete(value);
+  } else if (set.size >= ITEM_LOG_MAX_TRACKED_ENTRIES) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) {
+      set.delete(oldest);
+    }
+  }
+  set.add(value);
+}
+
 function itemLogTimestamp(date = new Date()): string {
   const day = String(date.getDate()).padStart(2, "0");
   const month = String(date.getMonth() + 1).padStart(2, "0");
@@ -38,9 +63,6 @@ function normalizeItemId(itemId: string): string {
   if (!trimmed) return "";
   const cached = normalizedItemIds.get(trimmed);
   if (cached) return cached;
-  if (!trimmed) {
-    return "";
-  }
   const safePrefix = trimmed
     .replace(/[^a-zA-Z0-9._-]/g, "_")
     .replace(/_+/g, "_")
@@ -48,7 +70,7 @@ function normalizeItemId(itemId: string): string {
     .replace(/^_+|_+$/g, "");
   const hash = crypto.createHash("sha1").update(trimmed).digest("hex").slice(0, 12);
   const normalized = `${safePrefix || "item"}_${hash}`;
-  normalizedItemIds.set(trimmed, normalized);
+  setBoundedMapEntry(normalizedItemIds, trimmed, normalized);
   return normalized;
 }
 
@@ -73,9 +95,16 @@ function formatFields(fields?: Record<string, unknown>): string {
   if (!fields) {
     return "";
   }
-  const parts = Object.entries(fields)
-    .filter(([, value]) => value !== undefined && value !== null && sanitizeFieldValue(value) !== "")
-    .map(([key, value]) => `${key}=${sanitizeFieldValue(value)}`);
+  const parts: string[] = [];
+  for (const [key, value] of Object.entries(fields)) {
+    if (value === undefined || value === null) {
+      continue;
+    }
+    const sanitized = sanitizeFieldValue(value);
+    if (sanitized !== "") {
+      parts.push(`${key}=${sanitized}`);
+    }
+  }
   return parts.length > 0 ? ` | ${parts.join(" | ")}` : "";
 }
 
@@ -88,12 +117,8 @@ function getItemLogFilePathFromNormalized(normalized: string): string | null {
     return existing;
   }
   const logPath = path.join(itemLogsDir, `item_${normalized}.txt`);
-  knownLogPaths.set(normalized, logPath);
+  setBoundedMapEntry(knownLogPaths, normalized, logPath);
   return logPath;
-}
-
-function getItemLogFilePath(itemId: string): string | null {
-  return getItemLogFilePathFromNormalized(normalizeItemId(itemId));
 }
 
 function flushPending(asynchronous = false): void {
@@ -147,8 +172,7 @@ async function cleanupOldItemLogs(dir: string): Promise<void> {
   }
 }
 
-function appendLine(itemId: string, line: string): void {
-  const normalized = normalizeItemId(itemId);
+function appendLineFromNormalized(normalized: string, line: string): void {
   if (!normalized) {
     return;
   }
@@ -171,12 +195,12 @@ export function initItemLogs(baseDir: string): void {
 
 export function ensureItemLog(meta: ItemLogMeta): string | null {
   const normalizedItemId = normalizeItemId(meta.itemId);
-  const logPath = getItemLogFilePath(meta.itemId);
+  const logPath = getItemLogFilePathFromNormalized(normalizedItemId);
   if (!logPath) {
     return null;
   }
   if (initializedThisProcess.has(normalizedItemId)) return logPath;
-  initializedThisProcess.add(normalizedItemId);
+  addBoundedSetEntry(initializedThisProcess, normalizedItemId);
   const startedAt = itemLogTimestamp();
   void appendDiagnosticLog(logPath,
     `=== Item-Log Start: ${startedAt} | itemId=${sanitizeFieldValue(String(meta.itemId || ""))} | logKey=${normalizedItemId} | fileName=${sanitizeFieldValue(meta.fileName)} ===\n`
@@ -195,20 +219,22 @@ export function logItemEvent(
   message: string,
   fields?: Record<string, unknown>
 ): void {
-  const logPath = getItemLogFilePath(itemId);
+  const normalized = normalizeItemId(itemId);
+  const logPath = getItemLogFilePathFromNormalized(normalized);
   if (!logPath) {
     return;
   }
   const line = `${itemLogTimestamp()} [${level}] ${message}${formatFields(fields)}\n`;
-  appendLine(itemId, line);
+  appendLineFromNormalized(normalized, line);
 }
 
 export function getItemLogPath(itemId: string): string | null {
-  const logPath = getItemLogFilePath(itemId);
+  const normalized = normalizeItemId(itemId);
+  const logPath = getItemLogFilePathFromNormalized(normalized);
   if (!logPath) {
     return null;
   }
-  return initializedThisProcess.has(normalizeItemId(itemId)) || fs.existsSync(logPath) ? logPath : null;
+  return initializedThisProcess.has(normalized) || fs.existsSync(logPath) ? logPath : null;
 }
 
 export function flushItemLogs(filePath?: string): Promise<void> {
