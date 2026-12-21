@@ -2177,6 +2177,7 @@ export class DownloadManager extends EventEmitter {
   private realDebridPackageFairUseStreak = new Map<string, number>();
   private realDebridPackageDeferUntil = new Map<string, number>();
   private realDebridRecoveryAttemptsByItem = new Map<string, { count: number; lastReleasedAt: number }>();
+  private realDebridFairUseLocksByItem = new Map<string, number>();
   private lastRealDebridRecoveryReleaseAt = 0;
   private snapshotRevision = 0;
   private firstEmitDone = false;
@@ -2833,6 +2834,7 @@ export class DownloadManager extends EventEmitter {
       this.realDebridPackageFairUseStreak.clear();
       this.realDebridPackageDeferUntil.clear();
       this.realDebridRecoveryAttemptsByItem.clear();
+      this.realDebridFairUseLocksByItem.clear();
       this.releaseRealDebridCooldownParks("geänderter Provider-Einstellungen");
     }
 
@@ -2865,6 +2867,7 @@ export class DownloadManager extends EventEmitter {
     this.realDebridPackageFairUseStreak.clear();
     this.realDebridPackageDeferUntil.clear();
     this.realDebridRecoveryAttemptsByItem.clear();
+    this.realDebridFairUseLocksByItem.clear();
     for (const key of [...this.providerFailures.keys()]) {
       if (key === "realdebrid" || key.startsWith("realdebrid:")) {
         this.providerFailures.delete(key);
@@ -2872,6 +2875,10 @@ export class DownloadManager extends EventEmitter {
     }
     this.hadRealDebridFairUseOrCooldown = false;
     return this.releaseRealDebridCooldownParks("Real-Debrid-Tagesreset (00:00 Europe/Paris)");
+  }
+
+  private noteRealDebridItemFairUseLock(itemId: string): void {
+    this.realDebridFairUseLocksByItem.set(itemId, (this.realDebridFairUseLocksByItem.get(itemId) || 0) + 1);
   }
 
   private noteRealDebridPackageFairUseFailure(packageId: string, now = nowMs(), forceSustained = false): boolean {
@@ -8685,6 +8692,7 @@ export class DownloadManager extends EventEmitter {
     this.realDebridPackageFairUseStreak.clear();
     this.realDebridPackageDeferUntil.clear();
     this.realDebridRecoveryAttemptsByItem.clear();
+    this.realDebridFairUseLocksByItem.clear();
     resetRealDebridFairUseRuntimeState();
     this.itemContributedBytes.clear();
     this.reservedTargetPaths.clear();
@@ -8804,6 +8812,7 @@ export class DownloadManager extends EventEmitter {
     this.realDebridPackageFairUseStreak.clear();
     this.realDebridPackageDeferUntil.clear();
     this.realDebridRecoveryAttemptsByItem.clear();
+    this.realDebridFairUseLocksByItem.clear();
     resetRealDebridFairUseRuntimeState();
     this.itemContributedBytes.clear();
     this.reservedTargetPaths.clear();
@@ -9024,6 +9033,7 @@ export class DownloadManager extends EventEmitter {
     this.realDebridPackageFairUseStreak.clear();
     this.realDebridPackageDeferUntil.clear();
     this.realDebridRecoveryAttemptsByItem.clear();
+    this.realDebridFairUseLocksByItem.clear();
     this.lastGlobalProgressBytes = this.session.totalDownloadedBytes;
     this.lastGlobalProgressAt = nowMs();
     this.speedEvents = [];
@@ -12795,11 +12805,15 @@ export class DownloadManager extends EventEmitter {
       }
 
       const priorityRank = pkg.priority === "high" ? 2 : pkg.priority === "low" ? 0 : 1;
+      let eligibleItemId = "";
+      let eligibleLocks = Number.POSITIVE_INFINITY;
       for (const itemId of pkg.itemIds) {
         const item = this.session.items[itemId];
         if (!item) continue;
         if (item.status !== "queued" && item.status !== "reconnect_wait") continue;
         if (this.activeTasks.has(itemId)) continue;
+        const fairUseLocks = this.realDebridFairUseLocksByItem.get(itemId) || 0;
+        if (fairUseLocks >= eligibleLocks) continue;
         const retryAfter = this.retryAfterByItem.get(itemId) || 0;
         if (retryAfter > now) {
           noteWakeAt(retryAfter);
@@ -12813,16 +12827,20 @@ export class DownloadManager extends EventEmitter {
         if (this.delayPacedStartForItem(item, now)) continue;
         if (this.shouldDelayStartForItem(item)) continue;
 
+        eligibleItemId = itemId;
+        eligibleLocks = fairUseLocks;
+        if (eligibleLocks === 0) break;
+      }
+      if (eligibleItemId) {
         candidates.push({
           packageId,
-          item: { packageId, itemId },
+          item: { packageId, itemId: eligibleItemId },
           priorityRank,
           hasProgress: progress.hasProgress,
           completionRatio: progress.completionRatio,
           activeCount: progress.activeCount,
           orderIndex
         });
-        break;
       }
     }
 
@@ -12836,9 +12854,15 @@ export class DownloadManager extends EventEmitter {
           maxActivePackages: 1,
           activePackageIds
         });
-      } else {
+      } else if (diskPressure) {
         noteWakeAt(now + 2000);
         return null;
+      } else {
+        chosenCandidate = chooseFocusedPackageCandidate(candidates, {
+          spread: false,
+          maxActivePackages: 1,
+          activePackageIds
+        });
       }
     } else if (diskPressure) {
       const startedCandidates = candidates.filter((candidate) => candidate.hasProgress || candidate.activeCount > 0);
@@ -13330,6 +13354,7 @@ export class DownloadManager extends EventEmitter {
           this.realDebridPackageFairUseStreak.delete(item.packageId);
           this.realDebridPackageDeferUntil.delete(item.packageId);
           this.realDebridRecoveryAttemptsByItem.delete(item.id);
+          this.realDebridFairUseLocksByItem.delete(item.id);
           if (unrestricted.unlockedFromFairUse) {
             this.realDebridPackageFairUseStreak.clear();
             this.realDebridPackageDeferUntil.clear();
@@ -14094,6 +14119,7 @@ export class DownloadManager extends EventEmitter {
           if (realDebridFilePark) {
             const parkNow = nowMs();
             this.hadRealDebridFairUseOrCooldown = true;
+            this.noteRealDebridItemFairUseLock(item.id);
             this.noteRealDebridPackageFairUseFailure(item.packageId, parkNow);
             const effectiveDelayMs = Math.min(realDebridFilePark.delayMs, msUntilNextRealDebridDailyReset(parkNow));
             const detail = realDebridFilePark.detail || "Real-Debrid: Datei derzeit nicht freigegeben";
