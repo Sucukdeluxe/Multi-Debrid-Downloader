@@ -9,6 +9,7 @@ export interface UnrestrictedLink {
   fileSize: number | null;
   retriesUsed: number;
   skipTlsVerify?: boolean;
+  bypassProxySegments?: boolean;
   sourceLabel?: string;
   sourceAccountId?: string;
   sourceAccountLabel?: string;

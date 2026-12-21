@@ -71,6 +71,7 @@ function releaseTlsSkip(): void {
 import { cleanupCancelledPackageArtifactsAsync, removeDownloadLinkArtifacts, removeSampleArtifacts } from "./cleanup";
 import { planDownloadCompletion, reconcileFinalizedSize, validateDownloadedFileCompletion } from "./download-completion";
 import { downloadWithProxySegments, type ProxyFallbackReason } from "./proxy-segmented-download";
+import { DIRECT_HTTP_USER_AGENT } from "./direct-http-fallback";
 import { formatSpeed, speedLimitBytesPerSecond } from "../shared/speed-format";
 import { AllDebridWebUnrestrictor, BestDebridWebUnrestrictor, DebridService, MegaWebUnrestrictor, RealDebridWebUnrestrictor, checkDdownloadOnline, checkOneFichierLinks, checkRapidgatorOnline, fetchAllDebridHostInfo, filenameFromDdownloadUrlPath, getAvailableDebridLinkApiKeys, getAvailableMegaDebridAccounts, getAvailableRealDebridAccounts, getMegaDebridAccountCooldownState, getMegaDebridInFlightCountForMode, getRealDebridAccountAttemptTimeoutMs, getRealDebridParisDayKey, getRealDebridPoolLimitStatus, isDdownloadLink, isOneFichierLink, isRealDebridAccountBlockedForStart, isRealDebridSustainedFairUse, msUntilNextRealDebridDailyReset, pruneExpiredDebridLinkRuntimeState, pruneExpiredMegaDebridRuntimeState, pruneExpiredRealDebridRuntimeState, releaseRealDebridAccountCooldown, resetRealDebridFairUseRuntimeState, REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS, REAL_DEBRID_FAIR_USAGE_PACING_MAX_WAIT_MS, REAL_DEBRID_FAIR_USAGE_RETRY_MS, type DdownloadCheckResult, type OneFichierCheckResult } from "./debrid";
 import { cleanupArchives, clearExtractResumeState, collectArchiveCleanupTargets, detectArchiveSignature, extractionActivityLabel, extractPackageArchives, findArchiveCandidates, findNestedArchiveCandidates, hasAnyFilesRecursive, isAuxiliaryArchivePath, removeEmptyDirectoryTree, resetExtractorCachesForPasswordChange, type ExtractArchiveFailureInfo, type ExtractProgressUpdate } from "./extractor";
@@ -2345,7 +2346,7 @@ export class DownloadManager extends EventEmitter {
       || !entry.unrestricted.directUrl
       || now - entry.cachedAt >= DownloadManager.DIRECT_LINK_CACHE_TTL_MS
       || entry.reuseCount >= DownloadManager.DIRECT_LINK_CACHE_MAX_REUSES
-      || !this.isProviderConfigured(entry.unrestricted.provider)
+      || (entry.unrestricted.provider !== null && !this.isProviderConfigured(entry.unrestricted.provider))
     ) {
       this.cachedDirectLinkByItem.delete(item.id);
       return null;
@@ -13292,7 +13293,9 @@ export class DownloadManager extends EventEmitter {
         item.updatedAt = prepareStartedAt;
         active.phaseStartedAt = prepareStartedAt;
         active.phaseDeadlineAt = Math.max(active.phaseDeadlineAt || 0, prepareStartedAt + getUnrestrictTimeoutMs());
-        this.recordProviderSuccess(this.getProviderFailureKeyForItem(item, unrestricted.provider));
+        if (unrestricted.provider) {
+          this.recordProviderSuccess(this.getProviderFailureKeyForItem(item, unrestricted.provider));
+        }
         if (unrestricted.provider === "realdebrid") {
           this.realDebridPackageFairUseStreak.delete(item.packageId);
           this.realDebridPackageDeferUntil.delete(item.packageId);
@@ -13383,7 +13386,7 @@ export class DownloadManager extends EventEmitter {
         this.emitState();
         logger.info(`Download Start: ${item.fileName} (${humanSize(unrestricted.fileSize || 0)}) via ${pLabel}, pkg=${pkg.name}`);
         this.logPackageForItem(item, "INFO", "Link umgewandelt", {
-          provider: unrestricted.provider,
+          provider: unrestricted.provider || "direct",
           providerLabel: unrestricted.providerLabel || "",
           accountId: unrestricted.sourceAccountId || "",
           accountLabel: unrestricted.sourceAccountLabel || "",
@@ -13412,7 +13415,7 @@ export class DownloadManager extends EventEmitter {
             item.updatedAt = nowMs();
             this.emitState();
           }
-          const result = await this.downloadToFile(active, unrestricted.directUrl, item.targetPath, item.totalBytes, unrestricted.skipTlsVerify, pLabel);
+          const result = await this.downloadToFile(active, unrestricted.directUrl, item.targetPath, item.totalBytes, unrestricted.skipTlsVerify, pLabel, Boolean(unrestricted.bypassProxySegments));
           active.resumable = result.resumable;
           if (!active.resumable && !active.nonResumableCounted) {
             active.nonResumableCounted = true;
@@ -14285,7 +14288,8 @@ export class DownloadManager extends EventEmitter {
     targetPath: string,
     knownTotal: number | null,
     skipTlsVerify?: boolean,
-    _pLabel?: string
+    _pLabel?: string,
+    bypassProxySegments = false
   ): Promise<{ resumable: boolean }> {
     const item = this.session.items[active.itemId];
     if (!item) {
@@ -14365,6 +14369,9 @@ export class DownloadManager extends EventEmitter {
       if (existingBytes > 0) {
         headers.Range = `bytes=${existingBytes}-`;
       }
+      if (bypassProxySegments) {
+        headers["User-Agent"] = DIRECT_HTTP_USER_AGENT;
+      }
       logAttemptEvent("INFO", "HTTP-Download-Versuch vorbereitet", {
         attempt,
         maxAttempts: maxAttempts === Number.MAX_SAFE_INTEGER ? "infinite" : maxAttempts,
@@ -14382,7 +14389,7 @@ export class DownloadManager extends EventEmitter {
         await sleep(250);
       }
 
-      if (!proxyAttempted && attempt === 1 && existingBytes === 0 && this.settings.proxyDownloadEnabled) {
+      if (!bypassProxySegments && !proxyAttempted && attempt === 1 && existingBytes === 0 && this.settings.proxyDownloadEnabled) {
         proxyAttempted = true;
         const proxyReasonLabels: Record<ProxyFallbackReason, string> = {
           proxy_file_unavailable: "Proxy-Liste nicht verfügbar",
@@ -14686,6 +14693,10 @@ export class DownloadManager extends EventEmitter {
           }
           lastError = "HTTP 416";
           throw new Error(lastError);
+        }
+        if (bypassProxySegments && (response.status === 403 || response.status === 404 || response.status === 410)) {
+          await response.body?.cancel().catch(() => undefined);
+          throw new Error(`direct_link_retry_exhausted:HTTP ${response.status}`);
         }
         const text = await response.text();
         lastError = `HTTP ${response.status}`;
