@@ -73,7 +73,7 @@ import { planDownloadCompletion, reconcileFinalizedSize, validateDownloadedFileC
 import { downloadWithProxySegments, type ProxyFallbackReason } from "./proxy-segmented-download";
 import { DIRECT_HTTP_USER_AGENT } from "./direct-http-fallback";
 import { formatSpeed, speedLimitBytesPerSecond } from "../shared/speed-format";
-import { AllDebridWebUnrestrictor, BestDebridWebUnrestrictor, DebridService, MegaWebUnrestrictor, RealDebridWebUnrestrictor, checkDdownloadOnline, checkOneFichierLinks, checkRapidgatorOnline, fetchAllDebridHostInfo, filenameFromDdownloadUrlPath, getAvailableDebridLinkApiKeys, getAvailableMegaDebridAccounts, getAvailableRealDebridAccounts, getMegaDebridAccountCooldownState, getMegaDebridInFlightCountForMode, getRealDebridAccountAttemptTimeoutMs, getRealDebridParisDayKey, getRealDebridPoolLimitStatus, isDdownloadLink, isOneFichierLink, isRealDebridAccountBlockedForStart, isRealDebridSustainedFairUse, msUntilNextRealDebridDailyReset, pruneExpiredDebridLinkRuntimeState, pruneExpiredMegaDebridRuntimeState, pruneExpiredRealDebridRuntimeState, releaseRealDebridAccountCooldown, resetRealDebridFairUseRuntimeState, REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS, REAL_DEBRID_FAIR_USAGE_PACING_MAX_WAIT_MS, REAL_DEBRID_FAIR_USAGE_RETRY_MS, type DdownloadCheckResult, type OneFichierCheckResult } from "./debrid";
+import { AllDebridWebUnrestrictor, BestDebridWebUnrestrictor, DebridService, MegaWebUnrestrictor, RealDebridWebUnrestrictor, checkDdownloadOnline, checkOneFichierLinks, checkRapidgatorOnline, fetchAllDebridHostInfo, filenameFromDdownloadUrlPath, getAvailableDebridLinkApiKeys, getAvailableMegaDebridAccounts, getAvailableRealDebridAccounts, getMegaDebridAccountCooldownState, getMegaDebridInFlightCountForMode, getRealDebridAccountAttemptTimeoutMs, getRealDebridParisDayKey, getRealDebridPoolLimitStatus, isDdownloadLink, isOneFichierLink, isRealDebridAccountBlockedForStart, isRealDebridFairUseProbing, isRealDebridSustainedFairUse, msUntilNextRealDebridDailyReset, pruneExpiredDebridLinkRuntimeState, pruneExpiredMegaDebridRuntimeState, pruneExpiredRealDebridRuntimeState, releaseRealDebridAccountCooldown, resetRealDebridFairUseRuntimeState, REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS, REAL_DEBRID_FAIR_USAGE_PACING_MAX_WAIT_MS, REAL_DEBRID_FAIR_USAGE_RETRY_MS, type DdownloadCheckResult, type OneFichierCheckResult } from "./debrid";
 import { cleanupArchives, clearExtractResumeState, collectArchiveCleanupTargets, detectArchiveSignature, extractionActivityLabel, extractPackageArchives, findArchiveCandidates, findNestedArchiveCandidates, hasAnyFilesRecursive, isAuxiliaryArchivePath, removeEmptyDirectoryTree, resetExtractorCachesForPasswordChange, type ExtractArchiveFailureInfo, type ExtractProgressUpdate } from "./extractor";
 import { canonicalizeArchiveStem, isMultipartSeparatorDriftOnly, planRarVolumeAliases } from "./archive-volume-names";
 import { filesHaveEqualContent, validateFileAgainstManifest } from "./integrity";
@@ -1080,6 +1080,8 @@ function isDeletedExtractFailureLabel(statusText: string): boolean {
 function isListCleanupDoneLabel(statusText: string): boolean {
   return isExtractedLabel(statusText) || isDeletedExtractFailureLabel(statusText);
 }
+
+const REAL_DEBRID_LOCKED_FILES_PER_PACKAGE = 3;
 
 function isExtractErrorLabel(statusText: string): boolean {
   const text = String(statusText || "").trim();
@@ -2896,6 +2898,18 @@ export class DownloadManager extends EventEmitter {
     return this.releaseRealDebridCooldownParks("Real-Debrid-Tagesreset (00:00 Europe/Paris)");
   }
 
+  private isRealDebridProbeLimitReached(packageId: string, now: number): boolean {
+    if (!isRealDebridFairUseProbing(now)) return false;
+    const remaining = Math.max(1, REAL_DEBRID_LOCKED_FILES_PER_PACKAGE - (this.realDebridPackageFairUseStreak.get(packageId) || 0));
+    let probing = 0;
+    for (const task of this.activeTasks.values()) {
+      if (task.packageId !== packageId || this.session.items[task.itemId]?.status !== "validating") continue;
+      probing += 1;
+      if (probing >= remaining) return true;
+    }
+    return false;
+  }
+
   private noteRealDebridItemFairUseLock(itemId: string): void {
     this.realDebridFairUseLocksByItem.set(itemId, (this.realDebridFairUseLocksByItem.get(itemId) || 0) + 1);
   }
@@ -2903,7 +2917,7 @@ export class DownloadManager extends EventEmitter {
   private noteRealDebridPackageFairUseFailure(packageId: string, now = nowMs(), forceSustained = false): boolean {
     const streak = (this.realDebridPackageFairUseStreak.get(packageId) || 0) + 1;
     this.realDebridPackageFairUseStreak.set(packageId, streak);
-    if ((forceSustained || isRealDebridSustainedFairUse()) && streak >= 3) {
+    if ((forceSustained || isRealDebridSustainedFairUse()) && streak >= REAL_DEBRID_LOCKED_FILES_PER_PACKAGE) {
       const deferMs = Math.min(10 * 60_000, msUntilNextRealDebridDailyReset(now));
       this.realDebridPackageDeferUntil.set(packageId, now + deferMs);
       this.realDebridPackageFairUseStreak.delete(packageId);
@@ -12869,6 +12883,7 @@ export class DownloadManager extends EventEmitter {
       if ((progress.hasProgress || progress.activeCount > 0) && progress.hasActiveWork) {
         hasActiveStartedWork = true;
       }
+      if (this.isRealDebridProbeLimitReached(packageId, now)) continue;
 
       const priorityRank = pkg.priority === "high" ? 2 : pkg.priority === "low" ? 0 : 1;
       let eligibleItemId = "";

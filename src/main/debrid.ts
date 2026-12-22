@@ -723,6 +723,10 @@ export function isRealDebridSustainedFairUse(): boolean {
   return realDebridConsecutiveFairUseFiles >= 5;
 }
 
+export function isRealDebridFairUseProbing(now = Date.now()): boolean {
+  return now - realDebridFairUsePacing.lastFairUseAt < REAL_DEBRID_FAIR_USAGE_PACING_WINDOW_MS;
+}
+
 export function resetRealDebridRuntimeStateForTests(): void {
   realDebridAccountCooldowns.clear();
   realDebridInFlight.clear();
@@ -884,7 +888,7 @@ function noteRealDebridUnlockedFile(link: string): number {
 }
 
 function reserveRealDebridFairUsePacingWait(now = Date.now()): number {
-  if (now - realDebridFairUsePacing.lastFairUseAt >= REAL_DEBRID_FAIR_USAGE_PACING_WINDOW_MS) return 0;
+  if (!isRealDebridFairUseProbing(now)) return 0;
   const waitMs = Math.min(Math.max(0, realDebridFairUsePacing.nextAt - now), REAL_DEBRID_FAIR_USAGE_PACING_MAX_WAIT_MS);
   realDebridFairUsePacing.nextAt = now + waitMs + REAL_DEBRID_FAIR_USAGE_PACING_MS;
   return waitMs;

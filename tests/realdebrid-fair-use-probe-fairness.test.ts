@@ -5,10 +5,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DownloadManager } from "../src/main/download-manager";
 import { defaultSettings } from "../src/main/constants";
 import { createStoragePaths, emptySession } from "../src/main/storage";
-import { resetRealDebridRuntimeStateForTests } from "../src/main/debrid";
+import { DebridService, resetRealDebridRuntimeStateForTests } from "../src/main/debrid";
 import { serializeRealDebridApiAccounts } from "../src/shared/real-debrid-accounts";
 import type { DownloadItem, PackageEntry } from "../src/shared/types";
 
+const originalFetch = globalThis.fetch;
 const roots: string[] = [];
 const managers: DownloadManager[] = [];
 
@@ -17,6 +18,7 @@ afterEach(() => {
     manager.prepareForShutdown();
   }
   resetRealDebridRuntimeStateForTests();
+  globalThis.fetch = originalFetch;
   vi.restoreAllMocks();
   for (const root of roots.splice(0)) {
     fs.rmSync(root, { recursive: true, force: true });
@@ -134,6 +136,84 @@ function lockNext(internal: Record<string, any>, now: number, parkMs: number): s
   }
   return itemId;
 }
+
+async function receiveFairUseAnswer(): Promise<void> {
+  globalThis.fetch = (async () => new Response(JSON.stringify({ error: "fair_usage_limit", error_code: 36 }), {
+    status: 440,
+    headers: { "Content-Type": "application/json" }
+  })) as typeof fetch;
+  const settings = {
+    ...defaultSettings(),
+    token: "",
+    realDebridApiTokens: serializeRealDebridApiAccounts([{ id: "rda_1", token: "tok-1" }]),
+    providerOrder: ["realdebrid"],
+    autoProviderFallback: false
+  };
+  await expect(new DebridService(settings as never).unrestrictLink("https://rapidgator.net/file/locked/locked.rar")).rejects.toThrow(/Fair Use/);
+}
+
+function startNext(internal: Record<string, any>): { packageId: string; itemId: string } | null {
+  const next = internal.findNextQueuedItem();
+  if (!next) return null;
+  internal.session.items[next.itemId].status = "validating";
+  internal.activeTasks.set(next.itemId, { itemId: next.itemId, packageId: next.packageId, abortController: new AbortController() });
+  return next;
+}
+
+function finishLocked(internal: Record<string, any>, started: { packageId: string; itemId: string }): void {
+  internal.activeTasks.delete(started.itemId);
+  internal.session.items[started.itemId].status = "queued";
+  internal.noteRealDebridItemFairUseLock(started.itemId);
+  internal.noteRealDebridPackageFairUseFailure(started.packageId, Date.now(), true);
+  internal.retryAfterByItem.set(started.itemId, Date.now() + 10 * 60_000);
+}
+
+function manyItems(prefix: string, count: number): ItemSpec[] {
+  return Array.from({ length: count }, (_, index) => ({ id: `${prefix}${index + 1}`, status: "queued" as const }));
+}
+
+describe("Real-Debrid fair use probe limit per package", () => {
+  const packages = ["a", "b", "c", "d"].map((id) => ({ id, items: manyItems(id, 12) }));
+
+  it("never checks more than three locked files of a package in one round", async () => {
+    const { internal } = createTestManager(packages);
+    await receiveFairUseAnswer();
+    const running: Array<{ packageId: string; itemId: string }> = [];
+    const checked = new Map<string, number>();
+    const fill = (): void => {
+      while (running.length < 6) {
+        const started = startNext(internal);
+        if (!started) return;
+        running.push(started);
+        checked.set(started.packageId, (checked.get(started.packageId) || 0) + 1);
+      }
+    };
+    fill();
+    expect(running).toHaveLength(6);
+    while (running.length > 0) {
+      finishLocked(internal, running.shift()!);
+      fill();
+    }
+    expect(Object.fromEntries(checked)).toEqual({ a: 3, b: 3, c: 3, d: 3 });
+  });
+
+  it("gives all slots to one package while nothing is locked", () => {
+    const { internal } = createTestManager([packages[0]]);
+    const started = Array.from({ length: 6 }, () => startNext(internal)?.packageId);
+    expect(started).toEqual(["a", "a", "a", "a", "a", "a"]);
+  });
+
+  it("does not count running downloads as checks", async () => {
+    const { internal } = createTestManager([packages[0]]);
+    await receiveFairUseAnswer();
+    for (let index = 0; index < 5; index += 1) {
+      const started = startNext(internal);
+      expect(started?.packageId).toBe("a");
+      internal.session.items[started!.itemId].status = "downloading";
+    }
+    expect(startNext(internal)?.packageId).toBe("a");
+  });
+});
 
 describe("Real-Debrid fair use probe fairness", () => {
   it("probes every file of a package before repeating files that were already locked", () => {
