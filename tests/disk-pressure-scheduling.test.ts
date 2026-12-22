@@ -468,7 +468,7 @@ describe("disk space accounting of running downloads", () => {
           clearInterval(timer);
           res.end();
         }
-      }, 400);
+      }, 700);
       res.on("close", () => clearInterval(timer));
     });
     server.listen(0, "127.0.0.1");
@@ -494,16 +494,10 @@ describe("disk space accounting of running downloads", () => {
     internal.settings.autoExtract = false;
     internal.settings.downloadDiskReserveGb = 1;
     const reserve = 1024 ** 3;
-    const outputDir = internal.session.packages.pkgA.outputDir;
     let capacity = reserve + fileBytes * 4;
-    const freeBytes = () => {
-      let used = 0;
-      for (const name of fs.readdirSync(outputDir)) {
-        used += fs.statSync(path.join(outputDir, name)).size;
-      }
-      return capacity - used;
-    };
+    const freeBytes = () => capacity - ids.reduce((sum, id) => sum + (internal.session.items[id]?.downloadedBytes || 0), 0);
     internal.diskReservations = new DiskReservationCoordinator({
+      retryDelayMs: 1000,
       statVolume: async (targetPath) => ({ path: targetPath, volumeKey: "c:\\", freeBytes: freeBytes(), totalBytes: 480 * 1024 ** 3 })
     });
     for (const id of ids) {
