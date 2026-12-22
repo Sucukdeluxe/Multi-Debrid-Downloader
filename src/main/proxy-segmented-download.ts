@@ -98,9 +98,10 @@ const PLACEHOLDER_PROBE_DELAYS_MS = [400, 800, 1_500, 1_500];
 const PLACEHOLDER_SEGMENT_RETRY_DELAYS_MS = [200, 400, 800, 1_500, 2_000, 2_500, 2_500];
 const MEBIBYTE = 1024 * 1024;
 
-function placeholderTotalFor(announcedTotalBytes?: number): number {
-  const announced = Math.max(0, Math.floor(announcedTotalBytes || 0));
-  return announced > 0 && announced % MEBIBYTE !== 0 ? announced : 0;
+function isPlaceholderFor(announcedTotal: number, otherTotal: number): boolean {
+  if (announcedTotal <= 0 || otherTotal <= 0 || otherTotal === announcedTotal) return false;
+  return announcedTotal % MEBIBYTE !== 0
+    || Math.abs(otherTotal - announcedTotal) <= EXACT_REPRESENTATION_ROUNDING_TOLERANCE_BYTES;
 }
 const MAX_REDIRECTS = 5;
 const MAX_SEGMENTS = 4_096;
@@ -1940,9 +1941,11 @@ export async function downloadWithProxySegments(options: ProxySegmentedDownloadO
   if (options.signal.aborted) throw abortError();
   try { options.onRepresentationRetry?.(result.representation); } catch {}
   if (options.signal.aborted) throw abortError();
-  const announced = placeholderTotalFor(options.announcedTotalBytes);
-  const placeholderSeen = announced > 0 && (result.representation?.expectedTotal === announced || result.representation?.receivedTotal === announced);
+  const announced = Math.max(0, Math.floor(options.announcedTotalBytes || 0));
+  const expectedTotal = result.representation?.expectedTotal ?? 0;
   const receivedTotal = result.representation?.receivedTotal ?? 0;
+  const placeholderSeen = (expectedTotal === announced && isPlaceholderFor(announced, receivedTotal))
+    || (receivedTotal === announced && isPlaceholderFor(announced, expectedTotal));
   const knownExactTotal = announced > 0
     && receivedTotal > 0
     && receivedTotal !== announced
@@ -2005,7 +2008,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
     try { return await operation(); }
     finally { if (--pendingBackoffWaits === 0) options.onWaitingOnOriginBackoff?.(false); }
   };
-  const announcedTotal = placeholderTotalFor(options.announcedTotalBytes);
+  const announcedTotal = Math.max(0, Math.floor(options.announcedTotalBytes || 0));
   let targetTotalBytes: number;
   if (knownTotalBytes && knownTotalBytes > 0) {
     targetTotalBytes = knownTotalBytes;
@@ -2281,13 +2284,11 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
           if (representationChanged) stats.representationAnswers += 1;
           if (error instanceof OriginHttpError && (error.statusCode === 503 || error.statusCode === 429)) stats.busyAnswers += 1;
           const exactTotalAvailable = error instanceof RepresentationChangedError
-            && announcedTotal > 0
             && targetTotalBytes === announcedTotal
-            && error.receivedTotal !== announcedTotal;
+            && isPlaceholderFor(announcedTotal, error.receivedTotal);
           const transientPlaceholderResponse = error instanceof RepresentationChangedError
-            && announcedTotal > 0
-            && targetTotalBytes !== announcedTotal
-            && error.receivedTotal === announcedTotal;
+            && error.receivedTotal === announcedTotal
+            && isPlaceholderFor(announcedTotal, targetTotalBytes);
           if (error instanceof RepresentationChangedError) {
             if (exactTotalAvailable) representationSeen = { expectedTotal: error.expectedTotal, receivedTotal: error.receivedTotal };
             else representationSeen ??= { expectedTotal: error.expectedTotal, receivedTotal: error.receivedTotal };

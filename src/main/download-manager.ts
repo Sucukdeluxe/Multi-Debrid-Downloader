@@ -73,7 +73,7 @@ import { planDownloadCompletion, reconcileFinalizedSize, validateDownloadedFileC
 import { downloadWithProxySegments, type ProxyFallbackReason } from "./proxy-segmented-download";
 import { DIRECT_HTTP_USER_AGENT } from "./direct-http-fallback";
 import { formatSpeed, speedLimitBytesPerSecond } from "../shared/speed-format";
-import { AllDebridWebUnrestrictor, BestDebridWebUnrestrictor, DebridService, MegaWebUnrestrictor, RealDebridWebUnrestrictor, checkDdownloadOnline, checkOneFichierLinks, checkRapidgatorOnline, fetchAllDebridHostInfo, filenameFromDdownloadUrlPath, getAvailableDebridLinkApiKeys, getAvailableMegaDebridAccounts, getAvailableRealDebridAccounts, getMegaDebridAccountCooldownState, getMegaDebridInFlightCountForMode, getRealDebridAccountAttemptTimeoutMs, getRealDebridParisDayKey, getRealDebridPoolLimitStatus, isDdownloadLink, isOneFichierLink, isRealDebridAccountBlockedForStart, isRealDebridSustainedFairUse, msUntilNextRealDebridDailyReset, pruneExpiredDebridLinkRuntimeState, pruneExpiredMegaDebridRuntimeState, pruneExpiredRealDebridRuntimeState, releaseRealDebridAccountCooldown, resetRealDebridFairUseRuntimeState, REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS, REAL_DEBRID_FAIR_USAGE_PACING_MAX_WAIT_MS, REAL_DEBRID_FAIR_USAGE_RETRY_MS, type DdownloadCheckResult, type OneFichierCheckResult } from "./debrid";
+import { AllDebridWebUnrestrictor, BestDebridWebUnrestrictor, DebridService, MegaWebUnrestrictor, RealDebridWebUnrestrictor, checkDdownloadOnline, checkOneFichierLinks, checkRapidgatorOnline, fetchAllDebridHostInfo, filenameFromDdownloadUrlPath, getAvailableDebridLinkApiKeys, getAvailableMegaDebridAccounts, getAvailableRealDebridAccounts, getMegaDebridAccountCooldownState, getMegaDebridInFlightCountForMode, getRealDebridAccountAttemptTimeoutMs, getRealDebridParisDayKey, getRealDebridPoolLimitStatus, isDdownloadLink, isOneFichierLink, isRealDebridAccountBlockedForStart, isRealDebridFairUseProbing, isRealDebridSustainedFairUse, msUntilNextRealDebridDailyReset, pruneExpiredDebridLinkRuntimeState, pruneExpiredMegaDebridRuntimeState, pruneExpiredRealDebridRuntimeState, releaseRealDebridAccountCooldown, resetRealDebridFairUseRuntimeState, REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS, REAL_DEBRID_FAIR_USAGE_PACING_MAX_WAIT_MS, REAL_DEBRID_FAIR_USAGE_RETRY_MS, type DdownloadCheckResult, type OneFichierCheckResult } from "./debrid";
 import { cleanupArchives, clearExtractResumeState, collectArchiveCleanupTargets, detectArchiveSignature, extractionActivityLabel, extractPackageArchives, findArchiveCandidates, findNestedArchiveCandidates, hasAnyFilesRecursive, isAuxiliaryArchivePath, removeEmptyDirectoryTree, resetExtractorCachesForPasswordChange, type ExtractArchiveFailureInfo, type ExtractProgressUpdate } from "./extractor";
 import { canonicalizeArchiveStem, isMultipartSeparatorDriftOnly, planRarVolumeAliases } from "./archive-volume-names";
 import { filesHaveEqualContent, validateFileAgainstManifest } from "./integrity";
@@ -209,6 +209,8 @@ const ARCHIVE_SETTLE_POLL_MS = 250;
 const ARCHIVE_SETTLE_MAX_WAIT_MS = 5000;
 
 const MAX_SAME_DIRECT_URL_ATTEMPTS = 3;
+const SOURCE_PAGE_MISSING_MIN_CONFIRMATIONS = 4;
+const SOURCE_PAGE_MISSING_MIN_DURATION_MS = 60 * 60_000;
 
 const MAX_HTTP416_FRESH_RESTARTS = 2;
 const HTTP416_FRESH_RESTART_DELAY_MS = 8000;
@@ -995,6 +997,10 @@ function isProviderBusyUnrestrictError(errorText: string): boolean {
     || text.includes("zu viele downloads");
 }
 
+function isRealDebridUnavailableFileError(errorText: string): boolean {
+  return /\bunavailable_file\b/i.test(String(errorText || ""));
+}
+
 function isHosterUnavailableError(errorText: string): boolean {
   const text = String(errorText || "").toLowerCase();
   return text.includes("hosternotavailable")
@@ -1074,6 +1080,9 @@ function isDeletedExtractFailureLabel(statusText: string): boolean {
 function isListCleanupDoneLabel(statusText: string): boolean {
   return isExtractedLabel(statusText) || isDeletedExtractFailureLabel(statusText);
 }
+
+const REAL_DEBRID_LOCKED_FILES_PER_PACKAGE = 3;
+const REAL_DEBRID_LOCKED_PACKAGE_LABEL = /^Real-Debrid: Datei derzeit nicht freigegeben \(Fair Use\), Tagesreset um /;
 
 function isExtractErrorLabel(statusText: string): boolean {
   const text = String(statusText || "").trim();
@@ -2176,7 +2185,10 @@ export class DownloadManager extends EventEmitter {
   private lastRealDebridParisDayKey = getRealDebridParisDayKey();
   private realDebridPackageFairUseStreak = new Map<string, number>();
   private realDebridPackageDeferUntil = new Map<string, number>();
+
+  private realDebridLockedPackages = new Set<string>();
   private realDebridRecoveryAttemptsByItem = new Map<string, { count: number; lastReleasedAt: number }>();
+  private realDebridFairUseLocksByItem = new Map<string, number>();
   private lastRealDebridRecoveryReleaseAt = 0;
   private snapshotRevision = 0;
   private firstEmitDone = false;
@@ -2284,6 +2296,9 @@ export class DownloadManager extends EventEmitter {
   private healthManualStop = false;
 
   private healthShuttingDown = false;
+  private shutdownPrepared = false;
+  private interruptedDeferredPackages = new Set<string>();
+  private latestDeferredRunByPackage = new Map<string, symbol>();
 
   private healthTerminalFailure = false;
 
@@ -2298,6 +2313,7 @@ export class DownloadManager extends EventEmitter {
   private retryAfterByItem = new Map<string, number>();
 
   private sourceAvailabilityRecheckAt = new Map<string, number>();
+  private sourcePageMissingByItem = new Map<string, { firstAt: number; confirmations: number }>();
 
   private backgroundAvailabilityTimer: NodeJS.Timeout | null = null;
 
@@ -2356,6 +2372,15 @@ export class DownloadManager extends EventEmitter {
     }
     entry.reuseCount += 1;
     return { unrestricted: entry.unrestricted, reuseCount: entry.reuseCount };
+  }
+
+  private dropCachedDirectLinkAfterFailedAttempts(item: DownloadItem): void {
+    if (item.provider === "realdebrid" && isRealDebridSustainedFairUse()) return;
+    this.cachedDirectLinkByItem.delete(item.id);
+  }
+
+  private countsAsProviderFailure(errorText: string): boolean {
+    return isProviderUnrestrictFailure(errorText) && !isRealDebridUnavailableFileError(errorText);
   }
 
   private shouldInvalidateCachedDirectLinkOnError(error: unknown, errorText: string): boolean {
@@ -2832,7 +2857,9 @@ export class DownloadManager extends EventEmitter {
       resetRealDebridFairUseRuntimeState();
       this.realDebridPackageFairUseStreak.clear();
       this.realDebridPackageDeferUntil.clear();
+      this.realDebridLockedPackages.clear();
       this.realDebridRecoveryAttemptsByItem.clear();
+      this.realDebridFairUseLocksByItem.clear();
       this.releaseRealDebridCooldownParks("geänderter Provider-Einstellungen");
     }
 
@@ -2864,7 +2891,9 @@ export class DownloadManager extends EventEmitter {
     resetRealDebridFairUseRuntimeState();
     this.realDebridPackageFairUseStreak.clear();
     this.realDebridPackageDeferUntil.clear();
+    this.realDebridLockedPackages.clear();
     this.realDebridRecoveryAttemptsByItem.clear();
+    this.realDebridFairUseLocksByItem.clear();
     for (const key of [...this.providerFailures.keys()]) {
       if (key === "realdebrid" || key.startsWith("realdebrid:")) {
         this.providerFailures.delete(key);
@@ -2874,15 +2903,58 @@ export class DownloadManager extends EventEmitter {
     return this.releaseRealDebridCooldownParks("Real-Debrid-Tagesreset (00:00 Europe/Paris)");
   }
 
-  private noteRealDebridPackageFairUseFailure(packageId: string, now = nowMs(), forceSustained = false): boolean {
+  private getRealDebridLockedFileLimit(packageId: string): number {
+    return this.realDebridLockedPackages.has(packageId) || isRealDebridSustainedFairUse() ? 1 : REAL_DEBRID_LOCKED_FILES_PER_PACKAGE;
+  }
+
+  private labelRealDebridLockedPackage(packageId: string, label: string): void {
+    for (const itemId of this.session.packages[packageId]?.itemIds || []) {
+      const item = this.session.items[itemId];
+      if (!item || item.status !== "queued" || this.activeTasks.has(itemId)) continue;
+      if (item.fullStatus === label || (item.fullStatus !== "Wartet" && !REAL_DEBRID_LOCKED_PACKAGE_LABEL.test(item.fullStatus || ""))) continue;
+      item.fullStatus = label;
+      item.updatedAt = nowMs();
+      this.markItemDirty(itemId, packageId);
+    }
+  }
+
+  private clearRealDebridPackageLock(packageId: string): void {
+    if (this.realDebridLockedPackages.has(packageId)) this.labelRealDebridLockedPackage(packageId, "Wartet");
+    this.realDebridPackageFairUseStreak.delete(packageId);
+    this.realDebridPackageDeferUntil.delete(packageId);
+    this.realDebridLockedPackages.delete(packageId);
+  }
+
+  private isRealDebridProbeLimitReached(packageId: string, now: number): boolean {
+    const lockedBefore = this.realDebridLockedPackages.has(packageId);
+    if (!lockedBefore && !isRealDebridFairUseProbing(now)) return false;
+    const remaining = Math.max(1, this.getRealDebridLockedFileLimit(packageId) - (this.realDebridPackageFairUseStreak.get(packageId) || 0));
+    let probing = 0;
+    for (const task of this.activeTasks.values()) {
+      if (this.session.items[task.itemId]?.status !== "validating") continue;
+      if (task.packageId !== packageId && !(lockedBefore && this.realDebridLockedPackages.has(task.packageId))) continue;
+      probing += 1;
+      if (probing >= remaining) return true;
+    }
+    return false;
+  }
+
+  private noteRealDebridItemFairUseLock(itemId: string): void {
+    this.realDebridFairUseLocksByItem.set(itemId, (this.realDebridFairUseLocksByItem.get(itemId) || 0) + 1);
+  }
+
+  private noteRealDebridPackageFairUseFailure(packageId: string, now = nowMs()): boolean {
     const streak = (this.realDebridPackageFairUseStreak.get(packageId) || 0) + 1;
     this.realDebridPackageFairUseStreak.set(packageId, streak);
-    if ((forceSustained || isRealDebridSustainedFairUse()) && streak >= 3) {
+    if (streak >= this.getRealDebridLockedFileLimit(packageId)) {
       const deferMs = Math.min(10 * 60_000, msUntilNextRealDebridDailyReset(now));
       this.realDebridPackageDeferUntil.set(packageId, now + deferMs);
+      this.realDebridLockedPackages.add(packageId);
+      const resetClock = new Date(now + msUntilNextRealDebridDailyReset(now)).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+      this.labelRealDebridLockedPackage(packageId, `Real-Debrid: Datei derzeit nicht freigegeben (Fair Use), Tagesreset um ${resetClock}`);
       this.realDebridPackageFairUseStreak.delete(packageId);
       const pkg = this.session.packages[packageId];
-      logger.info(`Real-Debrid Fair-Use-Probe: Paket ${pkg?.name || packageId} nach ${streak} gesperrten Dateien für ${Math.max(1, Math.round(deferMs / 60_000))} min zurückgestellt, prüfe nächste Pakete`);
+      logger.info(`Real-Debrid Fair-Use-Probe: Paket ${pkg?.name || packageId} nach ${streak} gesperrten Datei(en) für ${Math.max(1, Math.round(deferMs / 60_000))} min zurückgestellt, prüfe nächste Pakete`);
       return true;
     }
     return false;
@@ -4217,6 +4289,7 @@ export class DownloadManager extends EventEmitter {
       }
       this.retryAfterByItem.delete(itemId);
       this.sourceAvailabilityRecheckAt.delete(itemId);
+      this.sourcePageMissingByItem.delete(itemId);
       this.retryStateByItem.delete(itemId);
       this.dropItemContribution(itemId);
       if (!hasActiveTask) {
@@ -4262,6 +4335,7 @@ export class DownloadManager extends EventEmitter {
     }
     this.retryAfterByItem.delete(itemId);
     this.sourceAvailabilityRecheckAt.delete(itemId);
+    this.sourcePageMissingByItem.delete(itemId);
     this.retryStateByItem.delete(itemId);
     this.dropItemContribution(itemId);
     if (!hasActiveTask) {
@@ -4436,6 +4510,7 @@ export class DownloadManager extends EventEmitter {
     }
     this.retryAfterByItem.clear();
     this.sourceAvailabilityRecheckAt.clear();
+    this.sourcePageMissingByItem.clear();
     this.providerStartReservations.clear();
     this.pacedStartReservationByItem.clear();
     this.retryStateByItem.clear();
@@ -4679,6 +4754,7 @@ export class DownloadManager extends EventEmitter {
 
         this.retryAfterByItem.delete(itemId);
         this.sourceAvailabilityRecheckAt.delete(itemId);
+        this.sourcePageMissingByItem.delete(itemId);
         this.retryStateByItem.delete(itemId);
       }
 
@@ -5156,9 +5232,16 @@ export class DownloadManager extends EventEmitter {
     try {
       const checkSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
       if (isRapidgatorSourceLink(item.url)) {
-        const result = await checkRapidgatorOnline(item.url, checkSignal);
-        if (result) item.onlineCheckedAt = checkedAt;
-        return result && !result.online ? "hoster" : null;
+        let pageMissing = false;
+        const result = await checkRapidgatorOnline(item.url, checkSignal, () => { pageMissing = true; });
+        if (result) {
+          item.onlineCheckedAt = checkedAt;
+          this.sourcePageMissingByItem.delete(item.id);
+          return result.online ? null : "hoster";
+        }
+        return pageMissing && isRealDebridUnavailableFileError(errorText) && this.confirmMissingSourcePage(item.id, checkedAt)
+          ? "hoster"
+          : null;
       }
       if (isDdownloadLink(item.url)) {
         const result = await checkDdownloadOnline(item.url, checkSignal);
@@ -5176,6 +5259,14 @@ export class DownloadManager extends EventEmitter {
       logger.warn(`Quelllink-Nachprüfung fehlgeschlagen: item=${item.fileName || item.id}, error=${compactErrorText(error)}`);
       return null;
     }
+  }
+
+  private confirmMissingSourcePage(itemId: string, now: number): boolean {
+    const entry = this.sourcePageMissingByItem.get(itemId) || { firstAt: now, confirmations: 0 };
+    entry.confirmations += 1;
+    this.sourcePageMissingByItem.set(itemId, entry);
+    return entry.confirmations >= SOURCE_PAGE_MISSING_MIN_CONFIRMATIONS
+      && now - entry.firstAt >= SOURCE_PAGE_MISSING_MIN_DURATION_MS;
   }
 
   private markItemOfflineAndSkipRelated(
@@ -5199,6 +5290,7 @@ export class DownloadManager extends EventEmitter {
     this.retryAfterByItem.delete(item.id);
     this.retryStateByItem.delete(item.id);
     this.sourceAvailabilityRecheckAt.delete(item.id);
+    this.sourcePageMissingByItem.delete(item.id);
     if (this.runItemIds.has(item.id)) this.recordRunOutcome(item.id, "failed");
 
     const packageItems = pkg.itemIds
@@ -5227,6 +5319,7 @@ export class DownloadManager extends EventEmitter {
       this.retryAfterByItem.delete(related.id);
       this.retryStateByItem.delete(related.id);
       this.sourceAvailabilityRecheckAt.delete(related.id);
+      this.sourcePageMissingByItem.delete(related.id);
       if (!relatedActive) {
         this.releaseTargetPath(related.id);
       }
@@ -8385,6 +8478,7 @@ export class DownloadManager extends EventEmitter {
       this.runItemIds.delete(itemId);
       this.retryAfterByItem.delete(itemId);
       this.sourceAvailabilityRecheckAt.delete(itemId);
+      this.sourcePageMissingByItem.delete(itemId);
       this.retryStateByItem.delete(itemId);
 
       item.status = "queued";
@@ -8474,6 +8568,7 @@ export class DownloadManager extends EventEmitter {
       this.runOutcomes.delete(itemId);
       this.retryAfterByItem.delete(itemId);
       this.sourceAvailabilityRecheckAt.delete(itemId);
+      this.sourcePageMissingByItem.delete(itemId);
       this.retryStateByItem.delete(itemId);
 
       item.status = "queued";
@@ -8580,6 +8675,7 @@ export class DownloadManager extends EventEmitter {
       item.updatedAt = nowMs();
       this.retryAfterByItem.delete(itemId);
       this.sourceAvailabilityRecheckAt.delete(itemId);
+      this.sourcePageMissingByItem.delete(itemId);
       this.retryStateByItem.delete(itemId);
       this.releaseTargetPath(itemId);
       this.recordRunOutcome(itemId, "cancelled");
@@ -8684,7 +8780,9 @@ export class DownloadManager extends EventEmitter {
     this.cachedDirectLinkByItem.clear();
     this.realDebridPackageFairUseStreak.clear();
     this.realDebridPackageDeferUntil.clear();
+    this.realDebridLockedPackages.clear();
     this.realDebridRecoveryAttemptsByItem.clear();
+    this.realDebridFairUseLocksByItem.clear();
     resetRealDebridFairUseRuntimeState();
     this.itemContributedBytes.clear();
     this.reservedTargetPaths.clear();
@@ -8803,7 +8901,9 @@ export class DownloadManager extends EventEmitter {
     this.cachedDirectLinkByItem.clear();
     this.realDebridPackageFairUseStreak.clear();
     this.realDebridPackageDeferUntil.clear();
+    this.realDebridLockedPackages.clear();
     this.realDebridRecoveryAttemptsByItem.clear();
+    this.realDebridFairUseLocksByItem.clear();
     resetRealDebridFairUseRuntimeState();
     this.itemContributedBytes.clear();
     this.reservedTargetPaths.clear();
@@ -9023,7 +9123,9 @@ export class DownloadManager extends EventEmitter {
     this.cachedDirectLinkByItem.clear();
     this.realDebridPackageFairUseStreak.clear();
     this.realDebridPackageDeferUntil.clear();
+    this.realDebridLockedPackages.clear();
     this.realDebridRecoveryAttemptsByItem.clear();
+    this.realDebridFairUseLocksByItem.clear();
     this.lastGlobalProgressBytes = this.session.totalDownloadedBytes;
     this.lastGlobalProgressAt = nowMs();
     this.speedEvents = [];
@@ -9087,6 +9189,7 @@ export class DownloadManager extends EventEmitter {
 
   public prepareForShutdown(): void {
     this.healthShuttingDown = true;
+    this.shutdownPrepared = true;
     logger.info(`Shutdown-Vorbereitung gestartet: active=${this.activeTasks.size}, running=${this.session.running}, paused=${this.session.paused}`);
     this.updateStatisticsActivity(nowMs());
     this.rotationListenerActive = false;
@@ -11228,6 +11331,9 @@ export class DownloadManager extends EventEmitter {
   private lastDiskReserveProbeAt = 0;
   private lastDiskReserveTight = false;
   private diskReserveProbeInFlight = false;
+  private downloadDiskHoldSince = 0;
+  private downloadDiskHoldLogged = false;
+  private lastDownloadDiskHoldLogAt = 0;
 
   private isDownloadDiskPressureActive(now = nowMs()): boolean {
     return this.lastDiskReserveTight || now < this.downloadDiskTightUntil || now < this.downloadDiskBlockedUntil;
@@ -11406,8 +11512,11 @@ export class DownloadManager extends EventEmitter {
   }
 
   private probeDownloadDiskHeadroom(now = nowMs()): void {
-    const reserveGb = Number(this.settings.downloadDiskReserveGb || 0);
-    if (!(reserveGb > 0) || !this.settings.outputDir) {
+    const reserveGb = Math.max(0, Number(this.settings.downloadDiskReserveGb) || 0);
+    if (reserveGb === 0) {
+      this.lastDiskReserveTight = false;
+    }
+    if (!this.settings.outputDir || (reserveGb === 0 && now >= this.downloadDiskTightUntil)) {
       this.lastDiskReserveTight = false;
       return;
     }
@@ -11419,13 +11528,24 @@ export class DownloadManager extends EventEmitter {
     const reserveBytes = reserveGb * 1024 * 1024 * 1024;
     const tightThresholdBytes = reserveBytes + 25 * 1024 * 1024 * 1024;
     const resumeThresholdBytes = reserveBytes + 2 * 1024 * 1024 * 1024;
+    const tightUntilAtProbe = this.downloadDiskTightUntil;
+    const volumeKey = path.parse(path.resolve(this.settings.outputDir)).root.toLowerCase();
     void fs.promises.statfs(this.settings.outputDir)
       .then((info) => {
         const freeBytes = Number(info.bavail) * Number(info.bsize);
         if (!Number.isFinite(freeBytes)) {
           return;
         }
-        this.lastDiskReserveTight = freeBytes <= tightThresholdBytes;
+        this.lastDiskReserveTight = reserveGb > 0 && freeBytes <= tightThresholdBytes;
+        const unreservedBytes = freeBytes - (this.diskReservations.getReservedBytesByVolume().get(volumeKey) || 0);
+        if (unreservedBytes > tightThresholdBytes
+          && this.downloadDiskTightUntil > nowMs()
+          && this.downloadDiskTightUntil === tightUntilAtProbe) {
+          this.downloadDiskTightUntil = 0;
+          this.downloadDiskBlockedUntil = 0;
+          logger.info(`Festplatte wieder frei: ${(freeBytes / 1024 ** 3).toFixed(1)} GB, neue Downloads freigegeben`);
+          this.notifyScheduler();
+        }
         if (freeBytes >= resumeThresholdBytes && this.downloadDiskBlockedUntil > nowMs()) {
           this.downloadDiskBlockedUntil = 0;
         }
@@ -11440,6 +11560,14 @@ export class DownloadManager extends EventEmitter {
   private registerDownloadDiskCapacityBlock(error: DiskCapacityError, item: DownloadItem, pkg: PackageEntry, active: ActiveTask): void {
     const now = nowMs();
     const blockUntil = Math.min(error.event.retryAt, now + 10_000);
+    if (this.downloadDiskHoldSince === 0) {
+      this.downloadDiskHoldSince = now;
+      if (now - this.lastDownloadDiskHoldLogAt >= 60_000) {
+        this.lastDownloadDiskHoldLogAt = now;
+        this.downloadDiskHoldLogged = true;
+        logger.warn(`Festplatte knapp: Reserve ${(error.event.safetyBytes / 1024 ** 3).toFixed(1)} GB, es fehlen mindestens ${(error.event.deficitBytes / 1024 ** 3).toFixed(1)} GB, neue Downloads warten auf Speicherplatz`);
+      }
+    }
     this.downloadDiskBlockedUntil = Math.max(this.downloadDiskBlockedUntil, blockUntil);
     this.downloadDiskTightUntil = Math.max(this.downloadDiskTightUntil, now + 5 * 60_000);
     this.diskWaitEvents = [{
@@ -11449,6 +11577,34 @@ export class DownloadManager extends EventEmitter {
       packageId: pkg.id
     }];
     this.queueRetry(item, active, Math.max(1000, blockUntil - now), "Warte auf Festplatte");
+  }
+
+  private noteDownloadDiskAdmitted(now = nowMs()): void {
+    if (this.downloadDiskHoldSince === 0) {
+      return;
+    }
+    if (this.downloadDiskHoldLogged) {
+      logger.info(`Downloads laufen weiter nach ${Math.round((now - this.downloadDiskHoldSince) / 1000)} s Wartezeit auf Speicherplatz`);
+    }
+    this.downloadDiskHoldSince = 0;
+    this.downloadDiskHoldLogged = false;
+  }
+
+  private async refreshDownloadDiskLeases(): Promise<void> {
+    await Promise.all([...this.activeTasks.keys()].map(async (itemId) => {
+      const lease = this.diskLeasesByOwner.get(itemId);
+      const item = this.session.items[itemId];
+      if (!lease || lease.released || !item || !item.totalBytes || item.status !== "downloading") {
+        return;
+      }
+      try {
+        await lease.update({ requiredBytes: item.totalBytes, alreadyPresentBytes: item.downloadedBytes || 0 });
+      } catch (error) {
+        if (!(error instanceof DiskCapacityError)) {
+          logger.warn(`Speicherreservierung nicht aktualisiert: ${compactErrorText(error)}`);
+        }
+      }
+    }));
   }
 
   private retryDiskWaitingPackages(now = nowMs(), immediate = false): void {
@@ -11542,6 +11698,11 @@ export class DownloadManager extends EventEmitter {
           logger.info(`Entpacken via Start ausgelöst: pkg=${pkg.name}`);
           this.trackPackagePostProcessResult(packageId);
           void this.runPackagePostProcessing(packageId).catch((err) => logger.warn(`runPackagePostProcessing Fehler (triggerPending): ${compactErrorText(err)}`));
+        } else if (this.interruptedDeferredPackages.has(packageId) && this.shouldRecoverDeferredPostProcessingOnStartup(pkg, items)) {
+          logger.info(`Unterbrochene Nachbearbeitung wird fortgesetzt: pkg=${pkg.name}`);
+          void this.runDeferredPostExtraction(packageId, pkg, success, failed, true, 0).catch((err) =>
+            logger.warn(`runDeferredPostExtraction Fehler (triggerPending): ${compactErrorText(err)}`)
+          );
         }
         continue;
       }
@@ -11727,9 +11888,13 @@ export class DownloadManager extends EventEmitter {
     }
     this.historyRecordedPackages.delete(packageId);
     this.abortPackagePostProcessing(packageId, "package_removed");
+    this.latestDeferredRunByPackage.delete(packageId);
+    this.clearRealDebridPackageLock(packageId);
+    this.interruptedDeferredPackages.delete(packageId);
     for (const itemId of itemIds) {
       this.retryAfterByItem.delete(itemId);
       this.sourceAvailabilityRecheckAt.delete(itemId);
+      this.sourcePageMissingByItem.delete(itemId);
       this.retryStateByItem.delete(itemId);
       this.releaseTargetPath(itemId);
       this.dropItemContribution(itemId);
@@ -12402,6 +12567,8 @@ export class DownloadManager extends EventEmitter {
     }
     this.scheduleRunning = true;
     const myGeneration = this.schedulerGeneration;
+    this.downloadDiskHoldSince = 0;
+    this.downloadDiskHoldLogged = false;
     logger.info(`Scheduler gestartet (gen=${myGeneration})`);
     try {
       while (this.session.running && this.schedulerGeneration === myGeneration) {
@@ -12420,6 +12587,7 @@ export class DownloadManager extends EventEmitter {
         if (now - this.lastDiskWaitPackageCheckAt >= 2000) {
           this.lastDiskWaitPackageCheckAt = now;
           this.retryDiskWaitingPackages(now);
+          void this.refreshDownloadDiskLeases();
         }
         this.probeDownloadDiskHeadroom(now);
 
@@ -12772,34 +12940,16 @@ export class DownloadManager extends EventEmitter {
     let hasActiveStartedWork = false;
     const candidates: Array<PackageFocusCandidate<{ packageId: string; itemId: string }>> = [];
 
-    for (let orderIndex = 0; orderIndex < this.session.packageOrder.length; orderIndex += 1) {
-      const packageId = this.session.packageOrder[orderIndex];
-      const pkg = this.session.packages[packageId];
-      if (!pkg || pkg.cancelled || !pkg.enabled) continue;
-      if (this.runPackageIds.size > 0 && !this.runPackageIds.has(packageId)) continue;
-
-      const progress = this.getPackageProgressInfo(pkg);
-      if (!progress.hasPendingOrActive) {
-        continue;
-      }
-      const pkgFairUseDeferUntil = this.realDebridPackageDeferUntil.get(packageId) || 0;
-      if (pkgFairUseDeferUntil > now) {
-        noteWakeAt(pkgFairUseDeferUntil);
-        continue;
-      }
-      if (pkgFairUseDeferUntil > 0) {
-        this.realDebridPackageDeferUntil.delete(packageId);
-      }
-      if ((progress.hasProgress || progress.activeCount > 0) && progress.hasActiveWork) {
-        hasActiveStartedWork = true;
-      }
-
-      const priorityRank = pkg.priority === "high" ? 2 : pkg.priority === "low" ? 0 : 1;
+    const findEligibleItemId = (pkg: PackageEntry): string => {
+      let eligibleItemId = "";
+      let eligibleLocks = Number.POSITIVE_INFINITY;
       for (const itemId of pkg.itemIds) {
         const item = this.session.items[itemId];
         if (!item) continue;
         if (item.status !== "queued" && item.status !== "reconnect_wait") continue;
         if (this.activeTasks.has(itemId)) continue;
+        const fairUseLocks = this.realDebridFairUseLocksByItem.get(itemId) || 0;
+        if (fairUseLocks >= eligibleLocks) continue;
         const retryAfter = this.retryAfterByItem.get(itemId) || 0;
         if (retryAfter > now) {
           noteWakeAt(retryAfter);
@@ -12813,16 +12963,60 @@ export class DownloadManager extends EventEmitter {
         if (this.delayPacedStartForItem(item, now)) continue;
         if (this.shouldDelayStartForItem(item)) continue;
 
+        eligibleItemId = itemId;
+        eligibleLocks = fairUseLocks;
+        if (eligibleLocks === 0) break;
+      }
+      return eligibleItemId;
+    };
+    const setAsidePackages: Array<{ packageId: string; until: number }> = [];
+
+    for (let orderIndex = 0; orderIndex < this.session.packageOrder.length; orderIndex += 1) {
+      const packageId = this.session.packageOrder[orderIndex];
+      const pkg = this.session.packages[packageId];
+      if (!pkg || pkg.cancelled || !pkg.enabled) continue;
+      if (this.runPackageIds.size > 0 && !this.runPackageIds.has(packageId)) continue;
+
+      const progress = this.getPackageProgressInfo(pkg);
+      if (!progress.hasPendingOrActive) {
+        continue;
+      }
+      const pkgFairUseDeferUntil = this.realDebridPackageDeferUntil.get(packageId) || 0;
+      if (pkgFairUseDeferUntil > now) {
+        noteWakeAt(pkgFairUseDeferUntil);
+        setAsidePackages.push({ packageId, until: pkgFairUseDeferUntil });
+        continue;
+      }
+      if (pkgFairUseDeferUntil > 0) {
+        this.realDebridPackageDeferUntil.delete(packageId);
+      }
+      if ((progress.hasProgress || progress.activeCount > 0) && progress.hasActiveWork) {
+        hasActiveStartedWork = true;
+      }
+      if (this.isRealDebridProbeLimitReached(packageId, now)) continue;
+
+      const priorityRank = pkg.priority === "high" ? 2 : pkg.priority === "low" ? 0 : 1;
+      const eligibleItemId = findEligibleItemId(pkg);
+      if (eligibleItemId) {
         candidates.push({
           packageId,
-          item: { packageId, itemId },
+          item: { packageId, itemId: eligibleItemId },
           priorityRank,
           hasProgress: progress.hasProgress,
           completionRatio: progress.completionRatio,
           activeCount: progress.activeCount,
           orderIndex
         });
-        break;
+      }
+    }
+
+    if (candidates.length === 0 && !diskPressure && ![...this.activeTasks.values()].some((task) => this.session.items[task.itemId]?.status === "validating")) {
+      setAsidePackages.sort((a, b) => a.until - b.until);
+      for (const { packageId } of setAsidePackages) {
+        const itemId = findEligibleItemId(this.session.packages[packageId]);
+        if (!itemId) continue;
+        this.retryAfterByItem.delete(itemId);
+        return { packageId, itemId };
       }
     }
 
@@ -12836,9 +13030,15 @@ export class DownloadManager extends EventEmitter {
           maxActivePackages: 1,
           activePackageIds
         });
-      } else {
+      } else if (diskPressure) {
         noteWakeAt(now + 2000);
         return null;
+      } else {
+        chosenCandidate = chooseFocusedPackageCandidate(candidates, {
+          spread: false,
+          maxActivePackages: 1,
+          activePackageIds
+        });
       }
     } else if (diskPressure) {
       const startedCandidates = candidates.filter((candidate) => candidate.hasProgress || candidate.activeCount > 0);
@@ -13225,6 +13425,7 @@ export class DownloadManager extends EventEmitter {
             });
             this.diskLeasesByOwner.get(item.id)?.release();
             this.diskLeasesByOwner.set(item.id, preLease);
+            this.noteDownloadDiskAdmitted();
           } catch (error) {
             if (error instanceof DiskCapacityError) {
               this.registerDownloadDiskCapacityBlock(error, item, pkg, active);
@@ -13295,7 +13496,7 @@ export class DownloadManager extends EventEmitter {
             if (offlineConfirmation) {
               throw new Error(`source_link_offline:${offlineConfirmation}:${errText}`);
             }
-            if (isProviderUnrestrictFailure(errText) && !isHosterUnavailableError(errText) && !parseRealDebridFileCooldownRetry(errText)) {
+            if (this.countsAsProviderFailure(errText) && !isHosterUnavailableError(errText) && !parseRealDebridFileCooldownRetry(errText)) {
               this.recordProviderFailure(cooldownProvider);
               const backoffKind = classifyProviderUnrestrictBackoff(errText);
               if (backoffKind) {
@@ -13327,12 +13528,14 @@ export class DownloadManager extends EventEmitter {
           this.recordProviderSuccess(this.getProviderFailureKeyForItem(item, unrestricted.provider));
         }
         if (unrestricted.provider === "realdebrid") {
-          this.realDebridPackageFairUseStreak.delete(item.packageId);
-          this.realDebridPackageDeferUntil.delete(item.packageId);
+          this.clearRealDebridPackageLock(item.packageId);
           this.realDebridRecoveryAttemptsByItem.delete(item.id);
+          this.realDebridFairUseLocksByItem.delete(item.id);
+          this.sourcePageMissingByItem.delete(item.id);
           if (unrestricted.unlockedFromFairUse) {
             this.realDebridPackageFairUseStreak.clear();
             this.realDebridPackageDeferUntil.clear();
+            this.realDebridLockedPackages.clear();
             this.realDebridRecoveryAttemptsByItem.clear();
             this.hadRealDebridFairUseOrCooldown = false;
             this.releaseRealDebridCooldownParks("Real-Debrid Fair-Use-Aufhebung");
@@ -13390,6 +13593,7 @@ export class DownloadManager extends EventEmitter {
           });
           this.diskLeasesByOwner.get(item.id)?.release();
           this.diskLeasesByOwner.set(item.id, diskLease);
+          this.noteDownloadDiskAdmitted();
         } catch (error) {
           if (error instanceof DiskCapacityError) {
             this.releaseTargetPath(item.id);
@@ -14094,6 +14298,7 @@ export class DownloadManager extends EventEmitter {
           if (realDebridFilePark) {
             const parkNow = nowMs();
             this.hadRealDebridFairUseOrCooldown = true;
+            this.noteRealDebridItemFairUseLock(item.id);
             this.noteRealDebridPackageFairUseFailure(item.packageId, parkNow);
             const effectiveDelayMs = Math.min(realDebridFilePark.delayMs, msUntilNextRealDebridDailyReset(parkNow));
             const detail = realDebridFilePark.detail || "Real-Debrid: Datei derzeit nicht freigegeben";
@@ -14246,7 +14451,7 @@ export class DownloadManager extends EventEmitter {
             item.retries += 1;
             const failureProvider = this.getProviderFailureKeyForItem(item);
             const isDebridLinkError = /debrid-link|debrid_link/i.test(errorText) || failureProvider === "debridlink";
-            if (!isDebridLinkError) {
+            if (!isDebridLinkError && this.countsAsProviderFailure(errorText)) {
               this.recordProviderFailure(failureProvider);
               if (isProviderBusyUnrestrictError(errorText) || isTemporaryUnrestrictError(errorText)) {
                 const busyCooldownMs = isTemporaryUnrestrictError(errorText)
@@ -14648,6 +14853,7 @@ export class DownloadManager extends EventEmitter {
           await sleep(retryDelayWithJitter(attempt, 200));
           continue;
         }
+        this.dropCachedDirectLinkAfterFailedAttempts(item);
         throw error;
       } finally {
         if (skipTlsVerify) releaseTlsSkip();
@@ -14744,6 +14950,7 @@ export class DownloadManager extends EventEmitter {
           await sleep(retryDelayWithJitter(attempt, 250));
           continue;
         }
+        this.dropCachedDirectLinkAfterFailedAttempts(item);
         if (this.settings.autoReconnect && [429, 503].includes(response.status)) {
           this.requestReconnect(`HTTP ${response.status}`);
           logAttemptEvent("WARN", "Reconnect angefordert wegen HTTP-Status", {
@@ -16135,6 +16342,7 @@ export class DownloadManager extends EventEmitter {
   }
 
   private tryFinalizePackageResult(packageId: string): PackageResult | null {
+    if (this.shutdownPrepared || this.interruptedDeferredPackages.has(packageId)) return null;
     const pkg = this.session.packages[packageId];
     if (!pkg) {
       return null;
@@ -18165,13 +18373,25 @@ export class DownloadManager extends EventEmitter {
     } else {
       this.setPackagePostProcessLabel(packageId, pkg, nextLabel);
     }
+    this.interruptedDeferredPackages.delete(packageId);
+    const deferredRun = Symbol(packageId);
+    this.latestDeferredRunByPackage.set(packageId, deferredRun);
+    let interrupted = false;
     const task = this.executeDeferredPostExtraction(packageId, pkg, success, failed, alreadyMarkedExtracted, extractedCount)
+      .then((finished) => { interrupted = finished === false; })
       .finally(() => {
         this.finalizeActiveArchiveOperations(pkg);
         const tasks = this.packageDeferredPostProcessTasks.get(packageId);
         tasks?.delete(task);
         if (tasks?.size === 0) {
           this.packageDeferredPostProcessTasks.delete(packageId);
+        }
+        if (interrupted && this.session.packages[packageId] !== pkg) return;
+        if (interrupted && this.latestDeferredRunByPackage.get(packageId) === deferredRun) {
+          this.interruptedDeferredPackages.add(packageId);
+          pkg.terminalAt = undefined;
+          pkg.postProcessCompletedAt = undefined;
+          return;
         }
         this.tryFinalizePackageResult(packageId);
         this.applyPackageDoneCleanup(packageId);
@@ -18198,7 +18418,7 @@ export class DownloadManager extends EventEmitter {
     failed: number,
     alreadyMarkedExtracted: boolean,
     extractedCount: number
-  ): Promise<void> {
+  ): Promise<boolean> {
     const replacedController = this.packageDeferredPostProcessAbortControllers.get(packageId);
     if (replacedController && !replacedController.signal.aborted) {
       replacedController.abort("deferred_replaced");
@@ -18519,9 +18739,13 @@ export class DownloadManager extends EventEmitter {
 
       throwIfAborted();
       this.setPackagePostProcessLabel(packageId, pkg, undefined, true);
-
+      return true;
     } catch (error) {
       const reason = compactErrorText(error);
+      if (deferredController.signal.aborted && deferredController.signal.reason !== "deferred_replaced") {
+        logger.info(`Deferred Post-Extraction unterbrochen, Paket bleibt in der Liste: pkg=${pkg.name}, reason=${reason}`);
+        return false;
+      }
       if (isExpectedAbort(error)) {
         logger.info(`Deferred Post-Extraction abgebrochen: pkg=${pkg.name}, reason=${reason}`);
       } else {
@@ -18530,6 +18754,7 @@ export class DownloadManager extends EventEmitter {
         }
         logger.warn(`Deferred Post-Extraction Fehler: pkg=${pkg.name}, reason=${reason}`);
       }
+      return true;
     } finally {
       if (this.packageDeferredPostProcessAbortControllers.get(packageId) === deferredController) {
         this.packageDeferredPostProcessAbortControllers.delete(packageId);
@@ -18541,6 +18766,7 @@ export class DownloadManager extends EventEmitter {
   }
 
   private applyPackageDoneCleanup(packageId: string): void {
+    if (this.shutdownPrepared || this.interruptedDeferredPackages.has(packageId)) return;
     const policy = this.settings.completedCleanupPolicy;
     if (policy !== "package_done" && policy !== "immediate") {
       return;

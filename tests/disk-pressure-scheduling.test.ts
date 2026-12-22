@@ -1,11 +1,14 @@
+import { once } from "node:events";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DownloadManager } from "../src/main/download-manager";
 import { defaultSettings } from "../src/main/constants";
 import { createStoragePaths, emptySession } from "../src/main/storage";
-import { DiskCapacityError } from "../src/main/disk-space";
+import { DiskCapacityError, DiskReservationCoordinator } from "../src/main/disk-space";
+import { logger } from "../src/main/logger";
 import type { DownloadItem, PackageEntry } from "../src/shared/types";
 
 const roots: string[] = [];
@@ -205,4 +208,322 @@ describe("disk pressure download scheduling", () => {
 
     expect(internal.findNextQueuedItem()).toEqual({ packageId: "pkgOther", itemId: "o1" });
   });
+
+  describe("release after a capacity error", () => {
+    const gib = 1024 ** 3;
+    const volumeKey = path.parse(os.tmpdir()).root.toLowerCase();
+    const freeSpace = (gigabytes: number) => ({ bavail: gigabytes * 1024, bsize: 1024 * 1024 }) as unknown as fs.StatsFs;
+
+    function setupBacklogAfterCapacityError() {
+      const context = setup([
+        { id: "pkgStarted", items: [{ id: "s1", status: "queued" }] },
+        { id: "pkgNew", items: [{ id: "n1", status: "queued" }] }
+      ]);
+      const { internal, session } = context;
+      internal.session.running = true;
+      vi.spyOn(internal, "isPostProcessBackpressureActive").mockReturnValue(true);
+      vi.spyOn(internal, "queueRetry").mockImplementation(() => undefined);
+      const error = new DiskCapacityError({
+        phase: "download",
+        ownerId: "s1",
+        volumeKey,
+        requiredBytes: 1024,
+        availableBytes: 0,
+        deficitBytes: 1024,
+        safetyBytes: 50 * gib,
+        retryAt: Date.now() + 10_000
+      });
+      const block = () => internal.registerDownloadDiskCapacityBlock(error, session.items.s1, session.packages.pkgStarted, {});
+      const probe = async () => {
+        internal.lastDiskReserveProbeAt = 0;
+        internal.probeDownloadDiskHeadroom();
+        await vi.waitFor(() => expect(internal.diskReserveProbeInFlight).toBe(false));
+      };
+      block();
+      return { ...context, block, probe };
+    }
+
+    it("starts new packages as soon as enough space is free again", async () => {
+      const { internal, probe } = setupBacklogAfterCapacityError();
+      expect(internal.findNextQueuedItem()).toBeNull();
+      vi.spyOn(fs.promises, "statfs").mockResolvedValue(freeSpace(97));
+      await probe();
+      expect(internal.findNextQueuedItem()).not.toBeNull();
+    });
+
+    it("also releases the hold when the configured reserve is zero", async () => {
+      const { internal, probe } = setupBacklogAfterCapacityError();
+      internal.settings.downloadDiskReserveGb = 0;
+      vi.spyOn(fs.promises, "statfs").mockResolvedValue(freeSpace(97));
+      await probe();
+      expect(internal.findNextQueuedItem()).not.toBeNull();
+    });
+
+    it("never reports tight space without a configured reserve", async () => {
+      const { internal, probe } = setupBacklogAfterCapacityError();
+      internal.settings.downloadDiskReserveGb = 0;
+      vi.spyOn(fs.promises, "statfs").mockResolvedValue(freeSpace(10));
+      await probe();
+      expect(internal.lastDiskReserveTight).toBe(false);
+      expect(internal.findNextQueuedItem()).toBeNull();
+    });
+
+    it("keeps holding new packages while space is still tight", async () => {
+      const { internal, probe } = setupBacklogAfterCapacityError();
+      vi.spyOn(fs.promises, "statfs").mockResolvedValue(freeSpace(70));
+      await probe();
+      expect(internal.findNextQueuedItem()).toBeNull();
+    });
+
+    it("counts space already reserved by running work", async () => {
+      const { internal, probe } = setupBacklogAfterCapacityError();
+      vi.spyOn(internal.diskReservations, "getReservedBytesByVolume").mockReturnValue(new Map([[volumeKey, 30 * gib]]));
+      vi.spyOn(fs.promises, "statfs").mockResolvedValue(freeSpace(97));
+      await probe();
+      expect(internal.findNextQueuedItem()).toBeNull();
+    });
+
+    it("does not let an older measurement lift a newer capacity error", async () => {
+      const { internal, block } = setupBacklogAfterCapacityError();
+      let answer: (value: fs.StatsFs) => void = () => undefined;
+      vi.spyOn(fs.promises, "statfs").mockReturnValue(new Promise<fs.StatsFs>((resolve) => { answer = resolve; }));
+      internal.lastDiskReserveProbeAt = 0;
+      internal.probeDownloadDiskHeadroom();
+      vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1000);
+      block();
+      answer(freeSpace(97));
+      await vi.waitFor(() => expect(internal.diskReserveProbeInFlight).toBe(false));
+      expect(internal.findNextQueuedItem()).toBeNull();
+    });
+  });
+});
+
+describe("disk space accounting of running downloads", () => {
+  it("stops reserving bytes a running download has already written", async () => {
+    const gb = 1024 ** 3;
+    const { internal, session } = setup([
+      { id: "pkgA", items: [{ id: "a1", status: "downloading" }, { id: "a2", status: "queued" }] }
+    ]);
+    let freeBytes = 52 * gb;
+    const coordinator = new DiskReservationCoordinator({
+      statVolume: async (targetPath) => ({ path: targetPath, volumeKey: "c:\\", freeBytes, totalBytes: 480 * gb })
+    });
+    internal.diskReservations = coordinator;
+    const item = internal.session.items.a1;
+    item.status = "downloading";
+    item.totalBytes = gb;
+    item.downloadedBytes = 0;
+    internal.activeTasks.set("a1", { itemId: "a1", packageId: "pkgA", abortController: new AbortController() });
+    internal.diskLeasesByOwner.set("a1", await coordinator.reserve({
+      phase: "download",
+      ownerId: "a1",
+      targetPath: "C:\\x",
+      requiredBytes: gb,
+      headroomBytes: 50 * gb
+    }));
+
+    item.downloadedBytes = Math.floor(gb * 0.9);
+    freeBytes -= item.downloadedBytes;
+    await internal.refreshDownloadDiskLeases();
+
+    expect(coordinator.getReservedBytesByVolume().get("c:\\")).toBe(gb - item.downloadedBytes);
+    await expect(coordinator.reserve({
+      phase: "download",
+      ownerId: "a2",
+      targetPath: "C:\\x",
+      requiredBytes: gb,
+      headroomBytes: 50 * gb
+    })).resolves.toBeTruthy();
+    internal.activeTasks.clear();
+  });
+
+  it("keeps the reservation when a restarted download no longer fits", async () => {
+    const gb = 1024 ** 3;
+    const { internal } = setup([{ id: "pkgA", items: [{ id: "a1", status: "downloading" }] }]);
+    let freeBytes = 60 * gb;
+    const coordinator = new DiskReservationCoordinator({
+      statVolume: async (targetPath) => ({ path: targetPath, volumeKey: "c:\\", freeBytes, totalBytes: 480 * gb })
+    });
+    internal.diskReservations = coordinator;
+    const item = internal.session.items.a1;
+    item.status = "downloading";
+    item.totalBytes = gb;
+    item.downloadedBytes = Math.floor(gb / 2);
+    internal.activeTasks.set("a1", { itemId: "a1", packageId: "pkgA", abortController: new AbortController() });
+    internal.diskLeasesByOwner.set("a1", await coordinator.reserve({
+      phase: "download",
+      ownerId: "a1",
+      targetPath: "C:\\x",
+      requiredBytes: gb,
+      headroomBytes: 50 * gb
+    }));
+    await internal.refreshDownloadDiskLeases();
+    freeBytes = 10 * gb;
+    item.downloadedBytes = 0;
+
+    await expect(internal.refreshDownloadDiskLeases()).resolves.toBeUndefined();
+    expect(coordinator.getReservedBytesByVolume().get("c:\\")).toBe(gb - Math.floor(gb / 2));
+    internal.activeTasks.clear();
+  });
+
+  it("writes one log line when downloads start waiting for disk space and one when they continue", () => {
+    const { internal, session } = setup([{ id: "pkgA", items: [{ id: "a1", status: "queued" }] }]);
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    const info = vi.spyOn(logger, "info").mockImplementation(() => undefined);
+    vi.spyOn(internal, "queueRetry").mockImplementation(() => undefined);
+    const error = new DiskCapacityError({
+      phase: "download",
+      ownerId: "a1",
+      volumeKey: "c:\\",
+      requiredBytes: 1024 ** 3,
+      availableBytes: 0,
+      deficitBytes: 1024 ** 3,
+      safetyBytes: 50 * 1024 ** 3,
+      retryAt: Date.now() + 30_000
+    });
+    const active = { itemId: "a1", packageId: "pkgA", abortController: new AbortController() };
+
+    internal.registerDownloadDiskCapacityBlock(error, session.items.a1, session.packages.pkgA, active);
+    internal.registerDownloadDiskCapacityBlock(error, session.items.a1, session.packages.pkgA, active);
+    const waiting = warn.mock.calls.filter(([message]) => String(message).startsWith("Festplatte knapp"));
+    expect(waiting).toHaveLength(1);
+    expect(String(waiting[0][0])).toContain("Reserve 50.0 GB");
+
+    internal.noteDownloadDiskAdmitted();
+    internal.noteDownloadDiskAdmitted();
+    expect(info.mock.calls.filter(([message]) => String(message).includes("Wartezeit auf Speicherplatz"))).toHaveLength(1);
+  });
+
+  it("shrinks the reservation while the scheduler runs a real download", async () => {
+    const chunk = Buffer.alloc(1024 * 1024, 7);
+    const chunks = 8;
+    const totalBytes = chunk.length * chunks;
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Length": String(totalBytes), "Accept-Ranges": "bytes" });
+      let sent = 0;
+      const timer = setInterval(() => {
+        res.write(chunk);
+        sent += 1;
+        if (sent === chunks) {
+          clearInterval(timer);
+          res.end();
+        }
+      }, 700);
+      res.on("close", () => clearInterval(timer));
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const directUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}/file.rar`;
+    const originalFetch = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.startsWith("http://127.0.0.1:")) {
+        return originalFetch(input, init);
+      }
+      if (url.includes("/unrestrict/link")) {
+        return new Response(JSON.stringify({ download: directUrl, filename: "a1.rar", filesize: totalBytes }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+    const { manager, internal } = setup([{ id: "pkgA", items: [{ id: "a1", status: "queued" }] }]);
+    internal.settings.autoExtract = false;
+    internal.settings.downloadDiskReserveGb = 1;
+    internal.session.items.a1.totalBytes = totalBytes;
+    const samples: Array<{ reserved: number; written: number }> = [];
+    const sampler = setInterval(() => {
+      const item = internal.session.items.a1;
+      const lease = internal.diskLeasesByOwner.get("a1");
+      if (item?.status === "downloading" && lease) {
+        samples.push({ reserved: lease.reservedBytes, written: item.downloadedBytes });
+      }
+    }, 50);
+    try {
+      await manager.start();
+      await vi.waitFor(() => expect(internal.session.items.a1?.status ?? "completed").toBe("completed"), { timeout: 20_000, interval: 50 });
+    } finally {
+      clearInterval(sampler);
+      server.close();
+    }
+
+    expect(samples[0].reserved).toBe(totalBytes);
+    expect(samples.at(-1)!.reserved).toBeLessThanOrEqual(totalBytes / 2);
+    expect(samples.every((sample) => sample.reserved + sample.written >= totalBytes)).toBe(true);
+    expect([...internal.diskReservations.getReservedBytesByVolume().values()].reduce((sum: number, value) => sum + Number(value), 0)).toBe(0);
+  }, 30_000);
+
+  it("never lets parallel downloads eat into the configured reserve", async () => {
+    const chunk = Buffer.alloc(512 * 1024, 7);
+    const chunks = 8;
+    const fileBytes = chunk.length * chunks;
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Length": String(fileBytes), "Accept-Ranges": "bytes" });
+      let sent = 0;
+      const timer = setInterval(() => {
+        res.write(chunk);
+        sent += 1;
+        if (sent === chunks) {
+          clearInterval(timer);
+          res.end();
+        }
+      }, 700);
+      res.on("close", () => clearInterval(timer));
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const originalFetch = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.startsWith("http://127.0.0.1:")) {
+        return originalFetch(input, init);
+      }
+      if (url.includes("/unrestrict/link")) {
+        const id = /(p\d+)/.exec(decodeURIComponent(String(init?.body ?? "")))?.[1] ?? "p0";
+        return new Response(JSON.stringify({ download: `${base}/${id}.rar`, filename: `${id}.rar`, filesize: fileBytes }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+    const ids = Array.from({ length: 12 }, (_, index) => `p${index}`);
+    const { manager, internal } = setup([{ id: "pkgA", items: ids.map((id) => ({ id, status: "queued" as const })) }]);
+    internal.settings.autoExtract = false;
+    internal.settings.downloadDiskReserveGb = 1;
+    const reserve = 1024 ** 3;
+    let capacity = reserve + fileBytes * 4;
+    const freeBytes = () => capacity - ids.reduce((sum, id) => sum + (internal.session.items[id]?.downloadedBytes || 0), 0);
+    internal.diskReservations = new DiskReservationCoordinator({
+      retryDelayMs: 1000,
+      statVolume: async (targetPath) => ({ path: targetPath, volumeKey: "c:\\", freeBytes: freeBytes(), totalBytes: 480 * 1024 ** 3 })
+    });
+    for (const id of ids) {
+      internal.session.items[id].totalBytes = fileBytes;
+    }
+    let lowest = Number.POSITIVE_INFINITY;
+    let mostActive = 0;
+    const sampler = setInterval(() => {
+      lowest = Math.min(lowest, freeBytes());
+      mostActive = Math.max(mostActive, ids.filter((id) => internal.session.items[id]?.status === "downloading").length);
+    }, 25);
+    const completed = () => ids.filter((id) => internal.session.items[id]?.status === "completed").length;
+    try {
+      await manager.start();
+      await vi.waitFor(() => expect(completed()).toBe(4), { timeout: 20_000, interval: 50 });
+      await new Promise((resolve) => setTimeout(resolve, 2_500));
+      expect(completed()).toBe(4);
+      expect(lowest).toBeGreaterThanOrEqual(reserve);
+      capacity = reserve + fileBytes * 12;
+      await vi.waitFor(() => expect(completed()).toBe(12), { timeout: 40_000, interval: 50 });
+    } finally {
+      clearInterval(sampler);
+      server.close();
+    }
+
+    expect(lowest).toBeGreaterThanOrEqual(reserve);
+    expect(mostActive).toBeGreaterThanOrEqual(4);
+  }, 80_000);
 });

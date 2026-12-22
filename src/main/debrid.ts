@@ -708,6 +708,9 @@ export function resetRealDebridFairUseRuntimeState(): void {
   realDebridConsecutiveSuccessFiles = 0;
   realDebridLastConsecutiveFairUseLink = "";
   realDebridAccountLastFairUseAt.clear();
+  realDebridAccountLastHosterRefusalAt.clear();
+  realDebridFailedHosterSweeps = 0;
+  realDebridLastHosterSweepAt = 0;
   wakeRealDebridFairUsePacingWaiters();
   for (const [accountId, detail] of realDebridAccountCooldowns) {
     if (/fair[ _-]?use/i.test(detail.message)) {
@@ -718,6 +721,16 @@ export function resetRealDebridFairUseRuntimeState(): void {
 
 export function isRealDebridSustainedFairUse(): boolean {
   return realDebridConsecutiveFairUseFiles >= 5;
+}
+
+function describeRealDebridRefusal(error: unknown): string {
+  return error instanceof RealDebridApiError
+    ? `${error.status}/${error.apiErrorCode ?? error.apiError}`
+    : compactErrorText(error).slice(0, 40);
+}
+
+export function isRealDebridFairUseProbing(now = Date.now()): boolean {
+  return now - realDebridFairUsePacing.lastFairUseAt < REAL_DEBRID_FAIR_USAGE_PACING_WINDOW_MS;
 }
 
 export function resetRealDebridRuntimeStateForTests(): void {
@@ -811,6 +824,12 @@ let realDebridConsecutiveSuccessFiles = 0;
 let realDebridLastConsecutiveFairUseLink = "";
 const realDebridFairUsePacingWaiters = new Set<() => void>();
 const realDebridAccountLastFairUseAt = new Map<string, number>();
+const REAL_DEBRID_HOSTER_REFUSAL_DEPRIORITY_MS = 5 * 60_000;
+const REAL_DEBRID_HOSTER_OUTAGE_SWEEPS = 3;
+const REAL_DEBRID_HOSTER_OUTAGE_SWEEP_INTERVAL_MS = 15_000;
+const realDebridAccountLastHosterRefusalAt = new Map<string, number>();
+let realDebridFailedHosterSweeps = 0;
+let realDebridLastHosterSweepAt = 0;
 
 function wakeRealDebridFairUsePacingWaiters(): void {
   for (const wake of realDebridFairUsePacingWaiters) {
@@ -875,7 +894,7 @@ function noteRealDebridUnlockedFile(link: string): number {
 }
 
 function reserveRealDebridFairUsePacingWait(now = Date.now()): number {
-  if (now - realDebridFairUsePacing.lastFairUseAt >= REAL_DEBRID_FAIR_USAGE_PACING_WINDOW_MS) return 0;
+  if (!isRealDebridFairUseProbing(now)) return 0;
   const waitMs = Math.min(Math.max(0, realDebridFairUsePacing.nextAt - now), REAL_DEBRID_FAIR_USAGE_PACING_MAX_WAIT_MS);
   realDebridFairUsePacing.nextAt = now + waitMs + REAL_DEBRID_FAIR_USAGE_PACING_MS;
   return waitMs;
@@ -2247,6 +2266,14 @@ function isRapidgatorNotFoundUrl(urlText: string): boolean {
   }
 }
 
+function isRapidgatorPremiumPageUrl(urlText: string): boolean {
+  try {
+    return isRapidgatorLink(urlText) && /^\/article\/premium\/?$/i.test(new URL(urlText).pathname);
+  } catch {
+    return false;
+  }
+}
+
 function isRapidgatorNotFoundHtml(html: string): boolean {
   return RG_FILE_NOT_FOUND_RE.test(html) || RG_OFFLINE_HTML_RE.test(html);
 }
@@ -2255,7 +2282,8 @@ async function evaluateRapidgatorOnlineResponse(
   response: Response,
   link: string,
   fileId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onSourcePageMissing?: () => void
 ): Promise<RapidgatorCheckResult | null> {
   const finalUrl = response.url || link;
   const hasSameFileId = finalUrl.toLowerCase().includes(fileId.toLowerCase());
@@ -2277,6 +2305,7 @@ async function evaluateRapidgatorOnlineResponse(
     return { online: false, fileName: "", fileSizeBytes: null };
   }
   if (!hasSameFileId) {
+    if (isRapidgatorPremiumPageUrl(finalUrl)) onSourcePageMissing?.();
     return null;
   }
 
@@ -2304,7 +2333,8 @@ export function parseRapidgatorFileSize(value: string | null | undefined): numbe
 
 export async function checkRapidgatorOnline(
   link: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onSourcePageMissing?: () => void
 ): Promise<RapidgatorCheckResult | null> {
   if (!isRapidgatorLink(link)) {
     return null;
@@ -2346,7 +2376,7 @@ export async function checkRapidgatorOnline(
         return null;
       }
 
-      return await evaluateRapidgatorOnlineResponse(response, link, fileId, signal);
+      return await evaluateRapidgatorOnlineResponse(response, link, fileId, signal, onSourcePageMissing);
     } catch (error) {
       const errorText = compactErrorText(error);
       if (signal?.aborted || (/aborted/i.test(errorText) && !/timeout/i.test(errorText))) throw error;
@@ -4970,6 +5000,13 @@ export class DebridService {
     return selected;
   }
 
+  private isRealDebridHosterRefusal(error: unknown): boolean {
+    if (error instanceof RealDebridApiError) {
+      return /^hoster_(?:temporarily_)?unavailable$/i.test(error.apiError);
+    }
+    return /\bhoster[ _-](?:temporarily[ _-])?unavailable\b/i.test(compactErrorText(error));
+  }
+
   private classifyRealDebridFailure(error: unknown): RealDebridFailureClassification {
     const message = compactErrorText(error);
     const status = error instanceof RealDebridApiError ? error.status : 0;
@@ -5018,6 +5055,7 @@ export class DebridService {
     const attempted = new Set<string>();
     const fairUsage = { attempts: 0 };
     let lastFairUsageError: unknown = null;
+    let lastHosterRefusal: unknown = null;
     let lastFairUsageAccountLabel = "";
     const initialAvailableCount = this.getAvailableRealDebridAccounts(settings).length;
     const sustainedFairUse = realDebridConsecutiveFairUseFiles >= 5;
@@ -5038,9 +5076,13 @@ export class DebridService {
       if (available.length === 0) {
         break;
       }
+      const notRefusedRecently = lastHosterRefusal
+        ? available.filter((candidate) => Date.now() - (realDebridAccountLastHosterRefusalAt.get(candidate.id) || 0) >= REAL_DEBRID_HOSTER_REFUSAL_DEPRIORITY_MS)
+        : [];
+      const candidates = notRefusedRecently.length > 0 ? notRefusedRecently : available;
       const account = settings.accountUsageRules?.realdebrid?.mode === "priority"
-        ? orderAccountsByRule(available, settings.accountUsageRules.realdebrid)[0]
-        : this.selectRealDebridAccount(available);
+        ? orderAccountsByRule(candidates, settings.accountUsageRules.realdebrid)[0]
+        : this.selectRealDebridAccount(candidates);
       attempted.add(account.id);
       const hasOtherAccounts = available.length > 1;
       const perAccountFairUsageLimit = sustainedFairUse
@@ -5063,6 +5105,7 @@ export class DebridService {
         realDebridAccountLastFairUseAt.delete(account.id);
         realDebridConsecutiveFairUseFiles = 0;
         realDebridLastConsecutiveFairUseLink = "";
+        realDebridFailedHosterSweeps = 0;
         const lockedBefore = noteRealDebridUnlockedFile(link);
         if (lockedBefore > 0 || fairUsage.attempts > 0) {
           logger.info(`Real-Debrid ${account.label}: Fair Use: Datei freigegeben (Versuch ${fairUsage.attempts + 1}, vorher ${lockedBefore}× pausiert): ${filenameFromUrl(link) || link}`);
@@ -5095,10 +5138,7 @@ export class DebridService {
           lastFairUsageAccountLabel = account.label;
           realDebridAccountLastFairUseAt.set(account.id, Date.now());
           realDebridConsecutiveSuccessFiles = 0;
-          const detailTag = error instanceof RealDebridApiError
-            ? `${account.label}:${error.status}/${error.apiErrorCode ?? error.apiError}`
-            : `${account.label}:${compactErrorText(error).slice(0, 40)}`;
-          fairUsageDetails.push(detailTag);
+          fairUsageDetails.push(`${account.label}:${describeRealDebridRefusal(error)}`);
           realDebridStickyAccountId = "";
           realDebridStickyCount = 0;
           const lockedIndex = available.findIndex((candidate) => candidate.id === account.id);
@@ -5121,6 +5161,20 @@ export class DebridService {
           logger.info(`Real-Debrid ${account.label}: Fair Use, ${fairUsage.attempts} Versuche ohne Freigabe${reason}, neuer Versuch in ${Math.round(parkMs / 60_000)} min: ${filenameFromUrl(link) || link}${accountsTrace}`);
           throw new Error(`real_debrid_file_cooldown:${parkMs}:Real-Debrid: Datei derzeit nicht freigegeben (Fair Use)`);
         }
+        if (this.isRealDebridHosterRefusal(error)) {
+          lastHosterRefusal = error;
+          fairUsageDetails.push(`${account.label}:${describeRealDebridRefusal(error)}`);
+          realDebridAccountLastHosterRefusalAt.set(account.id, Date.now());
+          realDebridStickyAccountId = "";
+          realDebridStickyCount = 0;
+          const refusedIndex = available.findIndex((candidate) => candidate.id === account.id);
+          realDebridRotationCursor = (Math.max(0, refusedIndex) + 1) % available.length;
+          if (realDebridFailedHosterSweeps >= REAL_DEBRID_HOSTER_OUTAGE_SWEEPS
+            && Date.now() - realDebridLastHosterSweepAt < REAL_DEBRID_HOSTER_OUTAGE_SWEEP_INTERVAL_MS) {
+            throw error;
+          }
+          continue;
+        }
         const failure = this.classifyRealDebridFailure(error);
         if (!failure.rotateAccount) {
           throw error;
@@ -5128,8 +5182,10 @@ export class DebridService {
         const enabledAccountCount = this.getConfiguredRealDebridAccounts(settings).filter((candidate) => candidate.enabled).length;
         if (failure.category !== "temporary" || enabledAccountCount > 1) {
           setRealDebridAccountCooldown(account.id, failure.cooldownMs, failure.message, failure.category);
+          logger.warn(`Real-Debrid ${account.label}: ${Math.max(1, Math.round(failure.cooldownMs / 60_000))} min pausiert (${failure.category}): ${failure.message}`);
         }
         failures.push(`${account.label}: ${failure.message}`);
+        fairUsageDetails.push(`${account.label}:${describeRealDebridRefusal(error)}`);
         realDebridStickyAccountId = "";
         realDebridStickyCount = 0;
         const accountIndex = available.findIndex((candidate) => candidate.id === account.id);
@@ -5156,6 +5212,11 @@ export class DebridService {
       const accountsTrace = fairUsageDetails.length > 0 ? ` [${fairUsageDetails.join(", ")}]` : "";
       logger.info(`Real-Debrid ${lastFairUsageAccountLabel || "Pool"}: Fair Use, ${fairUsage.attempts} Versuche ohne Freigabe${reason}, neuer Versuch in ${Math.round(parkMs / 60_000)} min: ${filenameFromUrl(link) || link}${accountsTrace}`);
       throw new Error(`real_debrid_file_cooldown:${parkMs}:Real-Debrid: Datei derzeit nicht freigegeben (Fair Use)`);
+    }
+    if (lastHosterRefusal) {
+      realDebridFailedHosterSweeps += 1;
+      realDebridLastHosterSweepAt = Date.now();
+      throw lastHosterRefusal;
     }
     throw realDebridUnavailableError(this.getConfiguredRealDebridAccounts(settings), failures, settings);
   }
