@@ -2291,6 +2291,8 @@ export class DownloadManager extends EventEmitter {
   private healthManualStop = false;
 
   private healthShuttingDown = false;
+  private shutdownPrepared = false;
+  private interruptedDeferredPackages = new Set<string>();
 
   private healthTerminalFailure = false;
 
@@ -9137,6 +9139,7 @@ export class DownloadManager extends EventEmitter {
 
   public prepareForShutdown(): void {
     this.healthShuttingDown = true;
+    this.shutdownPrepared = true;
     logger.info(`Shutdown-Vorbereitung gestartet: active=${this.activeTasks.size}, running=${this.session.running}, paused=${this.session.paused}`);
     this.updateStatisticsActivity(nowMs());
     this.rotationListenerActive = false;
@@ -11606,6 +11609,11 @@ export class DownloadManager extends EventEmitter {
           logger.info(`Entpacken via Start ausgelöst: pkg=${pkg.name}`);
           this.trackPackagePostProcessResult(packageId);
           void this.runPackagePostProcessing(packageId).catch((err) => logger.warn(`runPackagePostProcessing Fehler (triggerPending): ${compactErrorText(err)}`));
+        } else if (this.interruptedDeferredPackages.has(packageId) && this.shouldRecoverDeferredPostProcessingOnStartup(pkg, items)) {
+          logger.info(`Unterbrochene Nachbearbeitung wird fortgesetzt: pkg=${pkg.name}`);
+          void this.runDeferredPostExtraction(packageId, pkg, success, failed, true, 0).catch((err) =>
+            logger.warn(`runDeferredPostExtraction Fehler (triggerPending): ${compactErrorText(err)}`)
+          );
         }
         continue;
       }
@@ -11791,6 +11799,7 @@ export class DownloadManager extends EventEmitter {
     }
     this.historyRecordedPackages.delete(packageId);
     this.abortPackagePostProcessing(packageId, "package_removed");
+    this.interruptedDeferredPackages.delete(packageId);
     for (const itemId of itemIds) {
       this.retryAfterByItem.delete(itemId);
       this.sourceAvailabilityRecheckAt.delete(itemId);
@@ -16219,6 +16228,7 @@ export class DownloadManager extends EventEmitter {
   }
 
   private tryFinalizePackageResult(packageId: string): PackageResult | null {
+    if (this.shutdownPrepared) return null;
     const pkg = this.session.packages[packageId];
     if (!pkg) {
       return null;
@@ -18249,13 +18259,22 @@ export class DownloadManager extends EventEmitter {
     } else {
       this.setPackagePostProcessLabel(packageId, pkg, nextLabel);
     }
+    this.interruptedDeferredPackages.delete(packageId);
+    let interrupted = false;
     const task = this.executeDeferredPostExtraction(packageId, pkg, success, failed, alreadyMarkedExtracted, extractedCount)
+      .then((finished) => { interrupted = finished === false; })
       .finally(() => {
         this.finalizeActiveArchiveOperations(pkg);
         const tasks = this.packageDeferredPostProcessTasks.get(packageId);
         tasks?.delete(task);
         if (tasks?.size === 0) {
           this.packageDeferredPostProcessTasks.delete(packageId);
+        }
+        if (interrupted) {
+          if (!this.packageDeferredPostProcessTasks.has(packageId) && this.session.packages[packageId] === pkg) {
+            this.interruptedDeferredPackages.add(packageId);
+          }
+          return;
         }
         this.tryFinalizePackageResult(packageId);
         this.applyPackageDoneCleanup(packageId);
@@ -18282,7 +18301,7 @@ export class DownloadManager extends EventEmitter {
     failed: number,
     alreadyMarkedExtracted: boolean,
     extractedCount: number
-  ): Promise<void> {
+  ): Promise<boolean> {
     const replacedController = this.packageDeferredPostProcessAbortControllers.get(packageId);
     if (replacedController && !replacedController.signal.aborted) {
       replacedController.abort("deferred_replaced");
@@ -18603,9 +18622,13 @@ export class DownloadManager extends EventEmitter {
 
       throwIfAborted();
       this.setPackagePostProcessLabel(packageId, pkg, undefined, true);
-
+      return true;
     } catch (error) {
       const reason = compactErrorText(error);
+      if (deferredController.signal.aborted) {
+        logger.info(`Deferred Post-Extraction unterbrochen, Paket bleibt in der Liste: pkg=${pkg.name}, reason=${reason}`);
+        return false;
+      }
       if (isExpectedAbort(error)) {
         logger.info(`Deferred Post-Extraction abgebrochen: pkg=${pkg.name}, reason=${reason}`);
       } else {
@@ -18614,6 +18637,7 @@ export class DownloadManager extends EventEmitter {
         }
         logger.warn(`Deferred Post-Extraction Fehler: pkg=${pkg.name}, reason=${reason}`);
       }
+      return true;
     } finally {
       if (this.packageDeferredPostProcessAbortControllers.get(packageId) === deferredController) {
         this.packageDeferredPostProcessAbortControllers.delete(packageId);
@@ -18625,6 +18649,7 @@ export class DownloadManager extends EventEmitter {
   }
 
   private applyPackageDoneCleanup(packageId: string): void {
+    if (this.shutdownPrepared) return;
     const policy = this.settings.completedCleanupPolicy;
     if (policy !== "package_done" && policy !== "immediate") {
       return;
