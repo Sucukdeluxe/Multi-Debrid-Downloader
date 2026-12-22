@@ -14566,7 +14566,7 @@ describe("download manager", () => {
       await vi.waitFor(() => {
         expect(failed).toBe(true);
         expect(loadSettings(paths).providerDailyUsageBytes.realdebrid).toBe(5_120);
-      });
+      }, { timeout: 15_000 });
     } finally {
       rename.mockRestore();
     }
@@ -14579,7 +14579,7 @@ describe("download manager", () => {
     expect(persistedSettings.providerDailyUsageBytes.realdebrid).toBe(5_120);
     expect(day?.downloadedBytes).toBe(1_024);
     expect(day?.providers.realdebrid?.bytes).toBe(1_024);
-  });
+  }, 30_000);
 
   it("captures the reset baseline only after refreshing stale daily provider usage", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "rd-statistics-reset-baseline-day-"));

@@ -708,6 +708,9 @@ export function resetRealDebridFairUseRuntimeState(): void {
   realDebridConsecutiveSuccessFiles = 0;
   realDebridLastConsecutiveFairUseLink = "";
   realDebridAccountLastFairUseAt.clear();
+  realDebridAccountLastHosterRefusalAt.clear();
+  realDebridFailedHosterSweeps = 0;
+  realDebridLastHosterSweepAt = 0;
   wakeRealDebridFairUsePacingWaiters();
   for (const [accountId, detail] of realDebridAccountCooldowns) {
     if (/fair[ _-]?use/i.test(detail.message)) {
@@ -811,6 +814,12 @@ let realDebridConsecutiveSuccessFiles = 0;
 let realDebridLastConsecutiveFairUseLink = "";
 const realDebridFairUsePacingWaiters = new Set<() => void>();
 const realDebridAccountLastFairUseAt = new Map<string, number>();
+const REAL_DEBRID_HOSTER_REFUSAL_DEPRIORITY_MS = 5 * 60_000;
+const REAL_DEBRID_HOSTER_OUTAGE_SWEEPS = 3;
+const REAL_DEBRID_HOSTER_OUTAGE_SWEEP_INTERVAL_MS = 15_000;
+const realDebridAccountLastHosterRefusalAt = new Map<string, number>();
+let realDebridFailedHosterSweeps = 0;
+let realDebridLastHosterSweepAt = 0;
 
 function wakeRealDebridFairUsePacingWaiters(): void {
   for (const wake of realDebridFairUsePacingWaiters) {
@@ -4981,6 +4990,13 @@ export class DebridService {
     return selected;
   }
 
+  private isRealDebridHosterRefusal(error: unknown): boolean {
+    if (error instanceof RealDebridApiError) {
+      return /^hoster_(?:temporarily_)?unavailable$/i.test(error.apiError);
+    }
+    return /\bhoster[ _-](?:temporarily[ _-])?unavailable\b/i.test(compactErrorText(error));
+  }
+
   private classifyRealDebridFailure(error: unknown): RealDebridFailureClassification {
     const message = compactErrorText(error);
     const status = error instanceof RealDebridApiError ? error.status : 0;
@@ -5029,6 +5045,7 @@ export class DebridService {
     const attempted = new Set<string>();
     const fairUsage = { attempts: 0 };
     let lastFairUsageError: unknown = null;
+    let lastHosterRefusal: unknown = null;
     let lastFairUsageAccountLabel = "";
     const initialAvailableCount = this.getAvailableRealDebridAccounts(settings).length;
     const sustainedFairUse = realDebridConsecutiveFairUseFiles >= 5;
@@ -5049,9 +5066,13 @@ export class DebridService {
       if (available.length === 0) {
         break;
       }
+      const notRefusedRecently = lastHosterRefusal
+        ? available.filter((candidate) => Date.now() - (realDebridAccountLastHosterRefusalAt.get(candidate.id) || 0) >= REAL_DEBRID_HOSTER_REFUSAL_DEPRIORITY_MS)
+        : [];
+      const candidates = notRefusedRecently.length > 0 ? notRefusedRecently : available;
       const account = settings.accountUsageRules?.realdebrid?.mode === "priority"
-        ? orderAccountsByRule(available, settings.accountUsageRules.realdebrid)[0]
-        : this.selectRealDebridAccount(available);
+        ? orderAccountsByRule(candidates, settings.accountUsageRules.realdebrid)[0]
+        : this.selectRealDebridAccount(candidates);
       attempted.add(account.id);
       const hasOtherAccounts = available.length > 1;
       const perAccountFairUsageLimit = sustainedFairUse
@@ -5074,6 +5095,7 @@ export class DebridService {
         realDebridAccountLastFairUseAt.delete(account.id);
         realDebridConsecutiveFairUseFiles = 0;
         realDebridLastConsecutiveFairUseLink = "";
+        realDebridFailedHosterSweeps = 0;
         const lockedBefore = noteRealDebridUnlockedFile(link);
         if (lockedBefore > 0 || fairUsage.attempts > 0) {
           logger.info(`Real-Debrid ${account.label}: Fair Use: Datei freigegeben (Versuch ${fairUsage.attempts + 1}, vorher ${lockedBefore}× pausiert): ${filenameFromUrl(link) || link}`);
@@ -5132,6 +5154,19 @@ export class DebridService {
           logger.info(`Real-Debrid ${account.label}: Fair Use, ${fairUsage.attempts} Versuche ohne Freigabe${reason}, neuer Versuch in ${Math.round(parkMs / 60_000)} min: ${filenameFromUrl(link) || link}${accountsTrace}`);
           throw new Error(`real_debrid_file_cooldown:${parkMs}:Real-Debrid: Datei derzeit nicht freigegeben (Fair Use)`);
         }
+        if (this.isRealDebridHosterRefusal(error)) {
+          lastHosterRefusal = error;
+          realDebridAccountLastHosterRefusalAt.set(account.id, Date.now());
+          realDebridStickyAccountId = "";
+          realDebridStickyCount = 0;
+          const refusedIndex = available.findIndex((candidate) => candidate.id === account.id);
+          realDebridRotationCursor = (Math.max(0, refusedIndex) + 1) % available.length;
+          if (realDebridFailedHosterSweeps >= REAL_DEBRID_HOSTER_OUTAGE_SWEEPS
+            && Date.now() - realDebridLastHosterSweepAt < REAL_DEBRID_HOSTER_OUTAGE_SWEEP_INTERVAL_MS) {
+            throw error;
+          }
+          continue;
+        }
         const failure = this.classifyRealDebridFailure(error);
         if (!failure.rotateAccount) {
           throw error;
@@ -5167,6 +5202,11 @@ export class DebridService {
       const accountsTrace = fairUsageDetails.length > 0 ? ` [${fairUsageDetails.join(", ")}]` : "";
       logger.info(`Real-Debrid ${lastFairUsageAccountLabel || "Pool"}: Fair Use, ${fairUsage.attempts} Versuche ohne Freigabe${reason}, neuer Versuch in ${Math.round(parkMs / 60_000)} min: ${filenameFromUrl(link) || link}${accountsTrace}`);
       throw new Error(`real_debrid_file_cooldown:${parkMs}:Real-Debrid: Datei derzeit nicht freigegeben (Fair Use)`);
+    }
+    if (lastHosterRefusal) {
+      realDebridFailedHosterSweeps += 1;
+      realDebridLastHosterSweepAt = Date.now();
+      throw lastHosterRefusal;
     }
     throw realDebridUnavailableError(this.getConfiguredRealDebridAccounts(settings), failures, settings);
   }
