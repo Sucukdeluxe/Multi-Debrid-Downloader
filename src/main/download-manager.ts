@@ -11469,6 +11469,8 @@ export class DownloadManager extends EventEmitter {
     const reserveBytes = reserveGb * 1024 * 1024 * 1024;
     const tightThresholdBytes = reserveBytes + 25 * 1024 * 1024 * 1024;
     const resumeThresholdBytes = reserveBytes + 2 * 1024 * 1024 * 1024;
+    const tightUntilAtProbe = this.downloadDiskTightUntil;
+    const volumeKey = path.parse(path.resolve(this.settings.outputDir)).root.toLowerCase();
     void fs.promises.statfs(this.settings.outputDir)
       .then((info) => {
         const freeBytes = Number(info.bavail) * Number(info.bsize);
@@ -11476,6 +11478,15 @@ export class DownloadManager extends EventEmitter {
           return;
         }
         this.lastDiskReserveTight = freeBytes <= tightThresholdBytes;
+        const unreservedBytes = freeBytes - (this.diskReservations.getReservedBytesByVolume().get(volumeKey) || 0);
+        if (unreservedBytes > tightThresholdBytes
+          && this.downloadDiskTightUntil > nowMs()
+          && this.downloadDiskTightUntil === tightUntilAtProbe) {
+          this.downloadDiskTightUntil = 0;
+          this.downloadDiskBlockedUntil = 0;
+          logger.info(`Festplatte wieder frei: ${(freeBytes / 1024 ** 3).toFixed(1)} GB, neue Downloads freigegeben`);
+          this.notifyScheduler();
+        }
         if (freeBytes >= resumeThresholdBytes && this.downloadDiskBlockedUntil > nowMs()) {
           this.downloadDiskBlockedUntil = 0;
         }

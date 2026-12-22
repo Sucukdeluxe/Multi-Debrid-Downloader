@@ -205,4 +205,75 @@ describe("disk pressure download scheduling", () => {
 
     expect(internal.findNextQueuedItem()).toEqual({ packageId: "pkgOther", itemId: "o1" });
   });
+
+  describe("release after a capacity error", () => {
+    const gib = 1024 ** 3;
+    const volumeKey = path.parse(os.tmpdir()).root.toLowerCase();
+    const freeSpace = (gigabytes: number) => ({ bavail: gigabytes * 1024, bsize: 1024 * 1024 }) as unknown as fs.StatsFs;
+
+    function setupBacklogAfterCapacityError() {
+      const context = setup([
+        { id: "pkgStarted", items: [{ id: "s1", status: "queued" }] },
+        { id: "pkgNew", items: [{ id: "n1", status: "queued" }] }
+      ]);
+      const { internal, session } = context;
+      internal.session.running = true;
+      vi.spyOn(internal, "isPostProcessBackpressureActive").mockReturnValue(true);
+      vi.spyOn(internal, "queueRetry").mockImplementation(() => undefined);
+      const error = new DiskCapacityError({
+        phase: "download",
+        ownerId: "s1",
+        volumeKey,
+        requiredBytes: 1024,
+        availableBytes: 0,
+        deficitBytes: 1024,
+        safetyBytes: 50 * gib,
+        retryAt: Date.now() + 10_000
+      });
+      const block = () => internal.registerDownloadDiskCapacityBlock(error, session.items.s1, session.packages.pkgStarted, {});
+      const probe = async () => {
+        internal.lastDiskReserveProbeAt = 0;
+        internal.probeDownloadDiskHeadroom();
+        await vi.waitFor(() => expect(internal.diskReserveProbeInFlight).toBe(false));
+      };
+      block();
+      return { ...context, block, probe };
+    }
+
+    it("starts new packages as soon as enough space is free again", async () => {
+      const { internal, probe } = setupBacklogAfterCapacityError();
+      expect(internal.findNextQueuedItem()).toBeNull();
+      vi.spyOn(fs.promises, "statfs").mockResolvedValue(freeSpace(97));
+      await probe();
+      expect(internal.findNextQueuedItem()).not.toBeNull();
+    });
+
+    it("keeps holding new packages while space is still tight", async () => {
+      const { internal, probe } = setupBacklogAfterCapacityError();
+      vi.spyOn(fs.promises, "statfs").mockResolvedValue(freeSpace(70));
+      await probe();
+      expect(internal.findNextQueuedItem()).toBeNull();
+    });
+
+    it("counts space already reserved by running work", async () => {
+      const { internal, probe } = setupBacklogAfterCapacityError();
+      vi.spyOn(internal.diskReservations, "getReservedBytesByVolume").mockReturnValue(new Map([[volumeKey, 30 * gib]]));
+      vi.spyOn(fs.promises, "statfs").mockResolvedValue(freeSpace(97));
+      await probe();
+      expect(internal.findNextQueuedItem()).toBeNull();
+    });
+
+    it("does not let an older measurement lift a newer capacity error", async () => {
+      const { internal, block } = setupBacklogAfterCapacityError();
+      let answer: (value: fs.StatsFs) => void = () => undefined;
+      vi.spyOn(fs.promises, "statfs").mockReturnValue(new Promise<fs.StatsFs>((resolve) => { answer = resolve; }));
+      internal.lastDiskReserveProbeAt = 0;
+      internal.probeDownloadDiskHeadroom();
+      vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1000);
+      block();
+      answer(freeSpace(97));
+      await vi.waitFor(() => expect(internal.diskReserveProbeInFlight).toBe(false));
+      expect(internal.findNextQueuedItem()).toBeNull();
+    });
+  });
 });
