@@ -248,6 +248,23 @@ describe("disk pressure download scheduling", () => {
       expect(internal.findNextQueuedItem()).not.toBeNull();
     });
 
+    it("also releases the hold when the configured reserve is zero", async () => {
+      const { internal, probe } = setupBacklogAfterCapacityError();
+      internal.settings.downloadDiskReserveGb = 0;
+      vi.spyOn(fs.promises, "statfs").mockResolvedValue(freeSpace(97));
+      await probe();
+      expect(internal.findNextQueuedItem()).not.toBeNull();
+    });
+
+    it("never reports tight space without a configured reserve", async () => {
+      const { internal, probe } = setupBacklogAfterCapacityError();
+      internal.settings.downloadDiskReserveGb = 0;
+      vi.spyOn(fs.promises, "statfs").mockResolvedValue(freeSpace(10));
+      await probe();
+      expect(internal.lastDiskReserveTight).toBe(false);
+      expect(internal.findNextQueuedItem()).toBeNull();
+    });
+
     it("keeps holding new packages while space is still tight", async () => {
       const { internal, probe } = setupBacklogAfterCapacityError();
       vi.spyOn(fs.promises, "statfs").mockResolvedValue(freeSpace(70));

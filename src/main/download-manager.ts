@@ -11456,8 +11456,11 @@ export class DownloadManager extends EventEmitter {
   }
 
   private probeDownloadDiskHeadroom(now = nowMs()): void {
-    const reserveGb = Number(this.settings.downloadDiskReserveGb || 0);
-    if (!(reserveGb > 0) || !this.settings.outputDir) {
+    const reserveGb = Math.max(0, Number(this.settings.downloadDiskReserveGb) || 0);
+    if (reserveGb === 0) {
+      this.lastDiskReserveTight = false;
+    }
+    if (!this.settings.outputDir || (reserveGb === 0 && now >= this.downloadDiskTightUntil)) {
       this.lastDiskReserveTight = false;
       return;
     }
@@ -11477,7 +11480,7 @@ export class DownloadManager extends EventEmitter {
         if (!Number.isFinite(freeBytes)) {
           return;
         }
-        this.lastDiskReserveTight = freeBytes <= tightThresholdBytes;
+        this.lastDiskReserveTight = reserveGb > 0 && freeBytes <= tightThresholdBytes;
         const unreservedBytes = freeBytes - (this.diskReservations.getReservedBytesByVolume().get(volumeKey) || 0);
         if (unreservedBytes > tightThresholdBytes
           && this.downloadDiskTightUntil > nowMs()
