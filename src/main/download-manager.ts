@@ -11331,6 +11331,9 @@ export class DownloadManager extends EventEmitter {
   private lastDiskReserveProbeAt = 0;
   private lastDiskReserveTight = false;
   private diskReserveProbeInFlight = false;
+  private downloadDiskHoldSince = 0;
+  private downloadDiskHoldLogged = false;
+  private lastDownloadDiskHoldLogAt = 0;
 
   private isDownloadDiskPressureActive(now = nowMs()): boolean {
     return this.lastDiskReserveTight || now < this.downloadDiskTightUntil || now < this.downloadDiskBlockedUntil;
@@ -11557,6 +11560,14 @@ export class DownloadManager extends EventEmitter {
   private registerDownloadDiskCapacityBlock(error: DiskCapacityError, item: DownloadItem, pkg: PackageEntry, active: ActiveTask): void {
     const now = nowMs();
     const blockUntil = Math.min(error.event.retryAt, now + 10_000);
+    if (this.downloadDiskHoldSince === 0) {
+      this.downloadDiskHoldSince = now;
+      if (now - this.lastDownloadDiskHoldLogAt >= 60_000) {
+        this.lastDownloadDiskHoldLogAt = now;
+        this.downloadDiskHoldLogged = true;
+        logger.warn(`Festplatte knapp: Reserve ${(error.event.safetyBytes / 1024 ** 3).toFixed(1)} GB, es fehlen mindestens ${(error.event.deficitBytes / 1024 ** 3).toFixed(1)} GB, neue Downloads warten auf Speicherplatz`);
+      }
+    }
     this.downloadDiskBlockedUntil = Math.max(this.downloadDiskBlockedUntil, blockUntil);
     this.downloadDiskTightUntil = Math.max(this.downloadDiskTightUntil, now + 5 * 60_000);
     this.diskWaitEvents = [{
@@ -11566,6 +11577,34 @@ export class DownloadManager extends EventEmitter {
       packageId: pkg.id
     }];
     this.queueRetry(item, active, Math.max(1000, blockUntil - now), "Warte auf Festplatte");
+  }
+
+  private noteDownloadDiskAdmitted(now = nowMs()): void {
+    if (this.downloadDiskHoldSince === 0) {
+      return;
+    }
+    if (this.downloadDiskHoldLogged) {
+      logger.info(`Downloads laufen weiter nach ${Math.round((now - this.downloadDiskHoldSince) / 1000)} s Wartezeit auf Speicherplatz`);
+    }
+    this.downloadDiskHoldSince = 0;
+    this.downloadDiskHoldLogged = false;
+  }
+
+  private async refreshDownloadDiskLeases(): Promise<void> {
+    await Promise.all([...this.activeTasks.keys()].map(async (itemId) => {
+      const lease = this.diskLeasesByOwner.get(itemId);
+      const item = this.session.items[itemId];
+      if (!lease || lease.released || !item || !item.totalBytes || item.status !== "downloading") {
+        return;
+      }
+      try {
+        await lease.update({ requiredBytes: item.totalBytes, alreadyPresentBytes: item.downloadedBytes || 0 });
+      } catch (error) {
+        if (!(error instanceof DiskCapacityError)) {
+          logger.warn(`Speicherreservierung nicht aktualisiert: ${compactErrorText(error)}`);
+        }
+      }
+    }));
   }
 
   private retryDiskWaitingPackages(now = nowMs(), immediate = false): void {
@@ -12528,6 +12567,8 @@ export class DownloadManager extends EventEmitter {
     }
     this.scheduleRunning = true;
     const myGeneration = this.schedulerGeneration;
+    this.downloadDiskHoldSince = 0;
+    this.downloadDiskHoldLogged = false;
     logger.info(`Scheduler gestartet (gen=${myGeneration})`);
     try {
       while (this.session.running && this.schedulerGeneration === myGeneration) {
@@ -12546,6 +12587,7 @@ export class DownloadManager extends EventEmitter {
         if (now - this.lastDiskWaitPackageCheckAt >= 2000) {
           this.lastDiskWaitPackageCheckAt = now;
           this.retryDiskWaitingPackages(now);
+          void this.refreshDownloadDiskLeases();
         }
         this.probeDownloadDiskHeadroom(now);
 
@@ -13383,6 +13425,7 @@ export class DownloadManager extends EventEmitter {
             });
             this.diskLeasesByOwner.get(item.id)?.release();
             this.diskLeasesByOwner.set(item.id, preLease);
+            this.noteDownloadDiskAdmitted();
           } catch (error) {
             if (error instanceof DiskCapacityError) {
               this.registerDownloadDiskCapacityBlock(error, item, pkg, active);
@@ -13550,6 +13593,7 @@ export class DownloadManager extends EventEmitter {
           });
           this.diskLeasesByOwner.get(item.id)?.release();
           this.diskLeasesByOwner.set(item.id, diskLease);
+          this.noteDownloadDiskAdmitted();
         } catch (error) {
           if (error instanceof DiskCapacityError) {
             this.releaseTargetPath(item.id);

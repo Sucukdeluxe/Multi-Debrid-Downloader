@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DownloadManager } from "../src/main/download-manager";
 import { defaultSettings } from "../src/main/constants";
 import { createStoragePaths, emptySession } from "../src/main/storage";
-import { DiskCapacityError } from "../src/main/disk-space";
+import { DiskCapacityError, DiskReservationCoordinator } from "../src/main/disk-space";
+import { logger } from "../src/main/logger";
 import type { DownloadItem, PackageEntry } from "../src/shared/types";
 
 const roots: string[] = [];
@@ -292,5 +293,102 @@ describe("disk pressure download scheduling", () => {
       await vi.waitFor(() => expect(internal.diskReserveProbeInFlight).toBe(false));
       expect(internal.findNextQueuedItem()).toBeNull();
     });
+  });
+});
+
+describe("disk space accounting of running downloads", () => {
+  it("stops reserving bytes a running download has already written", async () => {
+    const gb = 1024 ** 3;
+    const { internal, session } = setup([
+      { id: "pkgA", items: [{ id: "a1", status: "downloading" }, { id: "a2", status: "queued" }] }
+    ]);
+    let freeBytes = 52 * gb;
+    const coordinator = new DiskReservationCoordinator({
+      statVolume: async (targetPath) => ({ path: targetPath, volumeKey: "c:\\", freeBytes, totalBytes: 480 * gb })
+    });
+    internal.diskReservations = coordinator;
+    const item = internal.session.items.a1;
+    item.status = "downloading";
+    item.totalBytes = gb;
+    item.downloadedBytes = 0;
+    internal.activeTasks.set("a1", { itemId: "a1", packageId: "pkgA", abortController: new AbortController() });
+    internal.diskLeasesByOwner.set("a1", await coordinator.reserve({
+      phase: "download",
+      ownerId: "a1",
+      targetPath: "C:\\x",
+      requiredBytes: gb,
+      headroomBytes: 50 * gb
+    }));
+
+    item.downloadedBytes = Math.floor(gb * 0.9);
+    freeBytes -= item.downloadedBytes;
+    await internal.refreshDownloadDiskLeases();
+
+    expect(coordinator.getReservedBytesByVolume().get("c:\\")).toBe(gb - item.downloadedBytes);
+    await expect(coordinator.reserve({
+      phase: "download",
+      ownerId: "a2",
+      targetPath: "C:\\x",
+      requiredBytes: gb,
+      headroomBytes: 50 * gb
+    })).resolves.toBeTruthy();
+    internal.activeTasks.clear();
+  });
+
+  it("keeps the reservation when a restarted download no longer fits", async () => {
+    const gb = 1024 ** 3;
+    const { internal } = setup([{ id: "pkgA", items: [{ id: "a1", status: "downloading" }] }]);
+    let freeBytes = 60 * gb;
+    const coordinator = new DiskReservationCoordinator({
+      statVolume: async (targetPath) => ({ path: targetPath, volumeKey: "c:\\", freeBytes, totalBytes: 480 * gb })
+    });
+    internal.diskReservations = coordinator;
+    const item = internal.session.items.a1;
+    item.status = "downloading";
+    item.totalBytes = gb;
+    item.downloadedBytes = Math.floor(gb / 2);
+    internal.activeTasks.set("a1", { itemId: "a1", packageId: "pkgA", abortController: new AbortController() });
+    internal.diskLeasesByOwner.set("a1", await coordinator.reserve({
+      phase: "download",
+      ownerId: "a1",
+      targetPath: "C:\\x",
+      requiredBytes: gb,
+      headroomBytes: 50 * gb
+    }));
+    await internal.refreshDownloadDiskLeases();
+    freeBytes = 10 * gb;
+    item.downloadedBytes = 0;
+
+    await expect(internal.refreshDownloadDiskLeases()).resolves.toBeUndefined();
+    expect(coordinator.getReservedBytesByVolume().get("c:\\")).toBe(gb - Math.floor(gb / 2));
+    internal.activeTasks.clear();
+  });
+
+  it("writes one log line when downloads start waiting for disk space and one when they continue", () => {
+    const { internal, session } = setup([{ id: "pkgA", items: [{ id: "a1", status: "queued" }] }]);
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    const info = vi.spyOn(logger, "info").mockImplementation(() => undefined);
+    vi.spyOn(internal, "queueRetry").mockImplementation(() => undefined);
+    const error = new DiskCapacityError({
+      phase: "download",
+      ownerId: "a1",
+      volumeKey: "c:\\",
+      requiredBytes: 1024 ** 3,
+      availableBytes: 0,
+      deficitBytes: 1024 ** 3,
+      safetyBytes: 50 * 1024 ** 3,
+      retryAt: Date.now() + 30_000
+    });
+    const active = { itemId: "a1", packageId: "pkgA", abortController: new AbortController() };
+
+    internal.registerDownloadDiskCapacityBlock(error, session.items.a1, session.packages.pkgA, active);
+    internal.registerDownloadDiskCapacityBlock(error, session.items.a1, session.packages.pkgA, active);
+    const waiting = warn.mock.calls.filter(([message]) => String(message).startsWith("Festplatte knapp"));
+    expect(waiting).toHaveLength(1);
+    expect(String(waiting[0][0])).toContain("Reserve 50.0 GB");
+
+    internal.noteDownloadDiskAdmitted();
+    internal.noteDownloadDiskAdmitted();
+    expect(info.mock.calls.filter(([message]) => String(message).includes("Wartezeit auf Speicherplatz"))).toHaveLength(1);
   });
 });
