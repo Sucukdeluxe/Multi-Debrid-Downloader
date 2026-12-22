@@ -723,6 +723,12 @@ export function isRealDebridSustainedFairUse(): boolean {
   return realDebridConsecutiveFairUseFiles >= 5;
 }
 
+function describeRealDebridRefusal(error: unknown): string {
+  return error instanceof RealDebridApiError
+    ? `${error.status}/${error.apiErrorCode ?? error.apiError}`
+    : compactErrorText(error).slice(0, 40);
+}
+
 export function isRealDebridFairUseProbing(now = Date.now()): boolean {
   return now - realDebridFairUsePacing.lastFairUseAt < REAL_DEBRID_FAIR_USAGE_PACING_WINDOW_MS;
 }
@@ -5132,10 +5138,7 @@ export class DebridService {
           lastFairUsageAccountLabel = account.label;
           realDebridAccountLastFairUseAt.set(account.id, Date.now());
           realDebridConsecutiveSuccessFiles = 0;
-          const detailTag = error instanceof RealDebridApiError
-            ? `${account.label}:${error.status}/${error.apiErrorCode ?? error.apiError}`
-            : `${account.label}:${compactErrorText(error).slice(0, 40)}`;
-          fairUsageDetails.push(detailTag);
+          fairUsageDetails.push(`${account.label}:${describeRealDebridRefusal(error)}`);
           realDebridStickyAccountId = "";
           realDebridStickyCount = 0;
           const lockedIndex = available.findIndex((candidate) => candidate.id === account.id);
@@ -5160,6 +5163,7 @@ export class DebridService {
         }
         if (this.isRealDebridHosterRefusal(error)) {
           lastHosterRefusal = error;
+          fairUsageDetails.push(`${account.label}:${describeRealDebridRefusal(error)}`);
           realDebridAccountLastHosterRefusalAt.set(account.id, Date.now());
           realDebridStickyAccountId = "";
           realDebridStickyCount = 0;
@@ -5178,8 +5182,10 @@ export class DebridService {
         const enabledAccountCount = this.getConfiguredRealDebridAccounts(settings).filter((candidate) => candidate.enabled).length;
         if (failure.category !== "temporary" || enabledAccountCount > 1) {
           setRealDebridAccountCooldown(account.id, failure.cooldownMs, failure.message, failure.category);
+          logger.warn(`Real-Debrid ${account.label}: ${Math.max(1, Math.round(failure.cooldownMs / 60_000))} min pausiert (${failure.category}): ${failure.message}`);
         }
         failures.push(`${account.label}: ${failure.message}`);
+        fairUsageDetails.push(`${account.label}:${describeRealDebridRefusal(error)}`);
         realDebridStickyAccountId = "";
         realDebridStickyCount = 0;
         const accountIndex = available.findIndex((candidate) => candidate.id === account.id);

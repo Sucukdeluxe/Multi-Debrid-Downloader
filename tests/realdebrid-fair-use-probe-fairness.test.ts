@@ -181,7 +181,7 @@ describe("Real-Debrid fair use probe limit per package", () => {
     const running: Array<{ packageId: string; itemId: string }> = [];
     const checked = new Map<string, number>();
     const fill = (): void => {
-      while (running.length < 6) {
+      while (running.length < 6 && internal.realDebridPackageDeferUntil.size < packages.length) {
         const started = startNext(internal);
         if (!started) return;
         running.push(started);
@@ -227,15 +227,51 @@ describe("Real-Debrid fair use probe limit per package", () => {
     expect(started.map((entry) => entry.packageId).sort()).toEqual(["a", "b", "c", "d"]);
     expect(startNext(internal)).toBeNull();
     for (const entry of started) finishLocked(internal, entry);
+    expect(startNext(internal)?.packageId).toBe("a");
     expect(startNext(internal)).toBeNull();
   }, 60_000);
+
+  it("keeps checking one file at a time when every package is set aside", () => {
+    vi.useFakeTimers({ now: new Date("2026-12-21T16:00:00.000Z") });
+    try {
+      const { internal } = createTestManager(packages);
+      for (const { id } of packages) {
+        for (let index = 1; index <= 3; index += 1) internal.noteRealDebridPackageFairUseFailure(id, Date.now());
+        vi.setSystemTime(Date.now() + 6_000);
+      }
+      const checked: string[] = [];
+      for (let index = 0; index < 8; index += 1) {
+        const started = startNext(internal)!;
+        expect(startNext(internal)).toBeNull();
+        checked.push(started.packageId);
+        vi.setSystemTime(Date.now() + 6_000);
+        finishLocked(internal, started);
+      }
+      expect(checked).toEqual(["a", "b", "c", "d", "a", "b", "c", "d"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("prefers a package that may be released over the ones set aside", () => {
+    const { internal } = createTestManager(packages.slice(0, 2));
+    for (let index = 1; index <= 3; index += 1) internal.noteRealDebridPackageFairUseFailure("a", Date.now());
+    expect(Array.from({ length: 6 }, () => startNext(internal)?.packageId)).toEqual(["b", "b", "b", "b", "b", "b"]);
+  });
+
+  it("shows why the files of a locked package wait and clears it after the release", () => {
+    const { internal } = createTestManager(packages.slice(0, 1));
+    for (let index = 1; index <= 3; index += 1) internal.noteRealDebridPackageFairUseFailure("a", Date.now());
+    expect(internal.session.items.a5.fullStatus).toMatch(/^Real-Debrid: Datei derzeit nicht freigegeben \(Fair Use\), Tagesreset um \d{2}:\d{2}$/);
+    internal.clearRealDebridPackageLock("a");
+    expect(internal.session.items.a5.fullStatus).toBe("Wartet");
+  });
 
   it("gives a released package all slots again", () => {
     vi.useFakeTimers({ now: new Date("2026-12-21T16:00:00.000Z") });
     try {
       const { internal } = createTestManager([packages[0]]);
       for (let index = 1; index <= 3; index += 1) internal.noteRealDebridPackageFairUseFailure("a", Date.now());
-      expect(startNext(internal)).toBeNull();
       vi.setSystemTime(Date.now() + 11 * 60_000);
       const probe = startNext(internal)!;
       expect(startNext(internal)).toBeNull();
@@ -277,7 +313,7 @@ describe("Real-Debrid fair use probe fairness", () => {
         }
         vi.setSystemTime(Date.now() + 10 * 60_000 + 1_000);
       }
-      expect(probed).toEqual(["part1", "part2", "part3", "part4", "part5", "part6", "part7", "part1", "part2"]);
+      expect(probed.slice(0, 9)).toEqual(["part1", "part2", "part3", "part4", "part5", "part6", "part7", "part1", "part2"]);
     } finally {
       vi.useRealTimers();
     }

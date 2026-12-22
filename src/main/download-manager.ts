@@ -1082,6 +1082,7 @@ function isListCleanupDoneLabel(statusText: string): boolean {
 }
 
 const REAL_DEBRID_LOCKED_FILES_PER_PACKAGE = 3;
+const REAL_DEBRID_LOCKED_PACKAGE_LABEL = /^Real-Debrid: Datei derzeit nicht freigegeben \(Fair Use\), Tagesreset um /;
 
 function isExtractErrorLabel(statusText: string): boolean {
   const text = String(statusText || "").trim();
@@ -2906,7 +2907,19 @@ export class DownloadManager extends EventEmitter {
     return this.realDebridLockedPackages.has(packageId) || isRealDebridSustainedFairUse() ? 1 : REAL_DEBRID_LOCKED_FILES_PER_PACKAGE;
   }
 
+  private labelRealDebridLockedPackage(packageId: string, label: string): void {
+    for (const itemId of this.session.packages[packageId]?.itemIds || []) {
+      const item = this.session.items[itemId];
+      if (!item || item.status !== "queued" || this.activeTasks.has(itemId)) continue;
+      if (item.fullStatus === label || (item.fullStatus !== "Wartet" && !REAL_DEBRID_LOCKED_PACKAGE_LABEL.test(item.fullStatus || ""))) continue;
+      item.fullStatus = label;
+      item.updatedAt = nowMs();
+      this.markItemDirty(itemId, packageId);
+    }
+  }
+
   private clearRealDebridPackageLock(packageId: string): void {
+    if (this.realDebridLockedPackages.has(packageId)) this.labelRealDebridLockedPackage(packageId, "Wartet");
     this.realDebridPackageFairUseStreak.delete(packageId);
     this.realDebridPackageDeferUntil.delete(packageId);
     this.realDebridLockedPackages.delete(packageId);
@@ -2937,6 +2950,8 @@ export class DownloadManager extends EventEmitter {
       const deferMs = Math.min(10 * 60_000, msUntilNextRealDebridDailyReset(now));
       this.realDebridPackageDeferUntil.set(packageId, now + deferMs);
       this.realDebridLockedPackages.add(packageId);
+      const resetClock = new Date(now + msUntilNextRealDebridDailyReset(now)).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+      this.labelRealDebridLockedPackage(packageId, `Real-Debrid: Datei derzeit nicht freigegeben (Fair Use), Tagesreset um ${resetClock}`);
       this.realDebridPackageFairUseStreak.delete(packageId);
       const pkg = this.session.packages[packageId];
       logger.info(`Real-Debrid Fair-Use-Probe: Paket ${pkg?.name || packageId} nach ${streak} gesperrten Datei(en) für ${Math.max(1, Math.round(deferMs / 60_000))} min zurückgestellt, prüfe nächste Pakete`);
@@ -12883,30 +12898,7 @@ export class DownloadManager extends EventEmitter {
     let hasActiveStartedWork = false;
     const candidates: Array<PackageFocusCandidate<{ packageId: string; itemId: string }>> = [];
 
-    for (let orderIndex = 0; orderIndex < this.session.packageOrder.length; orderIndex += 1) {
-      const packageId = this.session.packageOrder[orderIndex];
-      const pkg = this.session.packages[packageId];
-      if (!pkg || pkg.cancelled || !pkg.enabled) continue;
-      if (this.runPackageIds.size > 0 && !this.runPackageIds.has(packageId)) continue;
-
-      const progress = this.getPackageProgressInfo(pkg);
-      if (!progress.hasPendingOrActive) {
-        continue;
-      }
-      const pkgFairUseDeferUntil = this.realDebridPackageDeferUntil.get(packageId) || 0;
-      if (pkgFairUseDeferUntil > now) {
-        noteWakeAt(pkgFairUseDeferUntil);
-        continue;
-      }
-      if (pkgFairUseDeferUntil > 0) {
-        this.realDebridPackageDeferUntil.delete(packageId);
-      }
-      if ((progress.hasProgress || progress.activeCount > 0) && progress.hasActiveWork) {
-        hasActiveStartedWork = true;
-      }
-      if (this.isRealDebridProbeLimitReached(packageId, now)) continue;
-
-      const priorityRank = pkg.priority === "high" ? 2 : pkg.priority === "low" ? 0 : 1;
+    const findEligibleItemId = (pkg: PackageEntry): string => {
       let eligibleItemId = "";
       let eligibleLocks = Number.POSITIVE_INFINITY;
       for (const itemId of pkg.itemIds) {
@@ -12933,6 +12925,36 @@ export class DownloadManager extends EventEmitter {
         eligibleLocks = fairUseLocks;
         if (eligibleLocks === 0) break;
       }
+      return eligibleItemId;
+    };
+    const setAsidePackages: Array<{ packageId: string; until: number }> = [];
+
+    for (let orderIndex = 0; orderIndex < this.session.packageOrder.length; orderIndex += 1) {
+      const packageId = this.session.packageOrder[orderIndex];
+      const pkg = this.session.packages[packageId];
+      if (!pkg || pkg.cancelled || !pkg.enabled) continue;
+      if (this.runPackageIds.size > 0 && !this.runPackageIds.has(packageId)) continue;
+
+      const progress = this.getPackageProgressInfo(pkg);
+      if (!progress.hasPendingOrActive) {
+        continue;
+      }
+      const pkgFairUseDeferUntil = this.realDebridPackageDeferUntil.get(packageId) || 0;
+      if (pkgFairUseDeferUntil > now) {
+        noteWakeAt(pkgFairUseDeferUntil);
+        setAsidePackages.push({ packageId, until: pkgFairUseDeferUntil });
+        continue;
+      }
+      if (pkgFairUseDeferUntil > 0) {
+        this.realDebridPackageDeferUntil.delete(packageId);
+      }
+      if ((progress.hasProgress || progress.activeCount > 0) && progress.hasActiveWork) {
+        hasActiveStartedWork = true;
+      }
+      if (this.isRealDebridProbeLimitReached(packageId, now)) continue;
+
+      const priorityRank = pkg.priority === "high" ? 2 : pkg.priority === "low" ? 0 : 1;
+      const eligibleItemId = findEligibleItemId(pkg);
       if (eligibleItemId) {
         candidates.push({
           packageId,
@@ -12943,6 +12965,16 @@ export class DownloadManager extends EventEmitter {
           activeCount: progress.activeCount,
           orderIndex
         });
+      }
+    }
+
+    if (candidates.length === 0 && !diskPressure && ![...this.activeTasks.values()].some((task) => this.session.items[task.itemId]?.status === "validating")) {
+      setAsidePackages.sort((a, b) => a.until - b.until);
+      for (const { packageId } of setAsidePackages) {
+        const itemId = findEligibleItemId(this.session.packages[packageId]);
+        if (!itemId) continue;
+        this.retryAfterByItem.delete(itemId);
+        return { packageId, itemId };
       }
     }
 
