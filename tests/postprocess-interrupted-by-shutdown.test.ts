@@ -130,6 +130,79 @@ describe("post-processing interrupted before the videos were moved", () => {
     });
   }
 
+  function addBrokenEpisode(context: Awaited<ReturnType<typeof setup>>) {
+    const broken = path.join(context.session.packages.pkg.outputDir, "show.s03e02.rar");
+    fs.writeFileSync(broken, Buffer.alloc(1024, 1));
+    context.session.packages.pkg.itemIds.push("b");
+    context.session.items.b = { ...context.session.items.a, id: "b", url: "https://example.invalid/b", fileName: "show.s03e02.rar", targetPath: broken, fullStatus: "Entpack-Fehler [show.s03e02.rar]: Checksum/CRC-Fehler im Archiv", updatedAt: Date.now() - 3_600_000 };
+    context.settings.failedExtractionCleanupMinutes = 10;
+    return broken;
+  }
+
+  it("still moves the good episodes of a package with a broken archive after the restart", async () => {
+    const context = await setup();
+    addBrokenEpisode(context);
+    const moving = holdMoveUntilAborted((reason) => new Error(`aborted:${reason}`));
+    const first = launch(context);
+    await moving;
+    const running = settle(first);
+    first.prepareForShutdown();
+    await running;
+    vi.restoreAllMocks();
+    const second = launch(context, loadSession(context.storagePaths));
+    await settle(second);
+    await vi.waitFor(() => expect(fs.existsSync(context.target)).toBe(true));
+    expect(second.getSession().items.b.fullStatus).toContain("Entpack-Fehler");
+  });
+
+  it("does not drop an interrupted package when its broken archive is cleaned up", async () => {
+    const context = await setup();
+    const broken = addBrokenEpisode(context);
+    const moving = holdMoveUntilAborted((reason) => new Error(`aborted:${reason}`));
+    const manager = launch(context);
+    await moving;
+    const running = settle(manager);
+    (manager as any).abortPostProcessing("stop");
+    await running;
+    vi.restoreAllMocks();
+    await manager.cleanupFailedExtractionArchives();
+    expect(fs.existsSync(broken)).toBe(false);
+    expect(manager.getSession().packages.pkg).toBeDefined();
+    (manager as any).triggerPendingExtractions();
+    await settle(manager);
+    await vi.waitFor(() => expect(fs.existsSync(context.target)).toBe(true));
+    await vi.waitFor(() => expect(manager.getSession().packages.pkg).toBeUndefined());
+  });
+
+  it("finishes the package when a newer run replaces a slower one", async () => {
+    const context = await setup();
+    const moving = holdMoveUntilAborted((reason) => new Error(reason));
+    const manager = launch(context);
+    await moving;
+    vi.restoreAllMocks();
+    const pkg = manager.getSession().packages.pkg;
+    await (manager as any).runDeferredPostExtraction("pkg", pkg, 1, 0, true, 0);
+    await vi.waitFor(() => expect(fs.existsSync(context.target)).toBe(true));
+    await vi.waitFor(() => expect(manager.getSession().packages.pkg).toBeUndefined());
+  });
+
+  it("keeps the package when the newest run is interrupted after replacing another", async () => {
+    const context = await setup();
+    const moving = holdMoveUntilAborted((reason) => new Error(reason));
+    const manager = launch(context);
+    await moving;
+    const pkg = manager.getSession().packages.pkg;
+    const secondMoving = holdMoveUntilAborted((reason) => new Error(reason));
+    void (manager as any).runDeferredPostExtraction("pkg", pkg, 1, 0, true, 0);
+    await secondMoving;
+    const running = settle(manager);
+    (manager as any).abortPostProcessing("stop");
+    await running;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(manager.getSession().packages.pkg).toBeDefined();
+    expect(fs.existsSync(context.video)).toBe(true);
+  });
+
   it("continues after stop and start without a restart", async () => {
     const context = await setup();
     const moving = holdMoveUntilAborted((reason) => new Error(`aborted:${reason}`));

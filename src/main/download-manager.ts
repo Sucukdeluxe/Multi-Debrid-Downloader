@@ -2293,6 +2293,7 @@ export class DownloadManager extends EventEmitter {
   private healthShuttingDown = false;
   private shutdownPrepared = false;
   private interruptedDeferredPackages = new Set<string>();
+  private latestDeferredRunByPackage = new Map<string, symbol>();
 
   private healthTerminalFailure = false;
 
@@ -11799,6 +11800,7 @@ export class DownloadManager extends EventEmitter {
     }
     this.historyRecordedPackages.delete(packageId);
     this.abortPackagePostProcessing(packageId, "package_removed");
+    this.latestDeferredRunByPackage.delete(packageId);
     this.interruptedDeferredPackages.delete(packageId);
     for (const itemId of itemIds) {
       this.retryAfterByItem.delete(itemId);
@@ -16228,7 +16230,7 @@ export class DownloadManager extends EventEmitter {
   }
 
   private tryFinalizePackageResult(packageId: string): PackageResult | null {
-    if (this.shutdownPrepared) return null;
+    if (this.shutdownPrepared || this.interruptedDeferredPackages.has(packageId)) return null;
     const pkg = this.session.packages[packageId];
     if (!pkg) {
       return null;
@@ -18260,6 +18262,8 @@ export class DownloadManager extends EventEmitter {
       this.setPackagePostProcessLabel(packageId, pkg, nextLabel);
     }
     this.interruptedDeferredPackages.delete(packageId);
+    const deferredRun = Symbol(packageId);
+    this.latestDeferredRunByPackage.set(packageId, deferredRun);
     let interrupted = false;
     const task = this.executeDeferredPostExtraction(packageId, pkg, success, failed, alreadyMarkedExtracted, extractedCount)
       .then((finished) => { interrupted = finished === false; })
@@ -18270,10 +18274,11 @@ export class DownloadManager extends EventEmitter {
         if (tasks?.size === 0) {
           this.packageDeferredPostProcessTasks.delete(packageId);
         }
-        if (interrupted) {
-          if (!this.packageDeferredPostProcessTasks.has(packageId) && this.session.packages[packageId] === pkg) {
-            this.interruptedDeferredPackages.add(packageId);
-          }
+        if (interrupted && this.session.packages[packageId] !== pkg) return;
+        if (interrupted && this.latestDeferredRunByPackage.get(packageId) === deferredRun) {
+          this.interruptedDeferredPackages.add(packageId);
+          pkg.terminalAt = undefined;
+          pkg.postProcessCompletedAt = undefined;
           return;
         }
         this.tryFinalizePackageResult(packageId);
@@ -18625,7 +18630,7 @@ export class DownloadManager extends EventEmitter {
       return true;
     } catch (error) {
       const reason = compactErrorText(error);
-      if (deferredController.signal.aborted) {
+      if (deferredController.signal.aborted && deferredController.signal.reason !== "deferred_replaced") {
         logger.info(`Deferred Post-Extraction unterbrochen, Paket bleibt in der Liste: pkg=${pkg.name}, reason=${reason}`);
         return false;
       }
@@ -18649,7 +18654,7 @@ export class DownloadManager extends EventEmitter {
   }
 
   private applyPackageDoneCleanup(packageId: string): void {
-    if (this.shutdownPrepared) return;
+    if (this.shutdownPrepared || this.interruptedDeferredPackages.has(packageId)) return;
     const policy = this.settings.completedCleanupPolicy;
     if (policy !== "package_done" && policy !== "immediate") {
       return;
