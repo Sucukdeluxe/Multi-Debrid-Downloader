@@ -453,4 +453,83 @@ describe("disk space accounting of running downloads", () => {
     expect(samples.every((sample) => sample.reserved + sample.written >= totalBytes)).toBe(true);
     expect([...internal.diskReservations.getReservedBytesByVolume().values()].reduce((sum: number, value) => sum + Number(value), 0)).toBe(0);
   }, 30_000);
+
+  it("never lets parallel downloads eat into the configured reserve", async () => {
+    const chunk = Buffer.alloc(512 * 1024, 7);
+    const chunks = 8;
+    const fileBytes = chunk.length * chunks;
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Length": String(fileBytes), "Accept-Ranges": "bytes" });
+      let sent = 0;
+      const timer = setInterval(() => {
+        res.write(chunk);
+        sent += 1;
+        if (sent === chunks) {
+          clearInterval(timer);
+          res.end();
+        }
+      }, 400);
+      res.on("close", () => clearInterval(timer));
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const originalFetch = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.startsWith("http://127.0.0.1:")) {
+        return originalFetch(input, init);
+      }
+      if (url.includes("/unrestrict/link")) {
+        const id = /(p\d+)/.exec(decodeURIComponent(String(init?.body ?? "")))?.[1] ?? "p0";
+        return new Response(JSON.stringify({ download: `${base}/${id}.rar`, filename: `${id}.rar`, filesize: fileBytes }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+    const ids = Array.from({ length: 12 }, (_, index) => `p${index}`);
+    const { manager, internal } = setup([{ id: "pkgA", items: ids.map((id) => ({ id, status: "queued" as const })) }]);
+    internal.settings.autoExtract = false;
+    internal.settings.downloadDiskReserveGb = 1;
+    const reserve = 1024 ** 3;
+    const outputDir = internal.session.packages.pkgA.outputDir;
+    let capacity = reserve + fileBytes * 4;
+    const freeBytes = () => {
+      let used = 0;
+      for (const name of fs.readdirSync(outputDir)) {
+        used += fs.statSync(path.join(outputDir, name)).size;
+      }
+      return capacity - used;
+    };
+    internal.diskReservations = new DiskReservationCoordinator({
+      statVolume: async (targetPath) => ({ path: targetPath, volumeKey: "c:\\", freeBytes: freeBytes(), totalBytes: 480 * 1024 ** 3 })
+    });
+    for (const id of ids) {
+      internal.session.items[id].totalBytes = fileBytes;
+    }
+    let lowest = Number.POSITIVE_INFINITY;
+    let mostActive = 0;
+    const sampler = setInterval(() => {
+      lowest = Math.min(lowest, freeBytes());
+      mostActive = Math.max(mostActive, ids.filter((id) => internal.session.items[id]?.status === "downloading").length);
+    }, 25);
+    const completed = () => ids.filter((id) => internal.session.items[id]?.status === "completed").length;
+    try {
+      await manager.start();
+      await vi.waitFor(() => expect(completed()).toBe(4), { timeout: 20_000, interval: 50 });
+      await new Promise((resolve) => setTimeout(resolve, 2_500));
+      expect(completed()).toBe(4);
+      expect(lowest).toBeGreaterThanOrEqual(reserve);
+      capacity = reserve + fileBytes * 12;
+      await vi.waitFor(() => expect(completed()).toBe(12), { timeout: 40_000, interval: 50 });
+    } finally {
+      clearInterval(sampler);
+      server.close();
+    }
+
+    expect(lowest).toBeGreaterThanOrEqual(reserve);
+    expect(mostActive).toBeGreaterThanOrEqual(4);
+  }, 80_000);
 });
