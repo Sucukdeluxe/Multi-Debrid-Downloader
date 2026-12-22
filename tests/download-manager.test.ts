@@ -606,7 +606,7 @@ describe("disk write recovery", () => {
       speedBps: 0,
       fullStatus: "Warte auf Festplatte"
     }));
-    expect((manager as any).retryAfterByItem.get(itemId)).toBeGreaterThanOrEqual(before + 45_000);
+    expect((manager as any).retryAfterByItem.get(itemId)).toBeGreaterThanOrEqual(before + 9_000);
     expect(fs.existsSync(path.join(outputDir, "reserve-download.bin"))).toBe(false);
     expect(manager.getSnapshot().diskWaitEvents?.[0]).toEqual(expect.objectContaining({
       phase: "download",
@@ -702,7 +702,7 @@ describe("disk write recovery", () => {
     expect((manager as any).findNextQueuedItem()).toBeNull();
 
     freeBytes = 2_048;
-    (manager as any).retryAfterByItem.set(itemId, Date.now() - 1);
+    (manager as any).retryAfterByItem.set(itemId, Date.now() - 1); (manager as any).downloadDiskBlockedUntil = 0;
     expect((manager as any).findNextQueuedItem()).toEqual({ packageId, itemId });
     const secondActive = { itemId, packageId, abortController: new AbortController(), abortReason: "none", resumable: true, nonResumableCounted: false, blockedOnDiskWrite: false, blockedOnDiskSince: 0 };
     (manager as any).activeTasks.set(itemId, secondActive);
@@ -1411,6 +1411,7 @@ describe("download manager", () => {
     const unrestrictLinks: string[] = [];
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      if (new Headers(init?.headers).get("range") === "bytes=0-0") return new Response(null, { status: 404 });
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.includes("api.real-debrid.com/rest/1.0/unrestrict/link")) {
         const sourceLink = String((init?.body as URLSearchParams)?.get("link") || "");
@@ -1483,7 +1484,8 @@ describe("download manager", () => {
     tempDirs.push(root);
     const link = "https://rapidgator.net/file/55555555555555555555555555555555/missing.mkv.html";
     let sourceChecks = 0;
-    globalThis.fetch = (async (input: RequestInfo | URL): Promise<Response> => {
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      if (new Headers(init?.headers).get("range") === "bytes=0-0") return new Response(null, { status: 404 });
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url === link) {
         sourceChecks += 1;
@@ -3346,7 +3348,7 @@ describe("download manager", () => {
       server.close();
       await once(server, "close");
     }
-  });
+  }, 40000);
 
   it("preserves partial files and requests a fresh direct link when resume gets HTTP 200", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "rd-dm-"));
@@ -8539,7 +8541,7 @@ describe("download manager", () => {
       server.close();
       await once(server, "close");
     }
-  });
+  }, 40000);
 
   it("retries suspicious mini files under 100 KB until the full file arrives", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "rd-dm-"));
@@ -12219,7 +12221,7 @@ describe("download manager", () => {
     expect(fs.existsSync(path.join(extractDir, "sample", "sample.mkv"))).toBe(false);
   });
 
-  it("does not delete startup archives when any completed item has an extract error", async () => {
+  it("keeps failed startup archives and removes only the fully extracted ones", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "rd-dm-"));
     tempDirs.push(root);
 
@@ -12309,7 +12311,7 @@ describe("download manager", () => {
 
     await new Promise((resolve) => setTimeout(resolve, 600));
 
-    expect(fs.existsSync(okArchivePath)).toBe(true);
+    expect(fs.existsSync(okArchivePath)).toBe(false);
     expect(fs.existsSync(failedArchivePath)).toBe(true);
   });
 

@@ -2247,6 +2247,14 @@ function isRapidgatorNotFoundUrl(urlText: string): boolean {
   }
 }
 
+function isRapidgatorPremiumPageUrl(urlText: string): boolean {
+  try {
+    return isRapidgatorLink(urlText) && /^\/article\/premium\/?$/i.test(new URL(urlText).pathname);
+  } catch {
+    return false;
+  }
+}
+
 function isRapidgatorNotFoundHtml(html: string): boolean {
   return RG_FILE_NOT_FOUND_RE.test(html) || RG_OFFLINE_HTML_RE.test(html);
 }
@@ -2255,7 +2263,8 @@ async function evaluateRapidgatorOnlineResponse(
   response: Response,
   link: string,
   fileId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onSourcePageMissing?: () => void
 ): Promise<RapidgatorCheckResult | null> {
   const finalUrl = response.url || link;
   const hasSameFileId = finalUrl.toLowerCase().includes(fileId.toLowerCase());
@@ -2277,6 +2286,7 @@ async function evaluateRapidgatorOnlineResponse(
     return { online: false, fileName: "", fileSizeBytes: null };
   }
   if (!hasSameFileId) {
+    if (isRapidgatorPremiumPageUrl(finalUrl)) onSourcePageMissing?.();
     return null;
   }
 
@@ -2304,7 +2314,8 @@ export function parseRapidgatorFileSize(value: string | null | undefined): numbe
 
 export async function checkRapidgatorOnline(
   link: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onSourcePageMissing?: () => void
 ): Promise<RapidgatorCheckResult | null> {
   if (!isRapidgatorLink(link)) {
     return null;
@@ -2346,7 +2357,7 @@ export async function checkRapidgatorOnline(
         return null;
       }
 
-      return await evaluateRapidgatorOnlineResponse(response, link, fileId, signal);
+      return await evaluateRapidgatorOnlineResponse(response, link, fileId, signal, onSourcePageMissing);
     } catch (error) {
       const errorText = compactErrorText(error);
       if (signal?.aborted || (/aborted/i.test(errorText) && !/timeout/i.test(errorText))) throw error;

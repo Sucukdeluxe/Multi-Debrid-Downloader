@@ -209,6 +209,8 @@ const ARCHIVE_SETTLE_POLL_MS = 250;
 const ARCHIVE_SETTLE_MAX_WAIT_MS = 5000;
 
 const MAX_SAME_DIRECT_URL_ATTEMPTS = 3;
+const SOURCE_PAGE_MISSING_MIN_CONFIRMATIONS = 4;
+const SOURCE_PAGE_MISSING_MIN_DURATION_MS = 60 * 60_000;
 
 const MAX_HTTP416_FRESH_RESTARTS = 2;
 const HTTP416_FRESH_RESTART_DELAY_MS = 8000;
@@ -993,6 +995,10 @@ function isProviderBusyUnrestrictError(errorText: string): boolean {
     || text.includes("zu viele aktive")
     || text.includes("zu viele gleichzeitige")
     || text.includes("zu viele downloads");
+}
+
+function isRealDebridUnavailableFileError(errorText: string): boolean {
+  return /\bunavailable_file\b/i.test(String(errorText || ""));
 }
 
 function isHosterUnavailableError(errorText: string): boolean {
@@ -2299,6 +2305,7 @@ export class DownloadManager extends EventEmitter {
   private retryAfterByItem = new Map<string, number>();
 
   private sourceAvailabilityRecheckAt = new Map<string, number>();
+  private sourcePageMissingByItem = new Map<string, { firstAt: number; confirmations: number }>();
 
   private backgroundAvailabilityTimer: NodeJS.Timeout | null = null;
 
@@ -2357,6 +2364,15 @@ export class DownloadManager extends EventEmitter {
     }
     entry.reuseCount += 1;
     return { unrestricted: entry.unrestricted, reuseCount: entry.reuseCount };
+  }
+
+  private dropCachedDirectLinkAfterFailedAttempts(item: DownloadItem): void {
+    if (item.provider === "realdebrid" && isRealDebridSustainedFairUse()) return;
+    this.cachedDirectLinkByItem.delete(item.id);
+  }
+
+  private countsAsProviderFailure(errorText: string): boolean {
+    return isProviderUnrestrictFailure(errorText) && !isRealDebridUnavailableFileError(errorText);
   }
 
   private shouldInvalidateCachedDirectLinkOnError(error: unknown, errorText: string): boolean {
@@ -4224,6 +4240,7 @@ export class DownloadManager extends EventEmitter {
       }
       this.retryAfterByItem.delete(itemId);
       this.sourceAvailabilityRecheckAt.delete(itemId);
+      this.sourcePageMissingByItem.delete(itemId);
       this.retryStateByItem.delete(itemId);
       this.dropItemContribution(itemId);
       if (!hasActiveTask) {
@@ -4269,6 +4286,7 @@ export class DownloadManager extends EventEmitter {
     }
     this.retryAfterByItem.delete(itemId);
     this.sourceAvailabilityRecheckAt.delete(itemId);
+    this.sourcePageMissingByItem.delete(itemId);
     this.retryStateByItem.delete(itemId);
     this.dropItemContribution(itemId);
     if (!hasActiveTask) {
@@ -4443,6 +4461,7 @@ export class DownloadManager extends EventEmitter {
     }
     this.retryAfterByItem.clear();
     this.sourceAvailabilityRecheckAt.clear();
+    this.sourcePageMissingByItem.clear();
     this.providerStartReservations.clear();
     this.pacedStartReservationByItem.clear();
     this.retryStateByItem.clear();
@@ -4686,6 +4705,7 @@ export class DownloadManager extends EventEmitter {
 
         this.retryAfterByItem.delete(itemId);
         this.sourceAvailabilityRecheckAt.delete(itemId);
+        this.sourcePageMissingByItem.delete(itemId);
         this.retryStateByItem.delete(itemId);
       }
 
@@ -5163,9 +5183,16 @@ export class DownloadManager extends EventEmitter {
     try {
       const checkSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
       if (isRapidgatorSourceLink(item.url)) {
-        const result = await checkRapidgatorOnline(item.url, checkSignal);
-        if (result) item.onlineCheckedAt = checkedAt;
-        return result && !result.online ? "hoster" : null;
+        let pageMissing = false;
+        const result = await checkRapidgatorOnline(item.url, checkSignal, () => { pageMissing = true; });
+        if (result) {
+          item.onlineCheckedAt = checkedAt;
+          this.sourcePageMissingByItem.delete(item.id);
+          return result.online ? null : "hoster";
+        }
+        return pageMissing && isRealDebridUnavailableFileError(errorText) && this.confirmMissingSourcePage(item.id, checkedAt)
+          ? "hoster"
+          : null;
       }
       if (isDdownloadLink(item.url)) {
         const result = await checkDdownloadOnline(item.url, checkSignal);
@@ -5183,6 +5210,14 @@ export class DownloadManager extends EventEmitter {
       logger.warn(`Quelllink-Nachprüfung fehlgeschlagen: item=${item.fileName || item.id}, error=${compactErrorText(error)}`);
       return null;
     }
+  }
+
+  private confirmMissingSourcePage(itemId: string, now: number): boolean {
+    const entry = this.sourcePageMissingByItem.get(itemId) || { firstAt: now, confirmations: 0 };
+    entry.confirmations += 1;
+    this.sourcePageMissingByItem.set(itemId, entry);
+    return entry.confirmations >= SOURCE_PAGE_MISSING_MIN_CONFIRMATIONS
+      && now - entry.firstAt >= SOURCE_PAGE_MISSING_MIN_DURATION_MS;
   }
 
   private markItemOfflineAndSkipRelated(
@@ -5206,6 +5241,7 @@ export class DownloadManager extends EventEmitter {
     this.retryAfterByItem.delete(item.id);
     this.retryStateByItem.delete(item.id);
     this.sourceAvailabilityRecheckAt.delete(item.id);
+    this.sourcePageMissingByItem.delete(item.id);
     if (this.runItemIds.has(item.id)) this.recordRunOutcome(item.id, "failed");
 
     const packageItems = pkg.itemIds
@@ -5234,6 +5270,7 @@ export class DownloadManager extends EventEmitter {
       this.retryAfterByItem.delete(related.id);
       this.retryStateByItem.delete(related.id);
       this.sourceAvailabilityRecheckAt.delete(related.id);
+      this.sourcePageMissingByItem.delete(related.id);
       if (!relatedActive) {
         this.releaseTargetPath(related.id);
       }
@@ -8392,6 +8429,7 @@ export class DownloadManager extends EventEmitter {
       this.runItemIds.delete(itemId);
       this.retryAfterByItem.delete(itemId);
       this.sourceAvailabilityRecheckAt.delete(itemId);
+      this.sourcePageMissingByItem.delete(itemId);
       this.retryStateByItem.delete(itemId);
 
       item.status = "queued";
@@ -8481,6 +8519,7 @@ export class DownloadManager extends EventEmitter {
       this.runOutcomes.delete(itemId);
       this.retryAfterByItem.delete(itemId);
       this.sourceAvailabilityRecheckAt.delete(itemId);
+      this.sourcePageMissingByItem.delete(itemId);
       this.retryStateByItem.delete(itemId);
 
       item.status = "queued";
@@ -8587,6 +8626,7 @@ export class DownloadManager extends EventEmitter {
       item.updatedAt = nowMs();
       this.retryAfterByItem.delete(itemId);
       this.sourceAvailabilityRecheckAt.delete(itemId);
+      this.sourcePageMissingByItem.delete(itemId);
       this.retryStateByItem.delete(itemId);
       this.releaseTargetPath(itemId);
       this.recordRunOutcome(itemId, "cancelled");
@@ -11740,6 +11780,7 @@ export class DownloadManager extends EventEmitter {
     for (const itemId of itemIds) {
       this.retryAfterByItem.delete(itemId);
       this.sourceAvailabilityRecheckAt.delete(itemId);
+      this.sourcePageMissingByItem.delete(itemId);
       this.retryStateByItem.delete(itemId);
       this.releaseTargetPath(itemId);
       this.dropItemContribution(itemId);
@@ -13319,7 +13360,7 @@ export class DownloadManager extends EventEmitter {
             if (offlineConfirmation) {
               throw new Error(`source_link_offline:${offlineConfirmation}:${errText}`);
             }
-            if (isProviderUnrestrictFailure(errText) && !isHosterUnavailableError(errText) && !parseRealDebridFileCooldownRetry(errText)) {
+            if (this.countsAsProviderFailure(errText) && !isHosterUnavailableError(errText) && !parseRealDebridFileCooldownRetry(errText)) {
               this.recordProviderFailure(cooldownProvider);
               const backoffKind = classifyProviderUnrestrictBackoff(errText);
               if (backoffKind) {
@@ -13355,6 +13396,7 @@ export class DownloadManager extends EventEmitter {
           this.realDebridPackageDeferUntil.delete(item.packageId);
           this.realDebridRecoveryAttemptsByItem.delete(item.id);
           this.realDebridFairUseLocksByItem.delete(item.id);
+          this.sourcePageMissingByItem.delete(item.id);
           if (unrestricted.unlockedFromFairUse) {
             this.realDebridPackageFairUseStreak.clear();
             this.realDebridPackageDeferUntil.clear();
@@ -14272,7 +14314,7 @@ export class DownloadManager extends EventEmitter {
             item.retries += 1;
             const failureProvider = this.getProviderFailureKeyForItem(item);
             const isDebridLinkError = /debrid-link|debrid_link/i.test(errorText) || failureProvider === "debridlink";
-            if (!isDebridLinkError) {
+            if (!isDebridLinkError && this.countsAsProviderFailure(errorText)) {
               this.recordProviderFailure(failureProvider);
               if (isProviderBusyUnrestrictError(errorText) || isTemporaryUnrestrictError(errorText)) {
                 const busyCooldownMs = isTemporaryUnrestrictError(errorText)
@@ -14674,6 +14716,7 @@ export class DownloadManager extends EventEmitter {
           await sleep(retryDelayWithJitter(attempt, 200));
           continue;
         }
+        this.dropCachedDirectLinkAfterFailedAttempts(item);
         throw error;
       } finally {
         if (skipTlsVerify) releaseTlsSkip();
@@ -14770,6 +14813,7 @@ export class DownloadManager extends EventEmitter {
           await sleep(retryDelayWithJitter(attempt, 250));
           continue;
         }
+        this.dropCachedDirectLinkAfterFailedAttempts(item);
         if (this.settings.autoReconnect && [429, 503].includes(response.status)) {
           this.requestReconnect(`HTTP ${response.status}`);
           logAttemptEvent("WARN", "Reconnect angefordert wegen HTTP-Status", {
