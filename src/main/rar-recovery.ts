@@ -110,6 +110,43 @@ export async function repairRarWithPasswords(
 }
 
 export const RAR_RECOVERY_TOTAL_TIMEOUT_MS = 180_000;
+const RAR_RECOVERY_MAX_ATTEMPT_TIMEOUT_MS = 600_000;
+const RAR_RECOVERY_MAX_TOTAL_TIMEOUT_MS = 900_000;
+const RAR_RECOVERY_TIMEOUT_PER_GIB_MS = 120_000;
+const RAR_RECOVERY_FAILED_SETS_LIMIT = 500;
+const GIBIBYTE = 1024 ** 3;
+
+export function rarRecoveryAttemptTimeoutMs(volumeBytes: number): number {
+  return Math.min(RAR_RECOVERY_MAX_ATTEMPT_TIMEOUT_MS, 60_000 + Math.ceil(Math.max(0, volumeBytes) / GIBIBYTE * RAR_RECOVERY_TIMEOUT_PER_GIB_MS));
+}
+
+export function rarRecoveryTotalTimeoutMs(archiveBytes: number): number {
+  return Math.min(RAR_RECOVERY_MAX_TOTAL_TIMEOUT_MS, Math.max(RAR_RECOVERY_TOTAL_TIMEOUT_MS, 120_000 + Math.ceil(Math.max(0, archiveBytes) / GIBIBYTE * RAR_RECOVERY_TIMEOUT_PER_GIB_MS)));
+}
+
+const unrecoverableRarSets = new Set<string>();
+
+async function describeRarSet(volumes: string[]): Promise<string> {
+  const parts = await Promise.all(volumes.map(async (volume) => {
+    const stat = await fs.stat(volume);
+    return `${volume.toLowerCase()}|${stat.size}|${stat.mtimeMs}`;
+  }));
+  return parts.sort().join("\n");
+}
+
+export async function isRarSetUnrecoverable(volumes: string[]): Promise<boolean> {
+  return unrecoverableRarSets.has(await describeRarSet(volumes).catch(() => ""));
+}
+
+export async function markRarSetUnrecoverable(volumes: string[]): Promise<void> {
+  const description = await describeRarSet(volumes).catch(() => "");
+  if (!description) return;
+  unrecoverableRarSets.add(description);
+  for (const oldest of unrecoverableRarSets) {
+    if (unrecoverableRarSets.size <= RAR_RECOVERY_FAILED_SETS_LIMIT) break;
+    unrecoverableRarSets.delete(oldest);
+  }
+}
 
 export async function selectRarRepairPasswords(
   source: string,
