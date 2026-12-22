@@ -1,4 +1,6 @@
+import { once } from "node:events";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -391,4 +393,64 @@ describe("disk space accounting of running downloads", () => {
     internal.noteDownloadDiskAdmitted();
     expect(info.mock.calls.filter(([message]) => String(message).includes("Wartezeit auf Speicherplatz"))).toHaveLength(1);
   });
+
+  it("shrinks the reservation while the scheduler runs a real download", async () => {
+    const chunk = Buffer.alloc(1024 * 1024, 7);
+    const chunks = 8;
+    const totalBytes = chunk.length * chunks;
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Length": String(totalBytes), "Accept-Ranges": "bytes" });
+      let sent = 0;
+      const timer = setInterval(() => {
+        res.write(chunk);
+        sent += 1;
+        if (sent === chunks) {
+          clearInterval(timer);
+          res.end();
+        }
+      }, 700);
+      res.on("close", () => clearInterval(timer));
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const directUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}/file.rar`;
+    const originalFetch = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.startsWith("http://127.0.0.1:")) {
+        return originalFetch(input, init);
+      }
+      if (url.includes("/unrestrict/link")) {
+        return new Response(JSON.stringify({ download: directUrl, filename: "a1.rar", filesize: totalBytes }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+    const { manager, internal } = setup([{ id: "pkgA", items: [{ id: "a1", status: "queued" }] }]);
+    internal.settings.autoExtract = false;
+    internal.settings.downloadDiskReserveGb = 1;
+    internal.session.items.a1.totalBytes = totalBytes;
+    const samples: Array<{ reserved: number; written: number }> = [];
+    const sampler = setInterval(() => {
+      const item = internal.session.items.a1;
+      const lease = internal.diskLeasesByOwner.get("a1");
+      if (item?.status === "downloading" && lease) {
+        samples.push({ reserved: lease.reservedBytes, written: item.downloadedBytes });
+      }
+    }, 50);
+    try {
+      await manager.start();
+      await vi.waitFor(() => expect(internal.session.items.a1?.status ?? "completed").toBe("completed"), { timeout: 20_000, interval: 50 });
+    } finally {
+      clearInterval(sampler);
+      server.close();
+    }
+
+    expect(samples[0].reserved).toBe(totalBytes);
+    expect(samples.at(-1)!.reserved).toBeLessThanOrEqual(totalBytes / 2);
+    expect(samples.every((sample) => sample.reserved + sample.written >= totalBytes)).toBe(true);
+    expect([...internal.diskReservations.getReservedBytesByVolume().values()].reduce((sum: number, value) => sum + Number(value), 0)).toBe(0);
+  }, 30_000);
 });
