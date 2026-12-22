@@ -131,13 +131,13 @@ function lockNext(internal: Record<string, any>, now: number, parkMs: number): s
   const itemId = String(next?.itemId || "");
   if (itemId) {
     internal.noteRealDebridItemFairUseLock(itemId);
-    internal.noteRealDebridPackageFairUseFailure(next.packageId, now, true);
+    internal.noteRealDebridPackageFairUseFailure(next.packageId, now);
     internal.retryAfterByItem.set(itemId, now + parkMs);
   }
   return itemId;
 }
 
-async function receiveFairUseAnswer(): Promise<void> {
+async function receiveFairUseAnswer(name = "locked"): Promise<void> {
   globalThis.fetch = (async () => new Response(JSON.stringify({ error: "fair_usage_limit", error_code: 36 }), {
     status: 440,
     headers: { "Content-Type": "application/json" }
@@ -149,7 +149,7 @@ async function receiveFairUseAnswer(): Promise<void> {
     providerOrder: ["realdebrid"],
     autoProviderFallback: false
   };
-  await expect(new DebridService(settings as never).unrestrictLink("https://rapidgator.net/file/locked/locked.rar")).rejects.toThrow(/Fair Use/);
+  await expect(new DebridService(settings as never).unrestrictLink(`https://rapidgator.net/file/${name}/${name}.rar`)).rejects.toThrow(/Fair Use/);
 }
 
 function startNext(internal: Record<string, any>): { packageId: string; itemId: string } | null {
@@ -164,7 +164,7 @@ function finishLocked(internal: Record<string, any>, started: { packageId: strin
   internal.activeTasks.delete(started.itemId);
   internal.session.items[started.itemId].status = "queued";
   internal.noteRealDebridItemFairUseLock(started.itemId);
-  internal.noteRealDebridPackageFairUseFailure(started.packageId, Date.now(), true);
+  internal.noteRealDebridPackageFairUseFailure(started.packageId, Date.now());
   internal.retryAfterByItem.set(started.itemId, Date.now() + 10 * 60_000);
 }
 
@@ -197,6 +197,56 @@ describe("Real-Debrid fair use probe limit per package", () => {
     expect(Object.fromEntries(checked)).toEqual({ a: 3, b: 3, c: 3, d: 3 });
   });
 
+  it("checks a package that was locked before with one file and only one such package at a time", () => {
+    vi.useFakeTimers({ now: new Date("2026-12-21T16:00:00.000Z") });
+    try {
+      const { internal } = createTestManager(packages.slice(0, 3));
+      for (const packageId of ["a", "b"]) {
+        for (let index = 1; index <= 3; index += 1) {
+          internal.noteRealDebridItemFairUseLock(`${packageId}${index}`);
+          internal.noteRealDebridPackageFairUseFailure(packageId, Date.now());
+        }
+      }
+      vi.setSystemTime(Date.now() + 11 * 60_000);
+      const started = Array.from({ length: 6 }, () => startNext(internal)!);
+      const locked = started.filter((entry) => entry.packageId !== "c");
+      expect(locked).toHaveLength(1);
+      finishLocked(internal, locked[0]);
+      const next = Array.from({ length: 2 }, () => startNext(internal)!);
+      expect(next.filter((entry) => entry.packageId !== "c")).toHaveLength(1);
+      expect(next.some((entry) => entry.packageId === locked[0].packageId)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("checks new packages with one file during a wave of locks", async () => {
+    const { internal } = createTestManager(packages);
+    for (let index = 0; index < 5; index += 1) await receiveFairUseAnswer(`locked${index}`);
+    const started = Array.from({ length: 4 }, () => startNext(internal)!);
+    expect(started.map((entry) => entry.packageId).sort()).toEqual(["a", "b", "c", "d"]);
+    expect(startNext(internal)).toBeNull();
+    for (const entry of started) finishLocked(internal, entry);
+    expect(startNext(internal)).toBeNull();
+  }, 60_000);
+
+  it("gives a released package all slots again", () => {
+    vi.useFakeTimers({ now: new Date("2026-12-21T16:00:00.000Z") });
+    try {
+      const { internal } = createTestManager([packages[0]]);
+      for (let index = 1; index <= 3; index += 1) internal.noteRealDebridPackageFairUseFailure("a", Date.now());
+      expect(startNext(internal)).toBeNull();
+      vi.setSystemTime(Date.now() + 11 * 60_000);
+      const probe = startNext(internal)!;
+      expect(startNext(internal)).toBeNull();
+      internal.session.items[probe.itemId].status = "downloading";
+      internal.clearRealDebridPackageLock("a");
+      expect(Array.from({ length: 5 }, () => startNext(internal)?.packageId)).toEqual(["a", "a", "a", "a", "a"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("gives all slots to one package while nothing is locked", () => {
     const { internal } = createTestManager([packages[0]]);
     const started = Array.from({ length: 6 }, () => startNext(internal)?.packageId);
@@ -221,9 +271,9 @@ describe("Real-Debrid fair use probe fairness", () => {
     try {
       const { internal } = createTestManager([{ id: "pkg", items: queuedItems(7) }]);
       const probed: string[] = [];
-      for (let cycle = 0; cycle < 3; cycle += 1) {
-        for (let index = 0; index < 3; index += 1) {
-          probed.push(lockNext(internal, Date.now(), 10 * 60_000));
+      for (let cycle = 0; cycle < 7; cycle += 1) {
+        for (let itemId = lockNext(internal, Date.now(), 10 * 60_000); itemId; itemId = lockNext(internal, Date.now(), 10 * 60_000)) {
+          probed.push(itemId);
         }
         vi.setSystemTime(Date.now() + 10 * 60_000 + 1_000);
       }
