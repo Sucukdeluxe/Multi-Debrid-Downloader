@@ -106,6 +106,10 @@
         "to": "process-host-worker.cjs"
       },
       {
+        "from": "resources/download-stream-worker.cjs",
+        "to": "download-stream-worker.cjs"
+      },
+      {
         "from": "resources/licenses",
         "to": "licenses"
       },

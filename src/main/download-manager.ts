@@ -72,6 +72,8 @@ function releaseTlsSkip(): void {
 import { cleanupCancelledPackageArtifactsAsync, removeDownloadLinkArtifacts, removeSampleArtifacts } from "./cleanup";
 import { planDownloadCompletion, reconcileFinalizedSize, validateDownloadedFileCompletion } from "./download-completion";
 import { downloadWithProxySegments, type ProxyFallbackReason } from "./proxy-segmented-download";
+import { downloadWorkerEnabled, openWorkerDownload, shutdownDownloadWorkers, type WorkerDownloadHandle } from "./download-worker-host";
+import { getNetworkProxyState } from "./network-proxy";
 import { DIRECT_HTTP_USER_AGENT } from "./direct-http-fallback";
 import { formatSpeed, speedLimitBytesPerSecond } from "../shared/speed-format";
 import { AllDebridWebUnrestrictor, BestDebridWebUnrestrictor, DebridService, MegaWebUnrestrictor, RealDebridWebUnrestrictor, checkDdownloadOnline, checkOneFichierLinks, checkRapidgatorOnline, fetchAllDebridHostInfo, filenameFromDdownloadUrlPath, getAvailableDebridLinkApiKeys, getAvailableMegaDebridAccounts, getAvailableRealDebridAccounts, getMegaDebridAccountCooldownState, getMegaDebridInFlightCountForMode, getRealDebridAccountAttemptTimeoutMs, getRealDebridParisDayKey, getRealDebridPoolLimitStatus, isDdownloadLink, isOneFichierLink, isRealDebridAccountBlockedForStart, isRealDebridFairUseProbing, isRealDebridSustainedFairUse, msUntilNextRealDebridDailyReset, pruneExpiredDebridLinkRuntimeState, pruneExpiredMegaDebridRuntimeState, pruneExpiredRealDebridRuntimeState, releaseRealDebridAccountCooldown, resetRealDebridFairUseRuntimeState, REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS, REAL_DEBRID_FAIR_USAGE_PACING_MAX_WAIT_MS, REAL_DEBRID_FAIR_USAGE_RETRY_MS, type DdownloadCheckResult, type OneFichierCheckResult } from "./debrid";
@@ -9936,6 +9938,7 @@ export class DownloadManager extends EventEmitter {
     this.rotationListenerActive = false;
     this.metadataChecksActive = false;
     this.stopBackgroundAvailabilityChecks();
+    void shutdownDownloadWorkers();
     this.clearPersistTimer();
     if (this.stateEmitTimer) {
       clearTimeout(this.stateEmitTimer);
@@ -16962,23 +16965,63 @@ export class DownloadManager extends EventEmitter {
         });
       }
 
-      let response: Response;
+      const useWorkerStream = downloadWorkerEnabled()
+        && !this.settings.proxyDownloadEnabled
+        && getNetworkProxyState().status === "disabled";
+      let workerHandle: WorkerDownloadHandle | null = null;
+      let response: {
+        status: number;
+        ok: boolean;
+        statusText: string;
+        headers: { get(name: string): string | null };
+        text(): Promise<string>;
+        arrayBuffer(): Promise<ArrayBuffer>;
+        body: ReadableStream<Uint8Array> | null;
+      };
       const connectTimeoutMs = getDownloadConnectTimeoutMs();
       let connectTimer: NodeJS.Timeout | null = null;
       const connectAbortController = new AbortController();
-      if (skipTlsVerify) acquireTlsSkip();
+      if (!useWorkerStream && skipTlsVerify) acquireTlsSkip();
       try {
-        if (connectTimeoutMs > 0) {
-          connectTimer = setTimeout(() => {
-            connectAbortController.abort("connect_timeout");
-          }, connectTimeoutMs);
+        if (useWorkerStream) {
+          workerHandle = await openWorkerDownload({
+            url: directUrl,
+            headers,
+            skipTlsVerify,
+            connectTimeoutMs,
+            signal: active.abortController.signal
+          });
+          const handleRef = workerHandle;
+          response = {
+            status: handleRef.status,
+            ok: handleRef.ok,
+            statusText: handleRef.statusText,
+            headers: handleRef.headers,
+            text: async () => handleRef.errorText,
+            arrayBuffer: async () => new ArrayBuffer(0),
+            body: {
+              cancel: async () => {
+                handleRef.cancel("cancelled");
+              }
+            } as unknown as ReadableStream<Uint8Array>
+          };
+        } else {
+          if (connectTimeoutMs > 0) {
+            connectTimer = setTimeout(() => {
+              connectAbortController.abort("connect_timeout");
+            }, connectTimeoutMs);
+          }
+          response = await fetch(directUrl, {
+            method: "GET",
+            headers,
+            signal: AbortSignal.any([active.abortController.signal, connectAbortController.signal])
+          });
         }
-        response = await fetch(directUrl, {
-          method: "GET",
-          headers,
-          signal: AbortSignal.any([active.abortController.signal, connectAbortController.signal])
-        });
       } catch (error) {
+        if (workerHandle) {
+          workerHandle.cancel("connect_error");
+          workerHandle = null;
+        }
         if (active.abortController.signal.aborted || String(error).includes("aborted:")) {
           throw error;
         }
@@ -16997,7 +17040,7 @@ export class DownloadManager extends EventEmitter {
         this.dropCachedDirectLinkAfterFailedAttempts(item);
         throw error;
       } finally {
-        if (skipTlsVerify) releaseTlsSkip();
+        if (!useWorkerStream && skipTlsVerify) releaseTlsSkip();
         if (connectTimer) {
           clearTimeout(connectTimer);
         }
@@ -17296,6 +17339,196 @@ export class DownloadManager extends EventEmitter {
           }
         }
 
+        if (workerHandle) {
+          const handleRef = workerHandle;
+          const preAllocateBytes = writeMode === "w" && item.totalBytes && item.totalBytes > 0 && process.platform === "win32"
+            ? item.totalBytes
+            : 0;
+          preAllocated = preAllocateBytes > 0;
+          written = writeMode === "a" ? existingBytes : 0;
+          const stallTimeoutMs = getDownloadStallTimeoutMs();
+          const lowThroughputTimeoutMs = getLowThroughputTimeoutMs();
+          const lowThroughputMinBytes = getLowThroughputMinBytes();
+          const computeWorkerSpeedLimitBps = (): number => {
+            const limitKbps = this.getEffectiveSpeedLimitKbps();
+            if (limitKbps <= 0) return 0;
+            const totalBps = speedLimitBytesPerSecond(limitKbps);
+            if (this.settings.speedLimitMode === "per_download") {
+              return Math.max(1024, Math.floor(totalBps));
+            }
+            return Math.max(1024, Math.floor(totalBps / Math.max(1, this.activeTasks.size)));
+          };
+          const recordWorkerTrafficDelta = (delta: number): void => {
+            if (delta <= 0) return;
+            this.session.totalDownloadedBytes += delta;
+            this.sessionDownloadedBytes += delta;
+            this.settings.totalDownloadedAllTime += delta;
+            this.itemContributedBytes.set(active.itemId, (this.itemContributedBytes.get(active.itemId) || 0) + delta);
+            this.recordProviderDownloadedBytes(
+              item.provider,
+              delta,
+              item.providerAccountId,
+              item.providerAccountLabel
+            );
+            this.recordSpeed(delta, item.packageId, active.itemId);
+          };
+          let lastPackageLogAt = 0;
+          let lastLoggedPercent = -1;
+          let lastWorkerPaused = Boolean(this.session.paused && this.session.running);
+          let lastWorkerLimitBps = computeWorkerSpeedLimitBps();
+          if (lastWorkerPaused) {
+            handleRef.pause();
+          }
+          const controlTimer = setInterval(() => {
+            if (active.abortController.signal.aborted) {
+              return;
+            }
+            if (this.session.reconnectUntil > 0 && this.reconnectActive()) {
+              active.abortReason = "reconnect";
+              active.abortController.abort("reconnect");
+              handleRef.cancel("reconnect");
+              return;
+            }
+            const shouldPause = Boolean(this.session.paused && this.session.running);
+            if (shouldPause !== lastWorkerPaused) {
+              lastWorkerPaused = shouldPause;
+              if (shouldPause) {
+                handleRef.pause();
+                item.status = "paused";
+                item.fullStatus = "Pausiert";
+                item.speedBps = 0;
+                item.updatedAt = nowMs();
+                this.markItemDirty(active.itemId, item.packageId);
+                this.emitState();
+              } else {
+                handleRef.resume();
+                item.status = "downloading";
+                item.fullStatus = "Download läuft";
+                item.updatedAt = nowMs();
+                this.markItemDirty(active.itemId, item.packageId);
+                this.emitState();
+              }
+            }
+            const nextLimitBps = computeWorkerSpeedLimitBps();
+            if (nextLimitBps !== lastWorkerLimitBps) {
+              lastWorkerLimitBps = nextLimitBps;
+              handleRef.setSpeedLimit(nextLimitBps);
+            }
+          }, 200);
+          try {
+            const doneResult = await handleRef.streamToFile({
+              targetPath: effectiveTargetPath,
+              writeMode,
+              preAllocateBytes,
+              existingBytes,
+              expectedTotal: completionPlan.expectedTotal || 0,
+              canFinishEarly: Boolean(completionPlan.canFinishEarly && completionPlan.expectedTotal),
+              expectsHtml: expectsHtmlFile(item.fileName || effectiveTargetPath),
+              stallTimeoutMs,
+              lowThroughputTimeoutMs,
+              lowThroughputMinBytes,
+              speedLimitBps: lastWorkerLimitBps,
+              writeBufferSize: WRITE_BUFFER_SIZE,
+              allocationUnitSize: ALLOCATION_UNIT_SIZE,
+              writeFlushTimeoutMs: WRITE_FLUSH_TIMEOUT_MS,
+              streamHighWaterMark: STREAM_HIGH_WATER_MARK,
+              diskBusyStatusThresholdMs: DISK_BUSY_STATUS_THRESHOLD_MS,
+              progressIntervalMs: Math.max(150, DOWNLOAD_LIVE_UPDATE_INTERVAL_MS),
+              signal: active.abortController.signal,
+              onProgress: (progress) => {
+                const nowTick = nowMs();
+                if (progress.deltaBytes > 0) {
+                  active.lastProgressAt = nowTick;
+                  recordWorkerTrafficDelta(progress.deltaBytes);
+                }
+                written = progress.written;
+                active.blockedOnDiskWrite = progress.diskBusy;
+                if (progress.diskBusy) {
+                  if (!active.blockedOnDiskSince) active.blockedOnDiskSince = nowTick;
+                } else {
+                  active.blockedOnDiskSince = 0;
+                }
+                if (this.session.paused && this.session.running) {
+                  item.status = "paused";
+                  item.speedBps = 0;
+                  item.fullStatus = "Pausiert";
+                } else {
+                  item.status = "downloading";
+                  item.downloadedBytes = written;
+                  const currentPercent = item.totalBytes ? Math.max(0, Math.min(100, Math.floor((written / item.totalBytes) * 100))) : 0;
+                  item.progressPercent = currentPercent;
+                  if (progress.diskBusy) {
+                    item.speedBps = 0;
+                    item.fullStatus = "Warte auf Festplatte";
+                  } else if (progress.waitingForData) {
+                    item.speedBps = 0;
+                    item.fullStatus = "Warte auf Daten";
+                  } else {
+                    item.speedBps = Math.max(0, Math.floor(progress.speedBps));
+                    if (item.fullStatus !== "Download läuft") {
+                      item.fullStatus = "Download läuft";
+                    }
+                  }
+                  if (
+                    currentPercent >= lastLoggedPercent + 10
+                    || nowTick - lastPackageLogAt >= 5000
+                    || (item.totalBytes ? written >= item.totalBytes : false)
+                  ) {
+                    lastPackageLogAt = nowTick;
+                    lastLoggedPercent = currentPercent;
+                    logAttemptEvent("INFO", "Download-Fortschritt", {
+                      attempt,
+                      written,
+                      totalBytes: item.totalBytes,
+                      percent: currentPercent,
+                      speedBps: item.speedBps,
+                      diskBusy: progress.diskBusy
+                    });
+                  }
+                }
+                item.updatedAt = nowTick;
+                this.markItemDirty(active.itemId, item.packageId);
+                this.emitState();
+              }
+            });
+            if (doneResult.finalDeltaBytes > 0) {
+              recordWorkerTrafficDelta(doneResult.finalDeltaBytes);
+            }
+            written = doneResult.written;
+            item.downloadedBytes = written;
+            if (item.totalBytes && item.totalBytes > 0) {
+              item.progressPercent = Math.max(0, Math.min(100, Math.floor((written / item.totalBytes) * 100)));
+            }
+          } catch (workerError) {
+            const errObj = workerError as Error & { isHtmlBody?: boolean; finalDeltaBytes?: number; written?: number };
+            if (errObj.isHtmlBody) {
+              this.dropItemContribution(active.itemId);
+              item.downloadedBytes = 0;
+              item.progressPercent = 0;
+              logAttemptEvent("WARN", "HTML-Body im Download-Stream abgelehnt", {
+                attempt,
+                directUrl
+              });
+            } else {
+              if (errObj.finalDeltaBytes && errObj.finalDeltaBytes > 0) {
+                recordWorkerTrafficDelta(errObj.finalDeltaBytes);
+              }
+              if (typeof errObj.written === "number" && errObj.written > written) {
+                written = errObj.written;
+              }
+              logAttemptEvent("WARN", "Download-Body fehlgeschlagen", {
+                attempt,
+                error: compactErrorText(workerError)
+              });
+            }
+            throw workerError;
+          } finally {
+            clearInterval(controlTimer);
+            active.blockedOnDiskWrite = false;
+            active.blockedOnDiskSince = 0;
+            handleRef.cancel("cleanup");
+          }
+        } else {
         await fs.promises.mkdir(path.dirname(effectiveTargetPath), { recursive: true });
 
         if (writeMode === "w" && item.totalBytes && item.totalBytes > 0 && process.platform === "win32") {
@@ -17829,6 +18062,7 @@ export class DownloadManager extends EventEmitter {
           if (bodyError) {
             throw bodyError;
           }
+        }
         }
 
         try {

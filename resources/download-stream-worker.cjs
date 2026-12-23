@@ -1,0 +1,590 @@
+"use strict";
+
+const { parentPort } = require("node:worker_threads");
+const http = require("node:http");
+const https = require("node:https");
+const fs = require("node:fs");
+const path = require("node:path");
+
+if (!parentPort) {
+  process.exit(1);
+}
+
+const HTML_DOWNLOAD_PREFIX_RE = /^\s*(?:<script\b[\s\S]{0,256}<\/script>\s*)*(?:<!doctype\s+html\b|<html\b)/i;
+const MAX_REDIRECTS = 10;
+const MAX_ERROR_BODY_BYTES = 8192;
+
+const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 64, keepAliveMsecs: 15000 });
+const httpsAgentStrict = new https.Agent({ keepAlive: true, maxSockets: 64, keepAliveMsecs: 15000, rejectUnauthorized: true });
+const httpsAgentInsecure = new https.Agent({ keepAlive: true, maxSockets: 64, keepAliveMsecs: 15000, rejectUnauthorized: false });
+
+const sessions = new Map();
+
+function normalizeHeaders(raw) {
+  const out = {};
+  if (!raw) return out;
+  for (const key of Object.keys(raw)) {
+    const val = raw[key];
+    if (val === undefined) continue;
+    out[key.toLowerCase()] = Array.isArray(val) ? val.join(", ") : String(val);
+  }
+  return out;
+}
+
+function stripCrossOriginHeaders(headers) {
+  const next = {};
+  for (const key of Object.keys(headers)) {
+    const lower = key.toLowerCase();
+    if (lower === "authorization" || lower === "cookie" || lower === "proxy-authorization") continue;
+    next[key] = headers[key];
+  }
+  return next;
+}
+
+function cleanupSession(id) {
+  const s = sessions.get(id);
+  if (!s) return null;
+  sessions.delete(id);
+  s.closed = true;
+  if (s.connectTimer) { clearTimeout(s.connectTimer); s.connectTimer = null; }
+  if (s.progressTimer) { clearInterval(s.progressTimer); s.progressTimer = null; }
+  if (s.stallTimer) { clearTimeout(s.stallTimer); s.stallTimer = null; }
+  if (s.limitTimer) { clearTimeout(s.limitTimer); s.limitTimer = null; }
+  if (s.drainTimer) { clearTimeout(s.drainTimer); s.drainTimer = null; }
+  if (s.req) { try { s.req.destroy(); } catch {} s.req = null; }
+  if (s.res) { try { s.res.destroy(); } catch {} s.res = null; }
+  if (s.stream) { try { s.stream.destroy(); } catch {} s.stream = null; }
+  return s;
+}
+
+function post(msg) {
+  parentPort.postMessage(msg);
+}
+
+function startConnect(msg) {
+  const { id, url, headers = {}, skipTlsVerify = false, connectTimeoutMs = 30000 } = msg;
+  const session = {
+    id,
+    closed: false,
+    req: null,
+    res: null,
+    stream: null,
+    connectTimer: null,
+    progressTimer: null,
+    stallTimer: null,
+    limitTimer: null,
+    drainTimer: null,
+    pausedByMain: false,
+    pausedByDisk: false,
+    pausedByLimit: false,
+    streaming: false
+  };
+  sessions.set(id, session);
+
+  if (connectTimeoutMs > 0) {
+    session.connectTimer = setTimeout(() => {
+      if (session.closed) return;
+      cleanupSession(id);
+      post({ type: "connect-error", id, message: "connect_timeout", code: "ETIMEDOUT" });
+    }, connectTimeoutMs);
+  }
+
+  function requestUrl(currentUrl, currentHeaders, redirectsLeft) {
+    if (session.closed) return;
+    let parsed;
+    try {
+      parsed = new URL(currentUrl);
+    } catch (err) {
+      cleanupSession(id);
+      post({ type: "connect-error", id, message: String(err && err.message ? err.message : err), code: "ERR_INVALID_URL" });
+      return;
+    }
+
+    const isHttps = parsed.protocol === "https:";
+    const mod = isHttps ? https : http;
+    const agent = isHttps ? (skipTlsVerify ? httpsAgentInsecure : httpsAgentStrict) : httpAgent;
+    const reqHeaders = { ...currentHeaders };
+    if (!Object.keys(reqHeaders).some((k) => k.toLowerCase() === "accept-encoding")) {
+      reqHeaders["Accept-Encoding"] = "identity";
+    }
+
+    const req = mod.request({
+      protocol: parsed.protocol,
+      hostname: parsed.hostname,
+      port: parsed.port || (isHttps ? 443 : 80),
+      path: `${parsed.pathname}${parsed.search}`,
+      method: "GET",
+      headers: reqHeaders,
+      agent,
+      rejectUnauthorized: isHttps ? !skipTlsVerify : undefined
+    });
+    session.req = req;
+
+    req.once("error", (err) => {
+      if (session.closed) return;
+      cleanupSession(id);
+      post({
+        type: "connect-error",
+        id,
+        message: String(err && err.message ? err.message : err),
+        code: err && err.code ? String(err.code) : ""
+      });
+    });
+
+    req.once("response", (res) => {
+      if (session.closed) {
+        try { res.destroy(); } catch {}
+        return;
+      }
+      const status = Number(res.statusCode || 0);
+      const location = res.headers && res.headers.location ? String(res.headers.location) : "";
+      if ([301, 302, 303, 307, 308].includes(status) && location) {
+        res.resume();
+        if (redirectsLeft <= 0) {
+          cleanupSession(id);
+          post({ type: "connect-error", id, message: "Too many redirects", code: "ERR_TOO_MANY_REDIRECTS" });
+          return;
+        }
+        let nextUrl;
+        try {
+          nextUrl = new URL(location, parsed).toString();
+        } catch (err) {
+          cleanupSession(id);
+          post({ type: "connect-error", id, message: String(err && err.message ? err.message : err), code: "ERR_INVALID_URL" });
+          return;
+        }
+        const nextParsed = new URL(nextUrl);
+        const nextHeaders = nextParsed.origin === parsed.origin
+          ? currentHeaders
+          : stripCrossOriginHeaders(currentHeaders);
+        requestUrl(nextUrl, nextHeaders, redirectsLeft - 1);
+        return;
+      }
+
+      if (session.connectTimer) {
+        clearTimeout(session.connectTimer);
+        session.connectTimer = null;
+      }
+
+      const normHeaders = normalizeHeaders(res.headers);
+      const statusText = String(res.statusMessage || "");
+      if (status < 200 || status >= 300) {
+        const chunks = [];
+        let collected = 0;
+        let finished = false;
+        const finishErrorResp = () => {
+          if (finished || session.closed) return;
+          finished = true;
+          const errorText = Buffer.concat(chunks).toString("utf8");
+          cleanupSession(id);
+          post({
+            type: "headers",
+            id,
+            status,
+            statusText,
+            headers: normHeaders,
+            finalUrl: currentUrl,
+            errorText
+          });
+        };
+        res.on("data", (chunk) => {
+          if (collected >= MAX_ERROR_BODY_BYTES) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          const take = Math.min(buf.length, MAX_ERROR_BODY_BYTES - collected);
+          if (take > 0) {
+            chunks.push(buf.subarray(0, take));
+            collected += take;
+          }
+          if (collected >= MAX_ERROR_BODY_BYTES) {
+            try { res.destroy(); } catch {}
+            finishErrorResp();
+          }
+        });
+        res.once("end", finishErrorResp);
+        res.once("close", finishErrorResp);
+        res.once("error", finishErrorResp);
+        return;
+      }
+
+      res.pause();
+      session.res = res;
+      session.finalUrl = currentUrl;
+      post({
+        type: "headers",
+        id,
+        status,
+        statusText,
+        headers: normHeaders,
+        finalUrl: currentUrl
+      });
+    });
+
+    req.end();
+  }
+
+  requestUrl(url, headers, MAX_REDIRECTS);
+}
+
+async function startStream(msg) {
+  const {
+    id,
+    targetPath,
+    writeMode = "w",
+    preAllocateBytes = 0,
+    existingBytes = 0,
+    expectedTotal = 0,
+    canFinishEarly = false,
+    expectsHtml = false,
+    stallTimeoutMs = 30000,
+    lowThroughputTimeoutMs = 0,
+    lowThroughputMinBytes = 0,
+    speedLimitBps = 0,
+    writeBufferSize = 2 * 1024 * 1024,
+    allocationUnitSize = 4096,
+    writeFlushTimeoutMs = 2000,
+    streamHighWaterMark = 2 * 1024 * 1024,
+    diskBusyStatusThresholdMs = 1500,
+    progressIntervalMs = 200
+  } = msg;
+
+  const session = sessions.get(id);
+  if (!session || session.closed || !session.res) {
+    post({ type: "error", id, message: "Download-Session nicht aktiv", written: existingBytes, finalDeltaBytes: 0 });
+    return;
+  }
+
+  session.streaming = true;
+  session.speedLimitBps = Number(speedLimitBps) || 0;
+  const res = session.res;
+  let written = writeMode === "a" ? Number(existingBytes || 0) : 0;
+  let unreportedDeltaBytes = 0;
+
+  let preAllocated = false;
+  try {
+    await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
+    if (writeMode === "w" && preAllocateBytes > 0 && process.platform === "win32") {
+      try {
+        const fh = await fs.promises.open(targetPath, "w");
+        try {
+          await fh.truncate(preAllocateBytes);
+          preAllocated = true;
+        } finally {
+          await fh.close();
+        }
+      } catch {}
+    }
+  } catch (err) {
+    cleanupSession(id);
+    post({
+      type: "error",
+      id,
+      message: String(err && err.message ? err.message : err),
+      code: err && err.code ? String(err.code) : "",
+      written,
+      finalDeltaBytes: 0
+    });
+    return;
+  }
+
+  if (session.closed) return;
+
+  const stream = fs.createWriteStream(targetPath, {
+    flags: preAllocated ? "r+" : writeMode,
+    start: preAllocated ? 0 : undefined,
+    highWaterMark: streamHighWaterMark
+  });
+  session.stream = stream;
+
+  const flushThreshold = Math.floor(writeBufferSize * 0.8);
+  let activeBuf = Buffer.allocUnsafe(writeBufferSize);
+  let spareBuf = Buffer.allocUnsafe(writeBufferSize);
+  let bufPos = 0;
+  let lastFlushAt = Date.now();
+  let lastDataAt = Date.now();
+  let windowStarted = Date.now();
+  let windowBytes = 0;
+  let currentSpeedBps = 0;
+  let throughputWindowStarted = Date.now();
+  let throughputWindowBytes = 0;
+  let limitWindowStarted = Date.now();
+  let limitWindowBytes = 0;
+  let blockedOnDiskSince = 0;
+  let pendingWriteCallbacks = 0;
+  let finishing = false;
+  let checkedHtml = existingBytes > 0 || expectsHtml;
+  const drainTimeoutMs = Math.max(30000, Math.min(300000, stallTimeoutMs > 0 ? stallTimeoutMs * 12 : 120000));
+  const idlePulseMs = Math.max(1500, Math.min(3500, Math.floor(stallTimeoutMs / 4) || 2000));
+
+  function updateResumeState() {
+    if (session.closed || finishing || !session.res) return;
+    if (session.pausedByMain || session.pausedByDisk || session.pausedByLimit) {
+      session.res.pause();
+    } else {
+      session.res.resume();
+    }
+  }
+  session.updateResumeState = updateResumeState;
+
+  function failStream(message, code, isHtmlBody) {
+    if (session.closed) return;
+    const finalDelta = unreportedDeltaBytes;
+    unreportedDeltaBytes = 0;
+    cleanupSession(id);
+    post({
+      type: "error",
+      id,
+      message: String(message || "Download fehlgeschlagen"),
+      code: code ? String(code) : "",
+      isHtmlBody: Boolean(isHtmlBody),
+      written,
+      finalDeltaBytes: finalDelta
+    });
+  }
+
+  function clearDrainTimer() {
+    if (session.drainTimer) {
+      clearTimeout(session.drainTimer);
+      session.drainTimer = null;
+    }
+  }
+
+  function enterDiskBackpressure() {
+    if (session.pausedByDisk) return;
+    session.pausedByDisk = true;
+    blockedOnDiskSince = Date.now();
+    updateResumeState();
+    clearDrainTimer();
+    session.drainTimer = setTimeout(() => {
+      failStream("write_drain_timeout", "ETIMEDOUT", false);
+    }, drainTimeoutMs);
+  }
+
+  function leaveDiskBackpressure() {
+    if (!session.pausedByDisk) return;
+    session.pausedByDisk = false;
+    blockedOnDiskSince = 0;
+    lastDataAt = Date.now();
+    clearDrainTimer();
+    updateResumeState();
+  }
+
+  function flushBuffer(final) {
+    if (bufPos === 0) return true;
+    let toWrite = bufPos;
+    if (!final && toWrite > allocationUnitSize) {
+      toWrite = toWrite - (toWrite % allocationUnitSize);
+    }
+    const remainder = bufPos - toWrite;
+    if (remainder > 0) {
+      activeBuf.copy(spareBuf, 0, toWrite, bufPos);
+    }
+    const flushBuf = activeBuf;
+    activeBuf = spareBuf;
+    spareBuf = flushBuf;
+    bufPos = remainder;
+    lastFlushAt = Date.now();
+
+    const slice = flushBuf.subarray(0, toWrite);
+    pendingWriteCallbacks += 1;
+    const ok = stream.write(slice, (err) => {
+      pendingWriteCallbacks = Math.max(0, pendingWriteCallbacks - 1);
+      if (err && !session.closed) {
+        failStream(err.message || String(err), err.code, false);
+        return;
+      }
+      if (pendingWriteCallbacks === 0 && session.pausedByDisk && stream.writableLength < streamHighWaterMark) {
+        leaveDiskBackpressure();
+      }
+    });
+    if (!ok && !final) {
+      enterDiskBackpressure();
+    }
+    return ok;
+  }
+
+  function completeDownload() {
+    if (finishing || session.closed) return;
+    finishing = true;
+    if (session.progressTimer) { clearInterval(session.progressTimer); session.progressTimer = null; }
+    if (session.stallTimer) { clearTimeout(session.stallTimer); session.stallTimer = null; }
+    if (session.limitTimer) { clearTimeout(session.limitTimer); session.limitTimer = null; }
+    clearDrainTimer();
+    try { res.removeAllListeners("data"); } catch {}
+    if (canFinishEarly && expectedTotal > 0 && written >= expectedTotal) {
+      try { res.destroy(); } catch {}
+    }
+    flushBuffer(true);
+    stream.once("finish", () => {
+      if (session.closed) return;
+      const finalDelta = unreportedDeltaBytes;
+      unreportedDeltaBytes = 0;
+      cleanupSession(id);
+      post({
+        type: "done",
+        id,
+        written,
+        finalDeltaBytes: finalDelta
+      });
+    });
+    stream.end();
+  }
+
+  stream.on("drain", () => {
+    if (session.closed || finishing) return;
+    leaveDiskBackpressure();
+  });
+
+  stream.once("error", (err) => {
+    failStream(err && err.message ? err.message : String(err), err && err.code ? err.code : "", false);
+  });
+
+  res.once("error", (err) => {
+    if (finishing || session.closed) return;
+    failStream(err && err.message ? err.message : String(err), err && err.code ? err.code : "", false);
+  });
+
+  res.once("aborted", () => {
+    if (finishing || session.closed) return;
+    failStream("Verbindung vorzeitig getrennt", "ECONNRESET", false);
+  });
+
+  res.once("end", () => {
+    if (finishing || session.closed) return;
+    completeDownload();
+  });
+
+  res.on("data", (chunk) => {
+    if (session.closed || finishing) return;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    if (!checkedHtml) {
+      checkedHtml = true;
+      const prefix = buf.subarray(0, Math.min(buf.length, 512)).toString("utf8");
+      if (HTML_DOWNLOAD_PREFIX_RE.test(prefix)) {
+        try { stream.destroy(); } catch {}
+        fs.promises.rm(targetPath, { force: true }).catch(() => {}).finally(() => {
+          failStream("direct_link_retry_exhausted:unexpected_html_body", "ERR_HTML_BODY", true);
+        });
+        return;
+      }
+    }
+
+    const now = Date.now();
+    lastDataAt = now;
+    const len = buf.length;
+    let srcOffset = 0;
+    while (srcOffset < len) {
+      const space = writeBufferSize - bufPos;
+      const toCopy = Math.min(space, len - srcOffset);
+      buf.copy(activeBuf, bufPos, srcOffset, srcOffset + toCopy);
+      bufPos += toCopy;
+      srcOffset += toCopy;
+      if (bufPos >= flushThreshold) {
+        flushBuffer(false);
+      }
+    }
+    if (bufPos > 0 && now - lastFlushAt >= writeFlushTimeoutMs) {
+      flushBuffer(false);
+    }
+
+    written += len;
+    unreportedDeltaBytes += len;
+    windowBytes += len;
+    throughputWindowBytes += len;
+
+    const elapsedSec = Math.max((now - windowStarted) / 1000, 0.2);
+    currentSpeedBps = Math.max(0, Math.floor(windowBytes / elapsedSec));
+    if (elapsedSec >= 0.5) {
+      windowStarted = now;
+      windowBytes = 0;
+    }
+
+    if (canFinishEarly && expectedTotal > 0 && written >= expectedTotal) {
+      completeDownload();
+      return;
+    }
+
+    const limitBps = session.speedLimitBps;
+    if (limitBps > 0) {
+      limitWindowBytes += len;
+      const expectedMs = (limitWindowBytes / limitBps) * 1000;
+      const actualMs = now - limitWindowStarted;
+      if (actualMs >= 1000) {
+        limitWindowStarted = now;
+        limitWindowBytes = 0;
+      } else if (expectedMs > actualMs + 15) {
+        const waitMs = Math.min(500, Math.ceil(expectedMs - actualMs));
+        session.pausedByLimit = true;
+        updateResumeState();
+        if (session.limitTimer) clearTimeout(session.limitTimer);
+        session.limitTimer = setTimeout(() => {
+          session.limitTimer = null;
+          session.pausedByLimit = false;
+          limitWindowStarted = Date.now();
+          limitWindowBytes = 0;
+          updateResumeState();
+        }, waitMs);
+      }
+    }
+  });
+
+  session.progressTimer = setInterval(() => {
+    if (session.closed || finishing) return;
+    const now = Date.now();
+    if (!session.pausedByMain && !session.pausedByDisk && stallTimeoutMs > 0 && now - lastDataAt >= stallTimeoutMs) {
+      failStream("stall_timeout", "ETIMEDOUT", false);
+      return;
+    }
+    if (!session.pausedByMain && !session.pausedByDisk && lowThroughputTimeoutMs > 0 && now - throughputWindowStarted >= lowThroughputTimeoutMs) {
+      if (throughputWindowBytes < lowThroughputMinBytes) {
+        failStream(`slow_throughput:${throughputWindowBytes}/${lowThroughputMinBytes}`, "ETIMEDOUT", false);
+        return;
+      }
+      throughputWindowStarted = now;
+      throughputWindowBytes = 0;
+    }
+    const diskBusy = Boolean(session.pausedByDisk && blockedOnDiskSince > 0 && now - blockedOnDiskSince >= diskBusyStatusThresholdMs);
+    const waitingForData = !session.pausedByMain && !session.pausedByDisk && now - lastDataAt >= idlePulseMs;
+    const delta = unreportedDeltaBytes;
+    unreportedDeltaBytes = 0;
+    post({
+      type: "progress",
+      id,
+      written,
+      deltaBytes: delta,
+      speedBps: diskBusy || waitingForData || session.pausedByMain ? 0 : currentSpeedBps,
+      diskBusy,
+      waitingForData,
+      idleForMs: waitingForData ? now - lastDataAt : 0
+    });
+  }, Math.max(100, Number(progressIntervalMs) || 200));
+
+  updateResumeState();
+}
+
+parentPort.on("message", (msg) => {
+  if (!msg || typeof msg !== "object") return;
+  if (msg.type === "connect") {
+    startConnect(msg);
+  } else if (msg.type === "stream") {
+    void startStream(msg);
+  } else if (msg.type === "pause") {
+    const s = sessions.get(msg.id);
+    if (s && !s.closed) {
+      s.pausedByMain = true;
+      if (s.updateResumeState) s.updateResumeState();
+    }
+  } else if (msg.type === "resume") {
+    const s = sessions.get(msg.id);
+    if (s && !s.closed) {
+      s.pausedByMain = false;
+      if (s.updateResumeState) s.updateResumeState();
+    }
+  } else if (msg.type === "limit") {
+    const s = sessions.get(msg.id);
+    if (s && !s.closed) {
+      s.speedLimitBps = Number(msg.speedLimitBps) || 0;
+    }
+  } else if (msg.type === "cancel") {
+    cleanupSession(msg.id);
+  }
+});
