@@ -5100,6 +5100,7 @@ export class DebridService {
           : Math.max(1, totalFairUsageBudget - fairUsage.attempts));
       realDebridInFlight.set(account.id, (realDebridInFlight.get(account.id) || 0) + 1);
       recordAccountRuntimeAttempt("realdebrid", account.id);
+      const accountStartedAt = Date.now();
       try {
         const result = await this.unrestrictWithRealDebridFairUsageRetry(
           account,
@@ -5109,6 +5110,7 @@ export class DebridService {
           totalFairUsageBudget,
           signal
         );
+        traceConversionPhase({ phase: "account-ok", provider: "realdebrid", account: account.label, workMs: Date.now() - accountStartedAt, outcome: "ok" });
         realDebridAccountCooldowns.delete(account.id);
         realDebridAccountLastFairUseAt.delete(account.id);
         realDebridConsecutiveFairUseFiles = 0;
@@ -5141,6 +5143,7 @@ export class DebridService {
           throw error;
         }
         recordAccountRuntimeFailure("realdebrid", account.id);
+        traceConversionPhase({ phase: "account-fail", provider: "realdebrid", account: account.label, workMs: Date.now() - accountStartedAt, outcome: "error", detail: describeRealDebridRefusal(error) });
         if (isRealDebridFairUsageError(error)) {
           lastFairUsageError = error;
           lastFairUsageAccountLabel = account.label;
