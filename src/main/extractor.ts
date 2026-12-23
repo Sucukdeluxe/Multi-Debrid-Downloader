@@ -49,6 +49,11 @@ const EXTRACT_MAX_TIMEOUT_MS = 120 * 60 * 1000;
 const ARCHIVE_SORT_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const DISK_SPACE_SAFETY_FACTOR = 1.1;
 const DISK_SPACE_MAX_OVERHEAD_BYTES = 4 * 1024 * 1024 * 1024;
+const RAR_CHUNK_MAX_BATCH_BYTES = 12 * 1024 * 1024 * 1024;
+const RAR_CHUNK_FREE_SPACE_RATIO = 0.35;
+const RAR_CHUNK_LIST_TIMEOUT_MS = 60_000;
+const RAR_CHUNK_LIST_MAX_STDOUT_BYTES = 16 * 1024 * 1024;
+const CHUNK_COMPANION_EXT_RE = /\.(?:sfv|nfo|nzb|md5|sha1|sha256|crc|srr)$/i;
 const NESTED_EXTRACT_BLACKLIST_RE = /\.(iso|img|bin|dmg|vhd|vhdx|vmdk|wim)$/i;
 const AUXILIARY_ARCHIVE_DIR_RE = /^(?:subs?(?:[._\-\s](?:ger|de|eng|forced|german|english))?|(?:ger|german|eng|english)[._\-\s]subs?|subtitles?|subpacks?|vobsubs?|proofs?|samples?)$/i;
 const AUXILIARY_ARCHIVE_NAME_RE = /(?:^|[._\-\s])(?:subs?(?:[._\-\s](?:ger|de|eng|forced|german|english))?|(?:ger|german|eng|english)[._\-\s]subs?|subtitles?|subpacks?|vobsubs?|proofs?|samples?)(?:\.part\d+)?\.(?:rar|zip(?:\.\d+)?|7z(?:\.\d+)?|r\d{2,3}|s\d{2,3}|z\d{1,3})$/i;
@@ -1692,6 +1697,625 @@ async function resolveExtractorCommand(archivePath = ""): Promise<string> {
     if (resolveExtractorCommandInFlight === pending) {
       resolveExtractorCommandInFlight = null;
     }
+  }
+}
+
+async function resolveRarNativeCommand(archivePath = ""): Promise<string | null> {
+  if (resolvedExtractorCommand && isRarNativeCommand(resolvedExtractorCommand)) {
+    if (!isAbsoluteCommand(resolvedExtractorCommand) || fs.existsSync(resolvedExtractorCommand)) {
+      return resolvedExtractorCommand;
+    }
+  }
+  const candidates = nativeExtractorCandidates(archivePath).filter((candidate) => isRarNativeCommand(candidate));
+  for (const command of candidates) {
+    if (isAbsoluteCommand(command) && !fs.existsSync(command)) {
+      continue;
+    }
+    const probe = await runExtractCommand(command, extractorProbeArgs(command), undefined, undefined, EXTRACTOR_PROBE_TIMEOUT_MS);
+    if (probe.ok || (!probe.missingCommand && !probe.timedOut)) {
+      return command;
+    }
+  }
+  return null;
+}
+
+export interface RarListingEntry {
+  name: string;
+  size: number;
+}
+
+export interface RarTechnicalListingResult {
+  hasArchiveDetails: boolean;
+  isSolid: boolean;
+  hasUnsafeLinkEntries: boolean;
+  entries: RarListingEntry[];
+  totalBytes: number;
+}
+
+export interface RarChunkGroup {
+  key: string;
+  entries: RarListingEntry[];
+  totalBytes: number;
+}
+
+interface RarChunkedExtractionPlan {
+  rarCommand: string;
+  groups: RarChunkGroup[];
+  totalArchiveBytes: number;
+  listingPassword: string;
+}
+
+function normalizeRarEntryLookupKey(entryPath: string): string {
+  const normalized = String(entryPath || "").replace(/\//g, "\\").replace(/^\\+/, "");
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+export function parseRarTechnicalListing(output: string): RarTechnicalListingResult {
+  let hasArchiveDetails = false;
+  let isSolid = false;
+  let hasUnsafeLinkEntries = false;
+  const deduped = new Map<string, RarListingEntry>();
+
+  let currentName = "";
+  let currentType = "";
+  let currentSize: number | null = null;
+
+  const flushCurrent = (): void => {
+    if (!currentName) {
+      currentType = "";
+      currentSize = null;
+      return;
+    }
+    const normalizedType = currentType.trim().toLowerCase();
+    const isFile = normalizedType === "file" || normalizedType === "datei";
+    const isDirectory = normalizedType === "directory" || normalizedType === "verzeichnis";
+    if (!isFile && !isDirectory && normalizedType) {
+      if (normalizedType.includes("link") || normalizedType.includes("junction")) {
+        hasUnsafeLinkEntries = true;
+      }
+    }
+    if (isFile) {
+      const safeSize = currentSize !== null && Number.isFinite(currentSize) && currentSize >= 0 ? currentSize : 0;
+      const key = normalizeRarEntryLookupKey(currentName);
+      const existing = deduped.get(key);
+      if (existing) {
+        if (safeSize > existing.size) {
+          existing.size = safeSize;
+        }
+      } else {
+        deduped.set(key, { name: currentName, size: safeSize });
+      }
+    }
+    currentName = "";
+    currentType = "";
+    currentSize = null;
+  };
+
+  for (const rawLine of String(output || "").split(/\r?\n/)) {
+    const line = rawLine.replace(/\r$/, "");
+    const trimmed = line.trim();
+    if (!trimmed) {
+      flushCurrent();
+      continue;
+    }
+    if (/^(?:Archive|Archiv):\s*/i.test(trimmed)) {
+      flushCurrent();
+      continue;
+    }
+    const detailsMatch = trimmed.match(/^Details:\s*(.+)$/i);
+    if (detailsMatch) {
+      flushCurrent();
+      hasArchiveDetails = true;
+      if (/\bsolid(?:e)?\b/i.test(detailsMatch[1])) {
+        isSolid = true;
+      }
+      continue;
+    }
+    const nameMatch = line.match(/^\s*Name:\s*(.+)$/);
+    if (nameMatch) {
+      flushCurrent();
+      currentName = nameMatch[1];
+      continue;
+    }
+    if (!currentName) {
+      continue;
+    }
+    const typeMatch = trimmed.match(/^(?:Type|Art):\s*(.+)$/i);
+    if (typeMatch) {
+      currentType = typeMatch[1].trim();
+      continue;
+    }
+    const sizeMatch = trimmed.match(/^(?:Size|Gr(?:ö|oe|\uFFFD)?(?:ß|ss|\uFFFD)?e):\s*([\d\s.,]+)/i);
+    if (sizeMatch) {
+      const digits = sizeMatch[1].replace(/[^\d]/g, "");
+      if (digits) {
+        const parsed = Number(digits);
+        if (Number.isFinite(parsed) && parsed >= 0) {
+          currentSize = parsed;
+        }
+      }
+      continue;
+    }
+    const flagsMatch = trimmed.match(/^Flags:\s*(.+)$/i);
+    if (flagsMatch && /\bsolid(?:e)?\b/i.test(flagsMatch[1])) {
+      isSolid = true;
+    }
+  }
+  flushCurrent();
+
+  const entries = Array.from(deduped.values());
+  const totalBytes = entries.reduce((sum, entry) => sum + entry.size, 0);
+  return { hasArchiveDetails, isSolid, hasUnsafeLinkEntries, entries, totalBytes };
+}
+
+function splitRarEntryDirAndFile(entryPath: string): { dirKey: string; fileName: string; lowerName: string } {
+  const normalized = String(entryPath || "").replace(/\//g, "\\").replace(/^\\+/, "");
+  const lastSep = normalized.lastIndexOf("\\");
+  const dirKey = (lastSep >= 0 ? normalized.slice(0, lastSep) : "").toLowerCase();
+  const fileName = lastSep >= 0 ? normalized.slice(lastSep + 1) : normalized;
+  return { dirKey, fileName, lowerName: fileName.toLowerCase() };
+}
+
+function logicalArchiveGroupKey(dirKey: string, lowerName: string): string | null {
+  const multipartRar = lowerName.match(/^(.*)\.part\d+\.(?:rar|rev)$/);
+  if (multipartRar) return `arc:${dirKey}\\${multipartRar[1]}`;
+  const rarLegacy = lowerName.match(/^(.*)\.(?:rar|r\d{2,3}|rev)$/);
+  if (rarLegacy) return `arc:${dirKey}\\${rarLegacy[1]}`;
+  const splitZip = lowerName.match(/^(.*)\.zip(?:\.\d{3})?$/);
+  if (splitZip) return `arc:${dirKey}\\${splitZip[1]}.zip`;
+  const zipLegacy = lowerName.match(/^(.*)\.z\d{2,3}$/);
+  if (zipLegacy) return `arc:${dirKey}\\${zipLegacy[1]}.zip`;
+  const splitSeven = lowerName.match(/^(.*)\.7z(?:\.\d{3})?$/);
+  if (splitSeven) return `arc:${dirKey}\\${splitSeven[1]}.7z`;
+  const genericSplit = lowerName.match(/^(.*)\.\d{3}$/);
+  if (genericSplit) return `arc:${dirKey}\\${genericSplit[1]}`;
+  return null;
+}
+
+export function groupRarEntriesIntoAtomicUnits(entries: RarListingEntry[]): RarChunkGroup[] {
+  const groups = new Map<string, RarChunkGroup>();
+  const archiveKeys = new Set<string>();
+  const pendingCompanions: Array<{ entry: RarListingEntry; dirKey: string; lowerName: string }> = [];
+
+  const addToGroup = (key: string, entry: RarListingEntry): void => {
+    const existing = groups.get(key);
+    if (existing) {
+      existing.entries.push(entry);
+      existing.totalBytes += entry.size;
+    } else {
+      groups.set(key, { key, entries: [entry], totalBytes: entry.size });
+    }
+  };
+
+  for (const entry of entries) {
+    const { dirKey, lowerName } = splitRarEntryDirAndFile(entry.name);
+    const arcKey = logicalArchiveGroupKey(dirKey, lowerName);
+    if (arcKey) {
+      archiveKeys.add(arcKey);
+      addToGroup(arcKey, entry);
+      continue;
+    }
+    if (CHUNK_COMPANION_EXT_RE.test(lowerName)) {
+      pendingCompanions.push({ entry, dirKey, lowerName });
+      continue;
+    }
+    const fileKey = `file:${dirKey ? `${dirKey}\\` : ""}${lowerName}`;
+    addToGroup(fileKey, entry);
+  }
+
+  for (const companion of pendingCompanions) {
+    const stem = companion.lowerName.replace(/\.[^.]+$/, "");
+    const candidateKeys = [
+      `arc:${companion.dirKey}\\${stem}`,
+      `arc:${companion.dirKey}\\${stem}.zip`,
+      `arc:${companion.dirKey}\\${stem}.7z`
+    ];
+    const matchedKey = candidateKeys.find((candidate) => archiveKeys.has(candidate));
+    if (matchedKey) {
+      addToGroup(matchedKey, companion.entry);
+    } else {
+      const fileKey = `file:${companion.dirKey ? `${companion.dirKey}\\` : ""}${companion.lowerName}`;
+      addToGroup(fileKey, companion.entry);
+    }
+  }
+
+  return Array.from(groups.values());
+}
+
+export function computeRarChunkBatchBudget(freeBytes: number | null, largestRemainingGroupBytes: number): number {
+  const safeGroupBytes = Math.max(0, Math.floor(largestRemainingGroupBytes || 0));
+  const largestRemainingNeeded = computeRequiredExtractBytes(safeGroupBytes);
+  if (freeBytes === null || !Number.isFinite(freeBytes) || freeBytes <= 0) {
+    return Math.max(largestRemainingNeeded, RAR_CHUNK_MAX_BATCH_BYTES);
+  }
+  return Math.max(largestRemainingNeeded, Math.min(Math.floor(freeBytes * RAR_CHUNK_FREE_SPACE_RATIO), RAR_CHUNK_MAX_BATCH_BYTES));
+}
+
+export function sortArchiveCandidatesSmallestFirst(candidates: string[], sizes: ReadonlyMap<string, number>): string[] {
+  return candidates
+    .map((archivePath, index) => ({
+      archivePath,
+      index,
+      bytes: sizes.get(archivePath) || 0
+    }))
+    .sort((left, right) => (left.bytes - right.bytes) || (left.index - right.index))
+    .map((entry) => entry.archivePath);
+}
+
+function runRarListingCommand(
+  command: string,
+  args: string[],
+  signal?: AbortSignal,
+  timeoutMs = RAR_CHUNK_LIST_TIMEOUT_MS
+): Promise<{ ok: boolean; aborted: boolean; timedOut: boolean; stdout: string; stderr: string; errorText: string }> {
+  if (signal?.aborted) {
+    return Promise.resolve({ ok: false, aborted: true, timedOut: false, stdout: "", stderr: "", errorText: "aborted:extract" });
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const stdoutChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stdoutTruncated = false;
+    let stderrText = "";
+    const child = spawnHosted(command, args, { windowsHide: true });
+    child.once("spawn", () => lowerExtractProcessPriority(child.pid, currentExtractCpuPriority));
+    let timeoutId: NodeJS.Timeout | null = null;
+    let timedOutByWatchdog = false;
+    let abortedBySignal = false;
+
+    const finish = (result: { ok: boolean; aborted: boolean; timedOut: boolean; stdout: string; stderr: string; errorText: string }): void => {
+      if (settled) return;
+      settled = true;
+      if (timeoutId) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      if (signal && onAbort) {
+        signal.removeEventListener("abort", onAbort);
+      }
+      resolve(result);
+    };
+
+    if (timeoutMs > 0) {
+      timeoutId = setTimeout(() => {
+        timedOutByWatchdog = true;
+        killProcessTree(child);
+        finish({
+          ok: false,
+          aborted: false,
+          timedOut: true,
+          stdout: "",
+          stderr: stderrText,
+          errorText: `RAR-Listing Timeout nach ${Math.ceil(timeoutMs / 1000)}s`
+        });
+      }, timeoutMs);
+    }
+
+    const onAbort = signal
+      ? (): void => {
+        abortedBySignal = true;
+        killProcessTree(child);
+        finish({ ok: false, aborted: true, timedOut: false, stdout: "", stderr: "", errorText: "aborted:extract" });
+      }
+      : null;
+    if (signal && onAbort) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    child.stdout.on("data", (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk || ""), "utf8");
+      if (stdoutBytes + buf.length <= RAR_CHUNK_LIST_MAX_STDOUT_BYTES) {
+        stdoutChunks.push(buf);
+        stdoutBytes += buf.length;
+      } else {
+        stdoutTruncated = true;
+      }
+    });
+
+    child.stderr.on("data", (chunk: Buffer | string) => {
+      const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk || "");
+      stderrText = appendLimited(stderrText, text);
+    });
+
+    child.on("error", (error) => {
+      finish({
+        ok: false,
+        aborted: false,
+        timedOut: false,
+        stdout: "",
+        stderr: stderrText,
+        errorText: cleanErrorText(String(error))
+      });
+    });
+
+    child.on("close", (code) => {
+      if (abortedBySignal) {
+        finish({ ok: false, aborted: true, timedOut: false, stdout: "", stderr: "", errorText: "aborted:extract" });
+        return;
+      }
+      if (timedOutByWatchdog) {
+        finish({
+          ok: false,
+          aborted: false,
+          timedOut: true,
+          stdout: "",
+          stderr: stderrText,
+          errorText: `RAR-Listing Timeout nach ${Math.ceil(timeoutMs / 1000)}s`
+        });
+        return;
+      }
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      if (stdoutTruncated) {
+        finish({
+          ok: false,
+          aborted: false,
+          timedOut: false,
+          stdout,
+          stderr: stderrText,
+          errorText: "RAR-Listing überschritt das Ausgabelimit"
+        });
+        return;
+      }
+      if (code === 0) {
+        finish({ ok: true, aborted: false, timedOut: false, stdout, stderr: stderrText, errorText: "" });
+        return;
+      }
+      const cleaned = cleanErrorText(`${stderrText}\n${stdout.slice(-2048)}`);
+      finish({
+        ok: false,
+        aborted: false,
+        timedOut: false,
+        stdout,
+        stderr: stderrText,
+        errorText: cleaned || `Exit Code ${String(code ?? "?")}`
+      });
+    });
+  });
+}
+
+async function inspectRarArchiveForChunkedExtraction(
+  rarCommand: string,
+  archivePath: string,
+  passwordCandidates: string[],
+  signal?: AbortSignal,
+  onLog?: ExtractOptions["onLog"]
+): Promise<{ listing: RarTechnicalListingResult; listingPassword: string } | null> {
+  const passwords = passwordCandidates.length > 0 ? passwordCandidates : [""];
+  return withRarVolumeAliases(archivePath, async (readableArchivePath) => {
+    let useUtf8Redirect = true;
+    for (const password of passwords) {
+      if (signal?.aborted) throw new Error("aborted:extract");
+      const passArg = password ? `-p${password}` : "-p-";
+      const buildArgs = (withScfr: boolean): string[] => withScfr
+        ? ["lt", "-v", "-scfr", passArg, readableArchivePath]
+        : ["lt", "-v", passArg, readableArchivePath];
+      let res = await runRarListingCommand(rarCommand, buildArgs(useUtf8Redirect), signal);
+      if (res.aborted) throw new Error("aborted:extract");
+      if (!res.ok && useUtf8Redirect && isUnsupportedExtractorSwitchError(`${res.stderr}\n${res.stdout}\n${res.errorText}`)) {
+        useUtf8Redirect = false;
+        res = await runRarListingCommand(rarCommand, buildArgs(false), signal);
+        if (res.aborted) throw new Error("aborted:extract");
+      }
+      if (res.ok) {
+        const listing = parseRarTechnicalListing(res.stdout);
+        if (listing.hasArchiveDetails) {
+          return { listing, listingPassword: password };
+        }
+        onLog?.("WARN", `Chunked-Extraction Listing ohne Archiv-Details: ${path.basename(archivePath)}`);
+        return null;
+      }
+      const category = classifyExtractionError(res.errorText);
+      if (res.timedOut || category === "missing_parts") {
+        onLog?.("WARN", `Chunked-Extraction Listing abgebrochen (${category}): ${path.basename(archivePath)}`);
+        return null;
+      }
+    }
+    return null;
+  }, signal);
+}
+
+async function planChunkedRarExtraction(
+  archivePath: string,
+  targetDir: string,
+  passwordCandidates: string[],
+  resumeCompleted: ReadonlySet<string>,
+  archiveResumeKey: string,
+  signal?: AbortSignal,
+  onLog?: ExtractOptions["onLog"]
+): Promise<RarChunkedExtractionPlan | null> {
+  const archiveName = path.basename(archivePath);
+  const rarCommand = await resolveRarNativeCommand(archivePath);
+  if (!rarCommand) {
+    logger.info(`Chunked-Extraction nicht verfügbar (kein Rar.exe/UnRAR.exe): ${archiveName}`);
+    onLog?.("INFO", `Chunked-Extraction nicht verfügbar (kein Rar.exe/UnRAR.exe): ${archiveName}`);
+    return null;
+  }
+
+  const inspection = await inspectRarArchiveForChunkedExtraction(rarCommand, archivePath, passwordCandidates, signal, onLog);
+  if (!inspection) {
+    return null;
+  }
+
+  const { listing, listingPassword } = inspection;
+  if (listing.isSolid) {
+    logger.info(`Chunked-Extraction übersprungen (Solid-Archiv): ${archiveName}`);
+    onLog?.("INFO", `Chunked-Extraction übersprungen (Solid-Archiv): ${archiveName}`);
+    return null;
+  }
+  if (listing.hasUnsafeLinkEntries) {
+    logger.warn(`Chunked-Extraction übersprungen (Link-Einträge im Archiv): ${archiveName}`);
+    onLog?.("WARN", `Chunked-Extraction übersprungen (Link-Einträge im Archiv): ${archiveName}`);
+    return null;
+  }
+  if (listing.entries.some((entry) => /[*?]/.test(entry.name))) {
+    logger.warn(`Chunked-Extraction übersprungen (Wildcard-Zeichen im Dateinamen): ${archiveName}`);
+    onLog?.("WARN", `Chunked-Extraction übersprungen (Wildcard-Zeichen im Dateinamen): ${archiveName}`);
+    return null;
+  }
+
+  const groups = groupRarEntriesIntoAtomicUnits(listing.entries);
+  if (groups.length < 2) {
+    logger.info(`Chunked-Extraction nicht möglich (${groups.length} logische Gruppe(n)): ${archiveName}`);
+    onLog?.("INFO", `Chunked-Extraction nicht möglich (${groups.length} logische Gruppe(n)): ${archiveName}`);
+    return null;
+  }
+
+  const chunkPrefix = `chunk:${archiveResumeKey}:`;
+  const remainingGroups = groups.filter((group) => !resumeCompleted.has(archiveNameKey(`${chunkPrefix}${group.key}`)));
+  const freeBytes = await getFreeDiskBytes(targetDir);
+  if (freeBytes !== null && remainingGroups.length > 0) {
+    const maxGroupBytes = Math.max(...remainingGroups.map((group) => group.totalBytes));
+    const maxGroupNeeded = computeRequiredExtractBytes(maxGroupBytes);
+    if (maxGroupNeeded > freeBytes) {
+      logger.info(`Chunked-Extraction nicht möglich (größte Gruppe benötigt ${humanSizeGB(maxGroupNeeded)}, nur ${humanSizeGB(freeBytes)} frei): ${archiveName}`);
+      onLog?.("INFO", `Chunked-Extraction nicht möglich (größte Gruppe benötigt ${humanSizeGB(maxGroupNeeded)}, nur ${humanSizeGB(freeBytes)} frei): ${archiveName}`);
+      return null;
+    }
+  }
+
+  return {
+    rarCommand,
+    groups,
+    totalArchiveBytes: listing.totalBytes,
+    listingPassword
+  };
+}
+
+function buildRarChunkExtractArgs(
+  archivePath: string,
+  listfilePath: string,
+  targetDir: string,
+  password: string,
+  usePerformanceFlags: boolean,
+  hybridMode: boolean,
+  flatMode: boolean,
+  useUtf8Listfile: boolean
+): string[] {
+  const extractCmd = flatMode ? "e" : "x";
+  const pass = password ? `-p${password}` : "-p-";
+  const charsetArgs = useUtf8Listfile ? ["-scfl"] : [];
+  const perfArgs = usePerformanceFlags && shouldUseExtractorPerformanceFlags()
+    ? ["-idc", extractorThreadSwitch(hybridMode, currentExtractCpuPriority)]
+    : [];
+  const targetArg = targetDir.endsWith(path.sep) ? targetDir : `${targetDir}${path.sep}`;
+  return [extractCmd, "-o+", pass, "-y", ...charsetArgs, ...perfArgs, archivePath, `@${listfilePath}`, targetArg];
+}
+
+async function runRarChunkBatchExtract(
+  rarCommand: string,
+  archivePath: string,
+  entryNames: string[],
+  targetDir: string,
+  passwordCandidates: string[],
+  onBatchProgress: (percent: number) => void,
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+  hybridMode: boolean,
+  forceFlatMode: boolean,
+  flatModeResult: { needed: boolean },
+  onLog: ExtractOptions["onLog"] | undefined,
+  prepareTarget: () => Promise<void>,
+  diagnosticContext?: PasswordDiagnosticContext
+): Promise<string> {
+  const listfilePath = path.join(os.tmpdir(), `mdd-rar-chunk-${crypto.randomUUID()}.lst`);
+  const listContent = entryNames.map((entry) => entry.replace(/\//g, "\\")).join("\r\n") + "\r\n";
+  await fs.promises.writeFile(listfilePath, listContent, "utf8");
+  let subst: SubstMapping | null = null;
+  try {
+    await fs.promises.mkdir(targetDir, { recursive: true });
+    subst = await createSubstMapping(targetDir);
+    const effectiveTargetDir = subst ? `${subst.drive}:\\` : targetDir;
+    const passwords = passwordCandidates.length > 0 ? passwordCandidates : [""];
+    const extractorName = path.basename(rarCommand).replace(/\.exe$/i, "") || rarCommand;
+    let usePerformanceFlags = externalExtractorSupportsPerfFlags && shouldUseExtractorPerformanceFlags();
+    let useUtf8Listfile = true;
+    let flatMode = forceFlatMode;
+    let lastError = "";
+    let createErrorText = "";
+    let createErrorPassword = "";
+
+    const runPass = async (passPasswords: string[], passFlatMode: boolean): Promise<{ ok: true; password: string } | { ok: false }> => {
+      let attempt = 0;
+      for (const password of passPasswords) {
+        if (signal?.aborted) throw new Error("aborted:extract");
+        attempt += 1;
+        let attemptPercent = 0;
+        const onChunk = (chunk: string): void => {
+          const parsed = parseProgressPercent(chunk);
+          if (parsed === null) return;
+          const next = nextArchivePercent(attemptPercent, parsed);
+          if (next !== attemptPercent) {
+            attemptPercent = next;
+            onBatchProgress(next);
+          }
+        };
+        const attemptDetails: PasswordAttemptDetails = {
+          ...diagnosticContext,
+          archivePath,
+          backend: `legacy/${extractorName}/chunk${passFlatMode ? "/flat" : ""}`,
+          password,
+          attempt,
+          total: passPasswords.length
+        };
+        await prepareTarget();
+        let args = buildRarChunkExtractArgs(archivePath, listfilePath, effectiveTargetDir, password, usePerformanceFlags, hybridMode, passFlatMode, useUtf8Listfile);
+        let result = await runExtractCommand(rarCommand, args, onChunk, signal, timeoutMs, attemptDetails);
+        if (!result.ok && isUnsupportedExtractorSwitchError(result.errorText)) {
+          if (usePerformanceFlags) {
+            usePerformanceFlags = false;
+            externalExtractorSupportsPerfFlags = false;
+            await prepareTarget();
+            args = buildRarChunkExtractArgs(archivePath, listfilePath, effectiveTargetDir, password, false, hybridMode, passFlatMode, useUtf8Listfile);
+            result = await runExtractCommand(rarCommand, args, onChunk, signal, timeoutMs, attemptDetails);
+          }
+          if (!result.ok && useUtf8Listfile && isUnsupportedExtractorSwitchError(result.errorText)) {
+            useUtf8Listfile = false;
+            await prepareTarget();
+            args = buildRarChunkExtractArgs(archivePath, listfilePath, effectiveTargetDir, password, usePerformanceFlags, hybridMode, passFlatMode, false);
+            result = await runExtractCommand(rarCommand, args, onChunk, signal, timeoutMs, attemptDetails);
+          }
+        }
+        if (result.ok) {
+          if (passFlatMode) flatModeResult.needed = true;
+          onBatchProgress(100);
+          return { ok: true, password };
+        }
+        if (result.aborted) throw new Error("aborted:extract");
+        lastError = result.errorText || "Chunk-Batch fehlgeschlagen";
+        if (result.timedOut || result.missingCommand) {
+          break;
+        }
+        const category = classifyExtractionError(result.errorText);
+        if (!passFlatMode && !createErrorText && result.errorText.includes("Cannot create")) {
+          createErrorText = result.errorText;
+          createErrorPassword = password;
+        }
+        if (category === "missing_parts" || category === "disk_full") {
+          break;
+        }
+        if (createErrorText && !ENCRYPTED_OR_PASSWORD_ERROR_RE.test(result.errorText) && category !== "wrong_password") {
+          break;
+        }
+      }
+      return { ok: false };
+    };
+
+    const primary = await runPass(passwords, flatMode);
+    if (primary.ok) {
+      return primary.password;
+    }
+    if (!flatMode && createErrorText) {
+      onLog?.("WARN", `Chunk-Batch Pfadfehler: Wiederholung mit flachem Modus: ${path.basename(archivePath)}`);
+      const flatPasswords = createErrorPassword ? prioritizePassword(passwords, createErrorPassword) : passwords;
+      const flatAttempt = await runPass(flatPasswords, true);
+      if (flatAttempt.ok) {
+        return flatAttempt.password;
+      }
+    }
+    throw new Error(lastError || "Chunk-Batch fehlgeschlagen");
+  } finally {
+    if (subst) await removeSubstMapping(subst);
+    await fs.promises.rm(listfilePath, { force: true }).catch(() => {});
   }
 }
 
@@ -3847,6 +4471,19 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       if (archiveName.startsWith("nested:")) {
         continue;
       }
+      if (archiveName.startsWith("chunk:")) {
+        const rest = archiveName.slice("chunk:".length);
+        let ownedByCandidate = false;
+        for (const candidateName of allCandidateNames) {
+          if (rest.startsWith(`${candidateName}:`)) {
+            ownedByCandidate = true;
+            break;
+          }
+        }
+        if (ownedByCandidate) {
+          continue;
+        }
+      }
       if (!allCandidateNames.has(archiveName)) {
         resumeCompleted.delete(archiveName);
       }
@@ -3858,7 +4495,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     await clearExtractResumeState(options.packageDir, options.packageId);
   }
 
-  const pendingCandidates = candidates.filter((archivePath) => !resumeCompleted.has(archiveNameKey(path.basename(archivePath))));
+  let pendingCandidates = candidates.filter((archivePath) => !resumeCompleted.has(archiveNameKey(path.basename(archivePath))));
   let extracted = candidates.length - pendingCandidates.length;
   let committedOutputCount = 0;
   let failed = 0;
@@ -3954,7 +4591,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
   let noExtractorEncountered = false;
   let lastArchiveFinishedAt: number | null = null;
 
-  let nestedExtractionChain: Promise<void> = Promise.resolve();
+  let nestedExtractionChain: Promise<unknown> = Promise.resolve();
   let resumeWriteChain: Promise<void> = Promise.resolve();
   const queueResumeStateWrite = (): Promise<void> => {
     const snapshot = new Set(resumeCompleted);
@@ -4090,9 +4727,10 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       inFlightNestedKeys.delete(nestedKey);
     }
   };
-  const runNestedExtractionPass = (): Promise<void> => {
-    const run = async (): Promise<void> => {
-      if (options.extractNested === false || options.signal?.aborted) return;
+  const runNestedExtractionPass = (): Promise<number> => {
+    const run = async (): Promise<number> => {
+      if (options.extractNested === false || options.signal?.aborted) return 0;
+      let totalPassExtracted = 0;
       try {
         for (let round = 0; round < 5; round += 1) {
           const allNestedCandidates = await findNestedArchiveCandidates(options.targetDir);
@@ -4163,6 +4801,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
               if (nestedAbortError) throw nestedAbortError;
             }
           }
+          totalPassExtracted += roundExtracted;
           if (roundExtracted === 0 || noExtractorEncountered) {
             break;
           }
@@ -4172,6 +4811,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
         if (isExtractAbortError(errText)) throw new Error("aborted:extract");
         logger.warn(`Nested-Extraction Fehler: ${cleanErrorText(errText)}`);
       }
+      return totalPassExtracted;
     };
     const next = nestedExtractionChain.catch(() => undefined).then(run);
     nestedExtractionChain = next;
@@ -4266,12 +4906,37 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       }
       : undefined;
     let pulseTimer: ReturnType<typeof setInterval> | null = null;
+    let completedViaChunkedFallback = false;
+    let chunkBaseCompletedBytes = 0;
+    let chunkTotalBytesForProbe = 0;
+    let chunkInNestedDrain = false;
     try {
+      let chunkedFallbackPlan: RarChunkedExtractionPlan | null = null;
       if (options.cleanupMode === "delete") {
-        await checkDiskSpaceForExtraction(options.targetDir, [archivePath]);
+        try {
+          await checkDiskSpaceForExtraction(options.targetDir, [archivePath]);
+        } catch (spaceError) {
+          if (classifyExtractionError(spaceError) === "disk_full" && isRarArchivePath(archivePath)) {
+            chunkedFallbackPlan = await planChunkedRarExtraction(
+              archivePath,
+              options.targetDir,
+              archivePasswordCandidates,
+              resumeCompleted,
+              archiveResumeKey,
+              options.signal,
+              options.onLog
+            );
+            if (!chunkedFallbackPlan) {
+              throw spaceError;
+            }
+          } else {
+            throw spaceError;
+          }
+        }
       }
       emitProgress(extracted + failed, archiveName, "extracting", archivePercent, 0, undefined, undefined, archivePath);
       pulseTimer = setInterval(() => {
+        if (chunkInNestedDrain) return;
         if (activeStagingDir && !stagingProbeInFlight && (activityInfo.activity === "extracting" || activityInfo.activity === "password")) {
           const probeDir = activeStagingDir;
           const probeGen = stagingProbeGeneration;
@@ -4282,8 +4947,10 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
               if (activityInfo.activity === "password") {
                 activityInfo = { activity: "extracting" };
               }
-              if (archiveExpectedBytes > 0) {
-                const inferredPct = Math.max(1, Math.min(98, Math.floor((stagedBytes / archiveExpectedBytes) * 100)));
+              const denominatorBytes = chunkTotalBytesForProbe > 0 ? chunkTotalBytesForProbe : archiveExpectedBytes;
+              if (denominatorBytes > 0) {
+                const maxPct = chunkTotalBytesForProbe > 0 ? 99 : 98;
+                const inferredPct = Math.max(1, Math.min(maxPct, Math.floor(((chunkBaseCompletedBytes + stagedBytes) / denominatorBytes) * 100)));
                 archivePercent = nextArchivePercent(archivePercent, inferredPct);
               }
             }
@@ -4293,11 +4960,11 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
         }
         emitProgress(extracted + failed, archiveName, "extracting", archivePercent, Date.now() - archiveStartedAt, activityInfo, undefined, archivePath);
       }, 1100);
-      logger.info(`Entpacke Archiv: ${path.basename(archivePath)} -> ${options.targetDir}${hybrid ? " (hybrid, reduced threads, low I/O)" : ""}`);
-      options.onLog?.("INFO", `Entpacke Archiv: ${path.basename(archivePath)} -> ${options.targetDir}${hybrid ? " (hybrid, reduced threads, low I/O)" : ""}`);
+      logger.info(`Entpacke Archiv: ${path.basename(archivePath)} -> ${options.targetDir}${hybrid ? " (hybrid, reduced threads, low I/O)" : ""}${chunkedFallbackPlan ? " (chunked fallback)" : ""}`);
+      options.onLog?.("INFO", `Entpacke Archiv: ${path.basename(archivePath)} -> ${options.targetDir}${hybrid ? " (hybrid, reduced threads, low I/O)" : ""}${chunkedFallbackPlan ? " (chunked fallback)" : ""}`);
       const emptyArchivePasswordCount = archivePasswordCandidates.filter((candidate) => candidate === "").length;
       options.onLog?.("INFO", `Archiv-Passwortliste: archive=${archiveName}, passwordCount=${archivePasswordCandidates.length}, redacted=true, emptyCandidates=${emptyArchivePasswordCount}`);
-      if (hasManyPasswords) {
+      if (hasManyPasswords && !chunkedFallbackPlan) {
         emitProgress(extracted + failed, archiveName, "extracting", 0, 0, { passwordAttempt: 0, passwordTotal: archivePasswordCandidates.length }, undefined, archivePath);
       }
       currentExtractCpuPriority = options.extractCpuPriority;
@@ -4310,75 +4977,256 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       const safeOutputSubdir = normalizedOutputSubdir && normalizedOutputSubdir !== "." && !normalizedOutputSubdir.startsWith("..") && !path.isAbsolute(normalizedOutputSubdir)
         ? normalizedOutputSubdir
         : "";
-      archiveOutputCount = await withStagedExtraction(options.targetDir, archiveConflictMode, async (stagingDir, resetStage) => {
-        const extractStagingDir = safeOutputSubdir ? path.join(stagingDir, safeOutputSubdir) : stagingDir;
-        const prepareExtractStaging = async (): Promise<void> => {
-          if (safeOutputSubdir) {
-            await fs.promises.mkdir(extractStagingDir, { recursive: true });
-          }
-        };
-        await prepareExtractStaging();
-        const resetExtractStage = async (): Promise<void> => {
-          stagingProbeGeneration += 1;
-          await resetStage();
-          await prepareExtractStaging();
-        };
-        activeStagingDir = extractStagingDir;
-        try {
-          if (ext === ".zip") {
-          const preferExternal = await shouldPreferExternalZip(archivePath);
-          if (preferExternal) {
-            try {
-              const usedPassword = await runExternalExtract(archivePath, extractStagingDir, "overwrite", archivePasswordCandidates, (value) => {
-                reportArchiveProgress(value);
-              }, options.signal, hybrid, onPwAttempt, false, undefined, options.onLog, resetExtractStage, { packageId: options.packageId }, onActivity);
-              rememberLearnedPassword(usedPassword);
-            } catch (error) {
-              if (isNoExtractorError(String(error))) {
-                await resetExtractStage();
-                await extractZipArchive(archivePath, extractStagingDir, "overwrite", options.signal);
-              } else {
-                throw error;
-              }
-            }
+      if (chunkedFallbackPlan) {
+        completedViaChunkedFallback = true;
+        const { rarCommand, groups, totalArchiveBytes, listingPassword } = chunkedFallbackPlan;
+        let chunkPasswords = listingPassword
+          ? prioritizePassword(archivePasswordCandidates, listingPassword)
+          : [...archivePasswordCandidates];
+        if (listingPassword) {
+          rememberLearnedPassword(listingPassword);
+        }
+        const chunkPrefix = `chunk:${archiveResumeKey}:`;
+        const chunkKeyFor = (groupKey: string): string => archiveNameKey(`${chunkPrefix}${groupKey}`);
+        const totalGroups = groups.length;
+        chunkTotalBytesForProbe = totalArchiveBytes;
+        let completedBytes = 0;
+        let completedGroupCount = 0;
+        const remainingGroups: RarChunkGroup[] = [];
+        for (const group of groups) {
+          if (resumeCompleted.has(chunkKeyFor(group.key))) {
+            completedBytes += group.totalBytes;
+            completedGroupCount += 1;
           } else {
-            try {
-              await extractZipArchive(archivePath, extractStagingDir, "overwrite", options.signal);
-              archivePercent = 100;
-            } catch (error) {
-              if (!shouldFallbackToExternalZip(error)) {
-                throw error;
+            remainingGroups.push(group);
+          }
+        }
+        chunkBaseCompletedBytes = completedBytes;
+        if (completedGroupCount > 0) {
+          const resumedPct = totalArchiveBytes > 0
+            ? Math.max(1, Math.min(99, Math.floor((completedBytes / totalArchiveBytes) * 100)))
+            : Math.max(1, Math.min(99, Math.floor((completedGroupCount / totalGroups) * 100)));
+          archivePercent = nextArchivePercent(archivePercent, resumedPct);
+          emitProgress(extracted + failed, archiveName, "extracting", archivePercent, Date.now() - archiveStartedAt, { activity: "extracting" }, undefined, archivePath);
+          logger.info(`Chunked-Extraction Resume: archive=${archiveName}, bereitsFertig=${completedGroupCount}/${totalGroups}, verbleibend=${remainingGroups.length}`);
+          options.onLog?.("INFO", `Chunked-Extraction Resume: archive=${archiveName}, bereitsFertig=${completedGroupCount}/${totalGroups}, verbleibend=${remainingGroups.length}`);
+        } else {
+          logger.info(`Chunked-Extraction Start: archive=${archiveName}, gruppen=${totalGroups}, gesamt=${humanSizeGB(totalArchiveBytes)}`);
+          options.onLog?.("INFO", `Chunked-Extraction Start: archive=${archiveName}, gruppen=${totalGroups}, gesamt=${humanSizeGB(totalArchiveBytes)}`);
+        }
+
+        const batchTimeoutMs = await computeExtractTimeoutMs(archivePath);
+        let batchIndex = 0;
+        while (remainingGroups.length > 0) {
+          if (options.signal?.aborted) {
+            throw new Error("aborted:extract");
+          }
+          const currentFreeBytes = await getFreeDiskBytes(options.targetDir);
+          const firstGroupNeeded = computeRequiredExtractBytes(remainingGroups[0].totalBytes);
+          if (currentFreeBytes !== null && currentFreeBytes < firstGroupNeeded) {
+            const msg = `Nicht genug Speicherplatz für Chunk-Batch: ${humanSizeGB(firstGroupNeeded)} benötigt, ${humanSizeGB(currentFreeBytes)} frei`;
+            logger.warn(`Chunked-Extraction pausiert (${archiveName}): ${msg} (${completedGroupCount}/${totalGroups} Gruppen gesichert)`);
+            options.onLog?.("WARN", `Chunked-Extraction pausiert (${archiveName}): ${msg} (${completedGroupCount}/${totalGroups} Gruppen gesichert)`);
+            throw new ExtractionError(msg, "disk_full");
+          }
+          const largestRemainingBytes = Math.max(...remainingGroups.map((group) => group.totalBytes));
+          const batchBudget = computeRarChunkBatchBudget(currentFreeBytes, largestRemainingBytes);
+          const batchGroups: RarChunkGroup[] = [];
+          let batchBytes = 0;
+          for (const candidateGroup of remainingGroups) {
+            if (batchGroups.length === 0) {
+              batchGroups.push(candidateGroup);
+              batchBytes += candidateGroup.totalBytes;
+              continue;
+            }
+            const nextBytes = batchBytes + candidateGroup.totalBytes;
+            if (nextBytes > batchBudget) {
+              break;
+            }
+            if (currentFreeBytes !== null && computeRequiredExtractBytes(nextBytes) > currentFreeBytes) {
+              break;
+            }
+            batchGroups.push(candidateGroup);
+            batchBytes = nextBytes;
+          }
+          const batchRequiredBytes = computeRequiredExtractBytes(batchBytes);
+          if (currentFreeBytes !== null && currentFreeBytes < batchRequiredBytes) {
+            const msg = `Nicht genug Speicherplatz für Chunk-Batch: ${humanSizeGB(batchRequiredBytes)} benötigt, ${humanSizeGB(currentFreeBytes)} frei`;
+            throw new ExtractionError(msg, "disk_full");
+          }
+
+          batchIndex += 1;
+          const batchEntryNames = batchGroups.flatMap((group) => group.entries.map((entry) => entry.name));
+          logger.info(`Chunk-Batch ${batchIndex}: archive=${archiveName}, gruppen=${batchGroups.length}, dateien=${batchEntryNames.length}, groesse=${humanSizeGB(batchBytes)}, frei=${currentFreeBytes !== null ? humanSizeGB(currentFreeBytes) : "unbekannt"}`);
+          options.onLog?.("INFO", `Chunk-Batch ${batchIndex}: archive=${archiveName}, gruppen=${batchGroups.length}, dateien=${batchEntryNames.length}, groesse=${humanSizeGB(batchBytes)}, frei=${currentFreeBytes !== null ? humanSizeGB(currentFreeBytes) : "unbekannt"}`);
+
+          chunkBaseCompletedBytes = completedBytes;
+          activityInfo = { activity: "extracting" };
+          const flatResult = { needed: false };
+          let batchUsedPassword = "";
+          const batchOutputCount = await withStagedExtraction(options.targetDir, archiveConflictMode, async (stagingDir, resetStage) => {
+            const extractStagingDir = safeOutputSubdir ? path.join(stagingDir, safeOutputSubdir) : stagingDir;
+            const prepareExtractStaging = async (): Promise<void> => {
+              if (safeOutputSubdir) {
+                await fs.promises.mkdir(extractStagingDir, { recursive: true });
               }
+            };
+            await prepareExtractStaging();
+            const resetExtractStage = async (): Promise<void> => {
+              stagingProbeGeneration += 1;
+              await resetStage();
+              await prepareExtractStaging();
+            };
+            activeStagingDir = extractStagingDir;
+            try {
+              batchUsedPassword = await withRarVolumeAliases(
+                archivePath,
+                (readableArchivePath) => runRarChunkBatchExtract(
+                  rarCommand,
+                  readableArchivePath,
+                  batchEntryNames,
+                  extractStagingDir,
+                  chunkPasswords,
+                  (batchPct) => {
+                    const effectiveBytes = completedBytes + Math.floor((batchPct / 100) * batchBytes);
+                    const overallPct = totalArchiveBytes > 0
+                      ? Math.max(1, Math.min(99, Math.floor((effectiveBytes / totalArchiveBytes) * 100)))
+                      : Math.max(1, Math.min(99, Math.floor(((completedGroupCount + (batchPct / 100) * batchGroups.length) / totalGroups) * 100)));
+                    reportArchiveProgress(overallPct);
+                  },
+                  options.signal,
+                  batchTimeoutMs,
+                  hybrid,
+                  packageNeedsFlatMode,
+                  flatResult,
+                  options.onLog,
+                  resetExtractStage,
+                  { packageId: options.packageId }
+                ),
+                options.signal
+              );
+            } finally {
+              activeStagingDir = null;
+              stagingProbeGeneration += 1;
+            }
+          }, options.signal, options.publishOutput);
+
+          if (batchOutputCount === 0) {
+            throw new Error(`Chunk-Batch ${batchIndex} lieferte keine entpackten Dateien (${archiveName})`);
+          }
+          archiveOutputCount += batchOutputCount;
+          if (flatResult.needed) packageNeedsFlatMode = true;
+          if (batchUsedPassword) {
+            rememberLearnedPassword(batchUsedPassword);
+            chunkPasswords = prioritizePassword(chunkPasswords, batchUsedPassword);
+          }
+
+          remainingGroups.splice(0, batchGroups.length);
+          for (const group of batchGroups) {
+            resumeCompleted.add(chunkKeyFor(group.key));
+            completedBytes += group.totalBytes;
+            completedGroupCount += 1;
+          }
+          chunkBaseCompletedBytes = completedBytes;
+          await queueResumeStateWrite();
+
+          const batchDonePct = totalArchiveBytes > 0
+            ? Math.max(1, Math.min(99, Math.floor((completedBytes / totalArchiveBytes) * 100)))
+            : Math.max(1, Math.min(99, Math.floor((completedGroupCount / totalGroups) * 100)));
+          archivePercent = nextArchivePercent(archivePercent, batchDonePct);
+          emitProgress(extracted + failed, archiveName, "extracting", archivePercent, Date.now() - archiveStartedAt, { activity: "extracting" }, undefined, archivePath);
+
+          let nestedExtractedInBatch = 0;
+          if (options.extractNested !== false) {
+            chunkInNestedDrain = true;
+            try {
+              nestedExtractedInBatch = await runNestedExtractionPass();
+            } finally {
+              chunkInNestedDrain = false;
+            }
+          }
+          if (nestedExtractedInBatch === 0 && options.onNestedArchiveExtracted) {
+            await options.onNestedArchiveExtracted(archivePath);
+          }
+        }
+
+        const chunkKeyPrefixLower = archiveNameKey(chunkPrefix);
+        for (const existingKey of Array.from(resumeCompleted.values())) {
+          if (existingKey.startsWith(chunkKeyPrefixLower)) {
+            resumeCompleted.delete(existingKey);
+          }
+        }
+      } else {
+        archiveOutputCount = await withStagedExtraction(options.targetDir, archiveConflictMode, async (stagingDir, resetStage) => {
+          const extractStagingDir = safeOutputSubdir ? path.join(stagingDir, safeOutputSubdir) : stagingDir;
+          const prepareExtractStaging = async (): Promise<void> => {
+            if (safeOutputSubdir) {
+              await fs.promises.mkdir(extractStagingDir, { recursive: true });
+            }
+          };
+          await prepareExtractStaging();
+          const resetExtractStage = async (): Promise<void> => {
+            stagingProbeGeneration += 1;
+            await resetStage();
+            await prepareExtractStaging();
+          };
+          activeStagingDir = extractStagingDir;
+          try {
+            if (ext === ".zip") {
+            const preferExternal = await shouldPreferExternalZip(archivePath);
+            if (preferExternal) {
               try {
                 const usedPassword = await runExternalExtract(archivePath, extractStagingDir, "overwrite", archivePasswordCandidates, (value) => {
                   reportArchiveProgress(value);
                 }, options.signal, hybrid, onPwAttempt, false, undefined, options.onLog, resetExtractStage, { packageId: options.packageId }, onActivity);
                 rememberLearnedPassword(usedPassword);
-              } catch (externalError) {
-                throw selectZipFallbackError(error, externalError);
+              } catch (error) {
+                if (isNoExtractorError(String(error))) {
+                  await resetExtractStage();
+                  await extractZipArchive(archivePath, extractStagingDir, "overwrite", options.signal);
+                } else {
+                  throw error;
+                }
+              }
+            } else {
+              try {
+                await extractZipArchive(archivePath, extractStagingDir, "overwrite", options.signal);
+                archivePercent = 100;
+              } catch (error) {
+                if (!shouldFallbackToExternalZip(error)) {
+                  throw error;
+                }
+                try {
+                  const usedPassword = await runExternalExtract(archivePath, extractStagingDir, "overwrite", archivePasswordCandidates, (value) => {
+                    reportArchiveProgress(value);
+                  }, options.signal, hybrid, onPwAttempt, false, undefined, options.onLog, resetExtractStage, { packageId: options.packageId }, onActivity);
+                  rememberLearnedPassword(usedPassword);
+                } catch (externalError) {
+                  throw selectZipFallbackError(error, externalError);
+                }
               }
             }
+          } else {
+            const flatResult = { needed: false };
+            const usedPassword = await withRarVolumeAliases(archivePath, (readableArchivePath) => runExternalExtract(readableArchivePath, extractStagingDir, "overwrite", archivePasswordCandidates, (value) => {
+              reportArchiveProgress(value);
+            }, options.signal, hybrid, onPwAttempt, packageNeedsFlatMode, flatResult, options.onLog, resetExtractStage, { packageId: options.packageId }, onActivity), options.signal);
+            rememberLearnedPassword(usedPassword);
+            if (flatResult.needed) packageNeedsFlatMode = true;
           }
-        } else {
-          const flatResult = { needed: false };
-          const usedPassword = await withRarVolumeAliases(archivePath, (readableArchivePath) => runExternalExtract(readableArchivePath, extractStagingDir, "overwrite", archivePasswordCandidates, (value) => {
-            reportArchiveProgress(value);
-          }, options.signal, hybrid, onPwAttempt, packageNeedsFlatMode, flatResult, options.onLog, resetExtractStage, { packageId: options.packageId }, onActivity), options.signal);
-          rememberLearnedPassword(usedPassword);
-          if (flatResult.needed) packageNeedsFlatMode = true;
-        }
-        } finally {
-          activeStagingDir = null;
-          stagingProbeGeneration += 1;
-        }
-        onActivity("publishing");
-      }, options.signal, options.publishOutput);
+          } finally {
+            activeStagingDir = null;
+            stagingProbeGeneration += 1;
+          }
+          onActivity("publishing");
+        }, options.signal, options.publishOutput);
+      }
       committedOutputCount += archiveOutputCount;
       extracted += 1;
       extractedArchives.add(archivePath);
       failedArchiveCategories.delete(archivePath);
       resumeCompleted.add(archiveResumeKey);
-      await writeExtractResumeState(options.packageDir, resumeCompleted, options.packageId);
+      await queueResumeStateWrite();
       logger.info(`Entpacken erfolgreich: ${path.basename(archivePath)}`);
       options.onLog?.("INFO", `Entpacken erfolgreich: ${path.basename(archivePath)}`);
       archiveOutcome = "success";
@@ -4447,7 +5295,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
           }
           logger.warn(`onOuterArchiveExtracted Fehler (${archiveName}): ${cleanErrorText(String(cleanupCallbackErr))}`);
         }
-      } else if (!skipOuterCleanup && options.cleanupMode === "delete" && !sourceAndTargetEqual && archiveOutputCount > 0) {
+      } else if (!skipOuterCleanup && options.cleanupMode === "delete" && !sourceAndTargetEqual && (archiveOutputCount > 0 || completedViaChunkedFallback)) {
         inlineRemovedArchives += await cleanupArchives([archivePath], "delete");
         cleanedOuterArchives.add(pathSetKey(archivePath));
       }
@@ -4464,6 +5312,29 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
   if (pendingCandidates.length > 0 && options.cleanupMode !== "delete") {
     options.onProgress?.({ current: extracted, total: candidates.length, percent: 0, archiveName: "Speicherplatz prüfen...", phase: "preparing" });
     await checkDiskSpaceForExtraction(options.targetDir, pendingCandidates);
+  }
+
+  if (options.cleanupMode === "delete" && pendingCandidates.length > 1) {
+    const freeBytesForSort = await getFreeDiskBytes(options.targetDir);
+    if (freeBytesForSort !== null) {
+      const candidateSizes = new Map<string, number>();
+      let totalPendingBytes = 0;
+      for (const archivePath of pendingCandidates) {
+        const bytes = await computeArchiveSetBytesAsync(archivePath);
+        candidateSizes.set(archivePath, bytes);
+        totalPendingBytes += bytes;
+      }
+      if (computeRequiredExtractBytes(totalPendingBytes) > freeBytesForSort) {
+        const sortedCandidates = sortArchiveCandidatesSmallestFirst(pendingCandidates, candidateSizes);
+        const orderChanged = sortedCandidates.some((archivePath, index) => archivePath !== pendingCandidates[index]);
+        pendingCandidates = sortedCandidates;
+        if (orderChanged) {
+          const preview = pendingCandidates.slice(0, 4).map((p) => `${path.basename(p)} (${humanSizeGB(candidateSizes.get(p) || 0)})`).join(", ");
+          logger.info(`Speicherplatz-Sortierung (kleinstes Archiv zuerst): ${preview} (${humanSizeGB(freeBytesForSort)} frei, ${humanSizeGB(totalPendingBytes)} gesamt)`);
+          options.onLog?.("INFO", `Speicherplatz-Sortierung (kleinstes Archiv zuerst): ${preview} (${humanSizeGB(freeBytesForSort)} frei, ${humanSizeGB(totalPendingBytes)} gesamt)`);
+        }
+      }
+    }
   }
 
   if (options.cleanupMode === "delete" && maxParallel > 1 && pendingCandidates.length > 1) {
@@ -4640,7 +5511,9 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
         }
       }
 
-      if (failed === 0 && resumeCompleted.size >= allCandidates.length && !skipOuterCleanup) {
+      const allOuterResumed = Array.from(allCandidateNames).every((name) => resumeCompleted.has(name));
+      const hasPendingChunkState = Array.from(resumeCompleted).some((key) => key.startsWith("chunk:"));
+      if (failed === 0 && allOuterResumed && !hasPendingChunkState && !skipOuterCleanup) {
         await clearExtractResumeState(options.packageDir, options.packageId);
       }
 

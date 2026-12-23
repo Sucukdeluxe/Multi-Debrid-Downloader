@@ -8385,7 +8385,8 @@ export class DownloadManager extends EventEmitter {
     packageId: string,
     pkg: PackageEntry,
     shouldAbort?: () => boolean,
-    deferFreshFiles = false
+    deferFreshFiles = false,
+    options?: { skipFreshCheck?: boolean }
   ): Promise<void> {
     if (!this.settings.collectMkvToLibrary) {
       return;
@@ -8572,7 +8573,7 @@ export class DownloadManager extends EventEmitter {
         sourceRoot,
         targetDir,
         reservedTargets,
-        { shouldAbort, deferFreshFiles }
+        { shouldAbort, deferFreshFiles, skipFreshCheck: options?.skipFreshCheck }
       );
       if (res.sourceArtifactsChanged) sourceArtifactsChanged = true;
       if (res.sourceCleanupRelevant) sourceCleanupRelevant = true;
@@ -11971,7 +11972,220 @@ export class DownloadManager extends EventEmitter {
     return released;
   }
 
-  private getExtractionDiskFloorBytes(): number {
+  private getVolumeKeyForPath(targetPath?: string): string {
+    const raw = String(targetPath || "").trim();
+    if (!raw) {
+      return "";
+    }
+    try {
+      return path.parse(path.resolve(raw)).root.toLowerCase();
+    } catch {
+      return "";
+    }
+  }
+
+  private getArchiveSetStemKey(fileName: string): string {
+    const base = path.basename(String(fileName || "").trim());
+    if (!base) {
+      return "";
+    }
+    const partRar = base.match(/^(.*)\.part\d+\.rar$/i);
+    if (partRar) {
+      return `part-rar:${canonicalizeArchiveStem(partRar[1]) || partRar[1].toLowerCase()}`;
+    }
+    const oldRar = base.match(/^(.*)\.r(?:\d{2,3}|ar)$/i);
+    if (oldRar) {
+      return `old-rar:${canonicalizeArchiveStem(oldRar[1]) || oldRar[1].toLowerCase()}`;
+    }
+    const zipMatch = base.match(/^(.*)\.z(?:\d{2,3}|ip)$/i);
+    if (zipMatch) {
+      return `zip:${canonicalizeArchiveStem(zipMatch[1]) || zipMatch[1].toLowerCase()}`;
+    }
+    const splitArc = base.match(/^(.*)\.(?:zip|7z)\.\d{3}$/i);
+    if (splitArc) {
+      return `split-arc:${canonicalizeArchiveStem(splitArc[1]) || splitArc[1].toLowerCase()}`;
+    }
+    const splitNum = base.match(/^(.*)\.\d{3}$/i);
+    if (splitNum) {
+      return `split-num:${canonicalizeArchiveStem(splitNum[1]) || splitNum[1].toLowerCase()}`;
+    }
+    const singleArc = base.match(/^(.*)\.(?:7z|tar|gz|bz2|xz|tgz|tbz2|txz)$/i);
+    if (singleArc) {
+      return `single:${canonicalizeArchiveStem(singleArc[1]) || singleArc[1].toLowerCase()}`;
+    }
+    return "";
+  }
+
+  private estimatePackageReadyOuterArchiveFloorBytesSync(pkg: PackageEntry): number {
+    if (!this.settings.autoExtract || !pkg || pkg.cancelled || !pkg.enabled || !pkg.outputDir) {
+      return 0;
+    }
+    const items = pkg.itemIds.map((id) => this.session.items[id]).filter(Boolean) as DownloadItem[];
+    if (items.length === 0) {
+      return 0;
+    }
+    if (items.some((item) => item.status === "failed")) {
+      return 0;
+    }
+    const allDone = this.areAllPackageItemRefsFinished(pkg);
+    if (!allDone && !this.settings.hybridExtract) {
+      return 0;
+    }
+
+    const KNOWN_EXT_RE = /\.(?:rar|r\d{2,3}|zip|z\d{2,3}|7z|\d{3}|rev|sfv|nfo|txt|mkv|mp4|avi|mov|wmv|m4v|ts|iso|srt|sub|idx)$/i;
+    const hasUnresolvedPendingItem = !allDone && items.some((item) => {
+      if (item.status === "completed") return false;
+      const candidateName = path.basename(item.targetPath || item.fileName || "");
+      return !candidateName || looksLikeOpaqueFilename(candidateName) || !KNOWN_EXT_RE.test(candidateName);
+    });
+
+    const sets = new Map<string, {
+      hasPending: boolean;
+      hasError: boolean;
+      hasUnextracted: boolean;
+      completedCount: number;
+      completedBytes: number;
+      isNumberedMultipart: boolean;
+      diskPaths: string[];
+    }>();
+
+    for (const item of items) {
+      const candidateName = path.basename(item.targetPath || item.fileName || "");
+      const stemKey = this.getArchiveSetStemKey(candidateName);
+      if (!stemKey) {
+        continue;
+      }
+      let entry = sets.get(stemKey);
+      if (!entry) {
+        entry = {
+          hasPending: false,
+          hasError: false,
+          hasUnextracted: false,
+          completedCount: 0,
+          completedBytes: 0,
+          isNumberedMultipart: false,
+          diskPaths: []
+        };
+        sets.set(stemKey, entry);
+      }
+      if (/\.part\d+\.rar$/i.test(candidateName) || /\.(?:zip|7z)?\.\d{3}$/i.test(candidateName)) {
+        entry.isNumberedMultipart = true;
+      }
+      if (item.status !== "completed") {
+        entry.hasPending = true;
+        continue;
+      }
+      entry.completedCount += 1;
+      const itemBytes = Math.max(0, Number(item.downloadedBytes) || Number(item.totalBytes) || 0);
+      entry.completedBytes += itemBytes;
+      if (isExtractErrorLabel(item.fullStatus)) {
+        entry.hasError = true;
+      }
+      if (!isExtractedLabel(item.fullStatus)) {
+        entry.hasUnextracted = true;
+      }
+      const diskPath = item.targetPath || (item.fileName ? path.join(pkg.outputDir, item.fileName) : "");
+      if (diskPath) {
+        entry.diskPaths.push(diskPath);
+      }
+    }
+
+    const triedPaths = this.hybridExtractedPaths.get(pkg.id);
+    const failedPaths = this.hybridFailedArchives.get(pkg.id);
+    let minRequiredBytes = Number.POSITIVE_INFINITY;
+
+    for (const entry of sets.values()) {
+      if (entry.completedCount === 0 || entry.hasPending || entry.hasError || !entry.hasUnextracted || entry.completedBytes <= 0) {
+        continue;
+      }
+      if (!allDone && entry.isNumberedMultipart && (entry.completedCount < 2 || hasUnresolvedPendingItem)) {
+        continue;
+      }
+      if (triedPaths && entry.diskPaths.some((p) => triedPaths.has(pathKey(p)))) {
+        continue;
+      }
+      if (failedPaths && entry.diskPaths.some((p) => {
+        const prev = failedPaths.get(pathKey(p));
+        return Boolean(prev && !isDiskSpaceExtractError(prev.lastError));
+      })) {
+        continue;
+      }
+      const hasExistingFile = entry.diskPaths.length > 0 && entry.diskPaths.some((p) => {
+        try {
+          return fs.existsSync(toWindowsLongPathIfNeeded(p));
+        } catch {
+          return false;
+        }
+      });
+      if (!hasExistingFile) {
+        continue;
+      }
+      const requiredBytes = computeOuterExtractRequiredBytes(entry.completedBytes);
+      if (requiredBytes > 0 && requiredBytes < minRequiredBytes) {
+        minRequiredBytes = requiredBytes;
+      }
+    }
+
+    return Number.isFinite(minRequiredBytes) ? minRequiredBytes : 0;
+  }
+
+  private estimateReadyOuterArchiveFloorBytesSync(targetVolumeKey?: string): number {
+    if (!this.settings.autoExtract) {
+      return 0;
+    }
+    let maxNeeded = 0;
+    for (const packageId of this.session.packageOrder) {
+      const pkg = this.session.packages[packageId];
+      if (!pkg || pkg.cancelled || !pkg.enabled) {
+        continue;
+      }
+      if (targetVolumeKey) {
+        const extractVol = this.getVolumeKeyForPath(pkg.extractDir || pkg.outputDir);
+        if (extractVol && extractVol !== targetVolumeKey) {
+          continue;
+        }
+      }
+      const needed = this.estimatePackageReadyOuterArchiveFloorBytesSync(pkg);
+      if (needed > maxNeeded) {
+        maxNeeded = needed;
+      }
+    }
+    return maxNeeded;
+  }
+
+  private refreshExtractionDiskFloorForPackage(packageId: string, pkg: PackageEntry): number {
+    const remaining = this.estimatePackageReadyOuterArchiveFloorBytesSync(pkg);
+    if (remaining > 0) {
+      this.extractionDiskNeededBytesByPackage.set(packageId, remaining);
+      return remaining;
+    }
+    this.extractionDiskNeededBytesByPackage.delete(packageId);
+    return 0;
+  }
+
+  private estimateDownloadReservationBytes(pkg: PackageEntry, item: DownloadItem): number {
+    if (item.totalBytes != null && item.totalBytes > 0) {
+      return Math.max(1, Math.floor(item.totalBytes) - Math.max(0, Math.floor(item.downloadedBytes || 0)));
+    }
+    const knownSizes: number[] = [];
+    for (const itemId of pkg.itemIds) {
+      const sibling = this.session.items[itemId];
+      if (!sibling) continue;
+      const size = Math.max(Number(sibling.totalBytes) || 0, Number(sibling.downloadedBytes) || 0);
+      if (size > 0) {
+        knownSizes.push(size);
+      }
+    }
+    if (knownSizes.length > 0) {
+      knownSizes.sort((a, b) => a - b);
+      const median = knownSizes[Math.floor(knownSizes.length / 2)];
+      return Math.max(1, Math.floor(median) - Math.max(0, Math.floor(item.downloadedBytes || 0)));
+    }
+    return 1;
+  }
+
+  private getExtractionDiskFloorBytes(targetPath?: string): number {
+    const targetVolumeKey = this.getVolumeKeyForPath(targetPath || this.settings.outputDir);
     let maxNeeded = 0;
     for (const [packageId, neededBytes] of [...this.extractionDiskNeededBytesByPackage.entries()]) {
       const pkg = this.session.packages[packageId];
@@ -11979,17 +12193,27 @@ export class DownloadManager extends EventEmitter {
         this.extractionDiskNeededBytesByPackage.delete(packageId);
         continue;
       }
+      if (targetVolumeKey) {
+        const extractVol = this.getVolumeKeyForPath(pkg.extractDir || pkg.outputDir);
+        if (extractVol && extractVol !== targetVolumeKey) {
+          continue;
+        }
+      }
       if (neededBytes > maxNeeded) {
         maxNeeded = neededBytes;
       }
     }
-    return maxNeeded;
+    const syncNeeded = this.estimateReadyOuterArchiveFloorBytesSync(targetVolumeKey || undefined);
+    return Math.max(maxNeeded, syncNeeded);
   }
 
-  private getEffectiveDownloadDiskHeadroomBytes(): number {
+  private getEffectiveDownloadDiskHeadroomBytes(targetPath?: string): number {
     const configured = Math.max(0, Number(this.settings.downloadDiskReserveGb) || 0) * 1024 * 1024 * 1024;
-    const extractionFloor = this.getExtractionDiskFloorBytes();
-    return Math.max(configured, extractionFloor);
+    const extractionFloor = this.getExtractionDiskFloorBytes(targetPath);
+    if (extractionFloor <= 0) {
+      return configured;
+    }
+    return configured + extractionFloor;
   }
 
   private hasPendingMkvOrNestedWorkSync(): boolean {
@@ -12080,7 +12304,11 @@ export class DownloadManager extends EventEmitter {
         archive: path.basename(archivePath),
         removed
       });
-      this.retryDiskWaitingPackages(nowMs(), true);
+      this.refreshExtractionDiskFloorForPackage(packageId, pkg);
+      const remainingGlobalFloor = this.getExtractionDiskFloorBytes(pkg.outputDir || this.settings.outputDir);
+      this.retryDiskWaitingPackages(nowMs(), true, { releaseDownloadBlock: remainingGlobalFloor === 0 });
+      this.lastDiskReserveProbeAt = 0;
+      this.probeDownloadDiskHeadroom(nowMs());
       this.persistSoon();
     }
     return removed;
@@ -12091,7 +12319,7 @@ export class DownloadManager extends EventEmitter {
     if (reserveGb === 0) {
       this.lastDiskReserveTight = false;
     }
-    const extractionFloorBytes = this.getExtractionDiskFloorBytes();
+    const extractionFloorBytes = this.getExtractionDiskFloorBytes(this.settings.outputDir);
     const hasPendingExtractionWork = extractionFloorBytes > 0
       || this.packagePostProcessTasks.size > 0
       || this.packageDiskRetryAfterByPackage.size > 0;
@@ -12107,6 +12335,7 @@ export class DownloadManager extends EventEmitter {
     const reserveBytes = reserveGb * 1024 * 1024 * 1024;
     const tightThresholdBytes = reserveBytes + 25 * 1024 * 1024 * 1024;
     const tightUntilAtProbe = this.downloadDiskTightUntil;
+    const blockedUntilAtProbe = this.downloadDiskBlockedUntil;
     const volumeKey = path.parse(path.resolve(this.settings.outputDir)).root.toLowerCase();
     void fs.promises.statfs(this.settings.outputDir)
       .then((info) => {
@@ -12115,7 +12344,7 @@ export class DownloadManager extends EventEmitter {
           return;
         }
         const totalBytes = Number(info.blocks) * Number(info.bsize);
-        const currentExtractionFloor = this.getExtractionDiskFloorBytes();
+        const currentExtractionFloor = this.getExtractionDiskFloorBytes(this.settings.outputDir);
         const lowDiskSafetyFloor = reserveGb === 0
           && currentExtractionFloor === 0
           && Number.isFinite(totalBytes)
@@ -12124,13 +12353,15 @@ export class DownloadManager extends EventEmitter {
           ? LOW_DISK_EXTRACTION_GUARD_FLOOR_BYTES
           : 0;
         const activeGuardFloor = Math.max(currentExtractionFloor, lowDiskSafetyFloor);
-        const effectiveReserveBytes = Math.max(reserveBytes, activeGuardFloor);
+        const effectiveReserveBytes = currentExtractionFloor > 0
+          ? reserveBytes + currentExtractionFloor
+          : Math.max(reserveBytes, lowDiskSafetyFloor);
         const effectiveTightThresholdBytes = Math.max(tightThresholdBytes, effectiveReserveBytes);
         const effectiveResumeThresholdBytes = effectiveReserveBytes + 2 * 1024 * 1024 * 1024;
 
-        this.lastDiskReserveTight = reserveGb > 0 && freeBytes <= tightThresholdBytes;
+        this.lastDiskReserveTight = reserveGb > 0 && freeBytes <= effectiveTightThresholdBytes;
         const unreservedBytes = freeBytes - (this.diskReservations.getReservedBytesByVolume().get(volumeKey) || 0);
-        if (activeGuardFloor > 0 && freeBytes < activeGuardFloor) {
+        if (activeGuardFloor > 0 && freeBytes < effectiveReserveBytes) {
           this.downloadDiskBlockedUntil = Math.max(this.downloadDiskBlockedUntil, nowMs() + 6_000);
           if (this.downloadDiskHoldSince === 0) {
             this.downloadDiskHoldSince = nowMs();
@@ -12138,11 +12369,11 @@ export class DownloadManager extends EventEmitter {
           if (nowMs() - this.lastDownloadDiskHoldLogAt >= 60_000) {
             this.lastDownloadDiskHoldLogAt = nowMs();
             this.downloadDiskHoldLogged = true;
-            logger.warn(`Download-Pause (Speicherschutz): ${(freeBytes / 1024 ** 3).toFixed(1)} GB frei, Entpack-Untergrenze ${(activeGuardFloor / 1024 ** 3).toFixed(1)} GB`);
+            logger.warn(`Download-Pause (Speicherschutz): ${(freeBytes / 1024 ** 3).toFixed(1)} GB frei, Download-Untergrenze ${(effectiveReserveBytes / 1024 ** 3).toFixed(1)} GB (Entpackbedarf ${(activeGuardFloor / 1024 ** 3).toFixed(1)} GB)`);
           }
         }
         if (currentExtractionFloor > 0 && freeBytes >= currentExtractionFloor) {
-          this.retryDiskWaitingPackages(nowMs(), true);
+          this.retryDiskWaitingPackages(nowMs(), true, { releaseDownloadBlock: unreservedBytes >= effectiveResumeThresholdBytes });
         }
         if (unreservedBytes > effectiveTightThresholdBytes
           && this.downloadDiskTightUntil > nowMs()
@@ -12152,7 +12383,9 @@ export class DownloadManager extends EventEmitter {
           logger.info(`Festplatte wieder frei: ${(freeBytes / 1024 ** 3).toFixed(1)} GB, neue Downloads freigegeben`);
           this.notifyScheduler();
         }
-        if (freeBytes >= effectiveResumeThresholdBytes && this.downloadDiskBlockedUntil > nowMs()) {
+        if (unreservedBytes >= effectiveResumeThresholdBytes
+          && this.downloadDiskBlockedUntil > nowMs()
+          && this.downloadDiskBlockedUntil === blockedUntilAtProbe) {
           this.downloadDiskBlockedUntil = 0;
           this.notifyScheduler();
         }
@@ -12214,8 +12447,9 @@ export class DownloadManager extends EventEmitter {
     }));
   }
 
-  private retryDiskWaitingPackages(now = nowMs(), immediate = false): void {
-    if (immediate) {
+  private retryDiskWaitingPackages(now = nowMs(), immediate = false, options?: { releaseDownloadBlock?: boolean }): void {
+    const releaseDownloadBlock = options?.releaseDownloadBlock ?? immediate;
+    if (releaseDownloadBlock) {
       this.downloadDiskBlockedUntil = 0;
       this.notifyScheduler();
     }
@@ -12239,7 +12473,7 @@ export class DownloadManager extends EventEmitter {
       const completedWaiting = items.filter((item) => item.status === "completed" && shouldAutoRetryExtraction(item.fullStatus));
       const hasNestedPending = this.hasPendingNestedArchivesSync(pkg);
       if (completedWaiting.length === 0 && !hasNestedPending) {
-        this.extractionDiskNeededBytesByPackage.delete(packageId);
+        this.refreshExtractionDiskFloorForPackage(packageId, pkg);
         continue;
       }
       for (const item of completedWaiting) {
@@ -14058,16 +14292,15 @@ export class DownloadManager extends EventEmitter {
           this.emitState();
           return;
         }
-        const effectivePreHeadroomBytes = this.getEffectiveDownloadDiskHeadroomBytes();
+        const targetDirForHeadroom = pkg.outputDir || this.settings.outputDir;
+        const effectivePreHeadroomBytes = this.getEffectiveDownloadDiskHeadroomBytes(targetDirForHeadroom);
         if (effectivePreHeadroomBytes > 0) {
           try {
-            const precheckBytes = item.totalBytes != null && item.totalBytes > 0
-              ? Math.max(1, item.totalBytes - Math.max(0, item.downloadedBytes || 0))
-              : 1;
+            const precheckBytes = this.estimateDownloadReservationBytes(pkg, item);
             const preLease = await this.diskReservations.reserve({
               phase: "download",
               ownerId: item.id,
-              targetPath: pkg.outputDir || this.settings.outputDir,
+              targetPath: targetDirForHeadroom,
               requiredBytes: precheckBytes,
               alreadyPresentBytes: 0,
               headroomBytes: effectivePreHeadroomBytes
@@ -14239,13 +14472,19 @@ export class DownloadManager extends EventEmitter {
         try {
           this.diskLeasesByOwner.get(item.id)?.release();
           this.diskLeasesByOwner.delete(item.id);
+          const effectiveHeadroomBytes = this.getEffectiveDownloadDiskHeadroomBytes(item.targetPath || pkg.outputDir || this.settings.outputDir);
+          const hasKnownTotal = item.totalBytes != null && item.totalBytes > 0;
+          const reserveRequiredBytes = hasKnownTotal
+            ? item.totalBytes
+            : (effectiveHeadroomBytes > 0 ? this.estimateDownloadReservationBytes(pkg, item) : item.totalBytes);
+          const reservePresentBytes = hasKnownTotal ? item.downloadedBytes : 0;
           const diskLease = await this.diskReservations.reserve({
             phase: "download",
             ownerId: item.id,
             targetPath: item.targetPath,
-            requiredBytes: item.totalBytes,
-            alreadyPresentBytes: item.downloadedBytes,
-            headroomBytes: this.getEffectiveDownloadDiskHeadroomBytes()
+            requiredBytes: reserveRequiredBytes,
+            alreadyPresentBytes: reservePresentBytes,
+            headroomBytes: effectiveHeadroomBytes
           });
           this.diskLeasesByOwner.get(item.id)?.release();
           this.diskLeasesByOwner.set(item.id, diskLease);
@@ -17912,6 +18151,23 @@ export class DownloadManager extends EventEmitter {
     }
   }
 
+  private async flushExtractedMediaBatchToLibrary(
+    packageId: string,
+    pkg: PackageEntry,
+    shouldAbort: () => boolean
+  ): Promise<void> {
+    if (shouldAbort()) {
+      return;
+    }
+    await this.chainPackageFileOp(packageId, async () => {
+      await this.autoRenameExtractedVideoFilesImpl(pkg.extractDir, pkg, shouldAbort, true);
+      if (!this.settings.keepGermanAudioOnly && this.settings.collectMkvToLibrary && !shouldAbort()) {
+        await this.runHybridArtifactCleanup(pkg, shouldAbort);
+        await this.collectMkvFilesToLibrary(packageId, pkg, shouldAbort, true, { skipFreshCheck: true });
+      }
+    });
+  }
+
   private async drainPendingNestedArchivesHybrid(
     packageId: string,
     pkg: PackageEntry,
@@ -17951,14 +18207,7 @@ export class DownloadManager extends EventEmitter {
         publishOutput: (commit) => this.chainPackageFileOp(packageId, commit),
         onNestedArchiveExtracted: async () => {
           const shouldAbortNested = (): boolean => Boolean(signal?.aborted || this.session.packages[packageId] !== pkg);
-          if (shouldAbortNested()) return;
-          await this.chainPackageFileOp(packageId, async () => {
-            await this.autoRenameExtractedVideoFilesImpl(pkg.extractDir, pkg, shouldAbortNested);
-            if (!this.settings.keepGermanAudioOnly && this.settings.collectMkvToLibrary && !shouldAbortNested()) {
-              await this.runHybridArtifactCleanup(pkg, shouldAbortNested);
-              await this.collectMkvFilesToLibrary(packageId, pkg, shouldAbortNested, true);
-            }
-          });
+          await this.flushExtractedMediaBatchToLibrary(packageId, pkg, shouldAbortNested);
         },
         onProgress: (progress) => {
           if (progress.phase === "done") return;
@@ -17977,14 +18226,11 @@ export class DownloadManager extends EventEmitter {
       await this.refreshPackageOutputCount(pkg);
       if (nestedResult.extracted > 0) {
         const shouldAbortNested = (): boolean => Boolean(signal?.aborted || this.session.packages[packageId] !== pkg);
-        await this.chainPackageFileOp(packageId, async () => {
-          await this.autoRenameExtractedVideoFilesImpl(pkg.extractDir, pkg, shouldAbortNested);
-          if (!this.settings.keepGermanAudioOnly && this.settings.collectMkvToLibrary && !shouldAbortNested()) {
-            await this.runHybridArtifactCleanup(pkg, shouldAbortNested);
-            await this.collectMkvFilesToLibrary(packageId, pkg, shouldAbortNested, true);
-          }
-        });
-        this.retryDiskWaitingPackages(nowMs(), true);
+        await this.flushExtractedMediaBatchToLibrary(packageId, pkg, shouldAbortNested);
+        const remainingGlobalFloor = this.getExtractionDiskFloorBytes(pkg.outputDir || this.settings.outputDir);
+        this.retryDiskWaitingPackages(nowMs(), true, { releaseDownloadBlock: remainingGlobalFloor === 0 });
+        this.lastDiskReserveProbeAt = 0;
+        this.probeDownloadDiskHeadroom(nowMs());
       }
       logger.info(`Hybrid-Extract Nested-Drain Ende: pkg=${pkg.name}, extracted=${nestedResult.extracted}, failed=${nestedResult.failed}`);
       return nestedResult.extracted;
@@ -18193,17 +18439,18 @@ export class DownloadManager extends EventEmitter {
       this.emitState();
     }
 
-    if (this.settings.cleanupMode === "delete" && readyArchives.size > 0) {
+    if (readyArchives.size > 0) {
       const minOuterNeededBytes = await this.computeMinOuterArchiveRequiredBytes(readyArchives, dirFiles);
       if (minOuterNeededBytes > 0) {
+        this.extractionDiskNeededBytesByPackage.set(packageId, minOuterNeededBytes);
         const probeDir = pkg.extractDir || pkg.outputDir;
         try {
           const info = await fs.promises.statfs(probeDir);
           const freeBytes = Number(info.bavail) * Number(info.bsize);
-          if (Number.isFinite(freeBytes) && freeBytes < minOuterNeededBytes) {
-            this.extractionDiskNeededBytesByPackage.set(packageId, minOuterNeededBytes);
+          const effectiveHeadroom = this.getEffectiveDownloadDiskHeadroomBytes(pkg.outputDir || probeDir);
+          if (Number.isFinite(freeBytes) && freeBytes < effectiveHeadroom) {
             this.downloadDiskBlockedUntil = Math.max(this.downloadDiskBlockedUntil, nowMs() + 10_000);
-            logger.info(`Hybrid-Extract Speicherschutz aktiv: ${(freeBytes / 1024 ** 3).toFixed(1)} GB frei, kleinstes Outer-Archiv benötigt ${(minOuterNeededBytes / 1024 ** 3).toFixed(1)} GB`);
+            logger.info(`Hybrid-Extract Speicherschutz aktiv: ${(freeBytes / 1024 ** 3).toFixed(1)} GB frei, Download-Untergrenze ${(effectiveHeadroom / 1024 ** 3).toFixed(1)} GB (Entpackbedarf ${(minOuterNeededBytes / 1024 ** 3).toFixed(1)} GB)`);
           }
         } catch {
         }
@@ -18243,14 +18490,7 @@ export class DownloadManager extends EventEmitter {
           : undefined,
         onNestedArchiveExtracted: async () => {
           const shouldAbortNested = (): boolean => Boolean(signal?.aborted || this.session.packages[packageId] !== pkg);
-          if (shouldAbortNested()) return;
-          await this.chainPackageFileOp(packageId, async () => {
-            await this.autoRenameExtractedVideoFilesImpl(pkg.extractDir, pkg, shouldAbortNested);
-            if (!this.settings.keepGermanAudioOnly && this.settings.collectMkvToLibrary && !shouldAbortNested()) {
-              await this.runHybridArtifactCleanup(pkg, shouldAbortNested);
-              await this.collectMkvFilesToLibrary(packageId, pkg, shouldAbortNested, true);
-            }
-          });
+          await this.flushExtractedMediaBatchToLibrary(packageId, pkg, shouldAbortNested);
         },
         onArchiveFailure: async (failure) => {
           const archiveNameLower = String(failure.archiveName || "").toLowerCase();
@@ -18479,11 +18719,14 @@ export class DownloadManager extends EventEmitter {
       if (diskSpaceArchiveKeys.size > 0) {
         this.noteExtractionNeedsDiskSpace(packageId, pkg, maxDiskSpaceRequiredBytes, result.lastError);
       } else {
-        const hadExtractionGuard = this.extractionDiskNeededBytesByPackage.delete(packageId);
-        this.packageDiskRetryAfterByPackage.delete(packageId);
-        if (hadExtractionGuard) {
-          this.lastDiskReserveProbeAt = 0;
-          this.probeDownloadDiskHeadroom(nowMs());
+        const hadExtractionGuard = this.extractionDiskNeededBytesByPackage.has(packageId);
+        const remainingFloor = this.refreshExtractionDiskFloorForPackage(packageId, pkg);
+        if (remainingFloor === 0) {
+          this.packageDiskRetryAfterByPackage.delete(packageId);
+          if (hadExtractionGuard) {
+            this.lastDiskReserveProbeAt = 0;
+            this.probeDownloadDiskHeadroom(nowMs());
+          }
         }
       }
       if (result.extracted > 0) {
@@ -18941,6 +19184,12 @@ export class DownloadManager extends EventEmitter {
             fullExtractItemIds.add(entry.id);
           }
         }
+        const fullMinOuterNeededBytes = fullArchiveSet.size > 0
+          ? await this.computeMinOuterArchiveRequiredBytes(fullArchiveSet)
+          : 0;
+        if (fullMinOuterNeededBytes > 0) {
+          this.extractionDiskNeededBytesByPackage.set(packageId, fullMinOuterNeededBytes);
+        }
         const archiveSizes = await Promise.all([...fullArchiveSet].map(async (archivePath) => {
           try {
             return (await fs.promises.stat(archivePath)).size;
@@ -18958,6 +19207,10 @@ export class DownloadManager extends EventEmitter {
           diskLease.release();
         } catch (error) {
           if (error instanceof DiskCapacityError) {
+            const neededBytes = Math.max(fullMinOuterNeededBytes, error.event.requiredBytes || 0);
+            if (neededBytes > 0) {
+              this.extractionDiskNeededBytesByPackage.set(packageId, neededBytes);
+            }
             this.diskWaitEvents = [{ ...error.event, packageId }];
             const retryAt = error.event.retryAt;
             this.packageDiskRetryAfterByPackage.set(packageId, retryAt);
@@ -19009,6 +19262,10 @@ export class DownloadManager extends EventEmitter {
               await this.syncCleanupExtractedOuterArchive(packageId, pkg, archivePath, extractAbortController.signal);
             }
             : undefined,
+          onNestedArchiveExtracted: async () => {
+            const shouldAbortNested = (): boolean => Boolean(extractAbortController.signal.aborted || this.session.packages[packageId] !== pkg);
+            await this.flushExtractedMediaBatchToLibrary(packageId, pkg, shouldAbortNested);
+          },
           onArchiveFailure: async (failure) => {
             const archiveNameLower = failure.archiveName.toLowerCase();
             fullFailedArchiveCategories.set(archiveNameLower, failure.category);
@@ -19054,12 +19311,13 @@ export class DownloadManager extends EventEmitter {
 
             if (progress.archiveName) {
               if (!fullResolvedItems.has(progress.archiveName)) {
-                const resolved = resolveArchiveItems(progress.archiveName);
+                const isNestedProgress = progress.archiveName.startsWith("nested:");
+                const resolved = isNestedProgress ? [] : resolveArchiveItems(progress.archiveName);
                 fullResolvedItems.set(progress.archiveName, resolved);
                 fullStartTimes.set(progress.archiveName, nowMs());
-                if (resolved.length === 0) {
+                if (resolved.length === 0 && !isNestedProgress) {
                   logger.warn(`resolveArchiveItems (full): KEINE Items für archiveName="${progress.archiveName}", completedItems=${completedItems.length}, names=[${completedItems.map((i) => path.basename(i.targetPath || i.fileName || "?")).join(", ")}]`);
-                } else {
+                } else if (resolved.length > 0) {
                   logger.info(`resolveArchiveItems (full): ${resolved.length} Items für archiveName="${progress.archiveName}"`);
                   const initLabel = `Entpacken 0% · ${progress.archiveName}`;
                   const initAt = nowMs();
@@ -19200,11 +19458,14 @@ export class DownloadManager extends EventEmitter {
         }
 
         if (fullDiskSpaceArchives.size === 0) {
-          const hadExtractionGuard = this.extractionDiskNeededBytesByPackage.delete(packageId);
-          this.packageDiskRetryAfterByPackage.delete(packageId);
-          if (hadExtractionGuard) {
-            this.lastDiskReserveProbeAt = 0;
-            this.probeDownloadDiskHeadroom(nowMs());
+          const hadExtractionGuard = this.extractionDiskNeededBytesByPackage.has(packageId);
+          const remainingFloor = this.refreshExtractionDiskFloorForPackage(packageId, pkg);
+          if (remainingFloor === 0) {
+            this.packageDiskRetryAfterByPackage.delete(packageId);
+            if (hadExtractionGuard) {
+              this.lastDiskReserveProbeAt = 0;
+              this.probeDownloadDiskHeadroom(nowMs());
+            }
           }
         }
 
