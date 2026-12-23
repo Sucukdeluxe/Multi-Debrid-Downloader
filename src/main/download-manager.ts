@@ -5075,6 +5075,7 @@ export class DownloadManager extends EventEmitter {
           item.fileName = normalized;
           this.assignItemTargetPath(item, path.join(this.session.packages[item.packageId]?.outputDir || this.settings.outputDir, normalized));
           item.updatedAt = nowMs();
+          this.markItemDirty(item.id, item.packageId);
           changed = true;
           changedForLink = true;
         }
@@ -5103,6 +5104,7 @@ export class DownloadManager extends EventEmitter {
       const item = this.session.items[itemId];
       if (!item || item.status !== "queued") continue;
       item.onlineStatus = "checking";
+      this.markItemDirty(item.id, item.packageId);
       itemsToCheck.push({ itemId, url: item.url });
     }
     if (itemsToCheck.length > 0) {
@@ -5110,6 +5112,7 @@ export class DownloadManager extends EventEmitter {
     }
 
     const checkedUrls = new Map<string, ReturnType<typeof checkRapidgatorOnline>>();
+    let lastEmitAt = 0;
 
     await runWithLimitedConcurrency(itemsToCheck, 8, async ({ itemId, url }) => {
       const item = this.session.items[itemId];
@@ -5127,12 +5130,18 @@ export class DownloadManager extends EventEmitter {
       } catch (err) {
         logger.warn(`checkRapidgatorOnline Fehler für ${url}: ${compactErrorText(err)}`);
         item.onlineStatus = undefined;
+        this.markItemDirty(item.id, item.packageId);
       }
       this.persistSoon();
-      this.emitState();
+      const now = nowMs();
+      if (now - lastEmitAt >= 120) {
+        lastEmitAt = now;
+        this.emitState();
+      }
     });
 
     this.persistSoon();
+    this.emitState();
   }
 
   private resolveExistingQueuedOpaqueFilenames(): void {
@@ -5162,6 +5171,7 @@ export class DownloadManager extends EventEmitter {
     if (!result) {
       if (item.onlineStatus === "checking") {
         item.onlineStatus = undefined;
+        this.markItemDirty(item.id, item.packageId);
       }
       return;
     }
@@ -5172,6 +5182,7 @@ export class DownloadManager extends EventEmitter {
       item.onlineCheckedAt = nowMs();
       item.onlineStatus = result.online ? "online" : "offline";
       item.updatedAt = nowMs();
+      this.markItemDirty(item.id, item.packageId);
       return;
     }
 
@@ -5182,6 +5193,7 @@ export class DownloadManager extends EventEmitter {
       item.lastError = "Datei nicht gefunden auf Rapidgator";
       item.onlineStatus = "offline";
       item.updatedAt = nowMs();
+      this.markItemDirty(item.id, item.packageId);
       if (this.runItemIds.has(item.id)) {
         this.recordRunOutcome(item.id, "failed");
       }
@@ -5197,6 +5209,7 @@ export class DownloadManager extends EventEmitter {
       }
       item.onlineStatus = "online";
       item.updatedAt = nowMs();
+      this.markItemDirty(item.id, item.packageId);
     }
   }
 
@@ -5293,14 +5306,20 @@ export class DownloadManager extends EventEmitter {
     const item = this.session.items[itemId];
     if (!item) return;
     if (!this.isBackgroundAvailabilityPending(item)) {
-      if (item.onlineStatus === "checking") item.onlineStatus = previousOnlineStatus;
+      if (item.onlineStatus === "checking") {
+        item.onlineStatus = previousOnlineStatus;
+        this.markItemDirty(item.id, item.packageId);
+      }
       return;
     }
     if (!result) {
       item.onlineCheckedAt = previousOnlineStatus === undefined
         ? nowMs() - BACKGROUND_AVAILABILITY_STALE_MS + 60_000
         : nowMs();
-      if (item.onlineStatus === "checking") item.onlineStatus = previousOnlineStatus;
+      if (item.onlineStatus === "checking") {
+        item.onlineStatus = previousOnlineStatus;
+        this.markItemDirty(item.id, item.packageId);
+      }
       return;
     }
     if (result.value.online) {
@@ -5334,6 +5353,7 @@ export class DownloadManager extends EventEmitter {
       previousOnlineStatusById.set(item.id, item.onlineStatus);
       this.backgroundAvailabilityItemIds.set(item.id, item.onlineStatus);
       item.onlineStatus = "checking";
+      this.markItemDirty(item.id, item.packageId);
     }
     this.emitState();
 
@@ -5368,7 +5388,10 @@ export class DownloadManager extends EventEmitter {
       }
       for (const candidate of candidates) {
         const item = this.session.items[candidate.id];
-        if (item?.onlineStatus === "checking") item.onlineStatus = previousOnlineStatusById.get(candidate.id);
+        if (item?.onlineStatus === "checking") {
+          item.onlineStatus = previousOnlineStatusById.get(candidate.id);
+          this.markItemDirty(item.id, item.packageId);
+        }
         this.backgroundAvailabilityItemIds.delete(candidate.id);
       }
       this.persistSoon();
@@ -5535,12 +5558,14 @@ export class DownloadManager extends EventEmitter {
       if (!item || !isDdownloadLink(item.url)) continue;
       if (item.status !== "queued" && item.status !== "reconnect_wait" && item.status !== "completed" && item.status !== "failed") continue;
       item.onlineStatus = "checking";
+      this.markItemDirty(item.id, item.packageId);
       itemsToCheck.push({ itemId, url: item.url });
     }
     if (itemsToCheck.length === 0) return;
     this.emitState();
     const checkedUrls = new Map<string, Promise<DdownloadCheckResult | null>>();
-    await runWithLimitedConcurrency(itemsToCheck, 4, async ({ itemId, url }) => {
+    let lastEmitAt = 0;
+    await runWithLimitedConcurrency(itemsToCheck, 8, async ({ itemId, url }) => {
       let pending = checkedUrls.get(url);
       if (!pending) {
         pending = checkDdownloadOnline(url);
@@ -5556,14 +5581,22 @@ export class DownloadManager extends EventEmitter {
       const item = this.session.items[itemId];
       if (item) this.applyDdownloadCheckResult(item, result);
       this.persistSoon();
-      this.emitState();
+      const now = nowMs();
+      if (now - lastEmitAt >= 120) {
+        lastEmitAt = now;
+        this.emitState();
+      }
     });
     this.persistSoon();
+    this.emitState();
   }
 
   private applyDdownloadCheckResult(item: DownloadItem, result: DdownloadCheckResult | null): void {
     if (!result) {
-      if (item.onlineStatus === "checking") item.onlineStatus = undefined;
+      if (item.onlineStatus === "checking") {
+        item.onlineStatus = undefined;
+        this.markItemDirty(item.id, item.packageId);
+      }
       return;
     }
     if (item.status === "failed" && item.onlineStatus === "offline") {
@@ -5573,6 +5606,7 @@ export class DownloadManager extends EventEmitter {
     if (!result.online) {
       item.onlineStatus = "offline";
       item.updatedAt = nowMs();
+      this.markItemDirty(item.id, item.packageId);
       if (item.status === "queued" || item.status === "reconnect_wait" || item.status === "failed") {
         item.status = "failed";
         item.fullStatus = "Offline";
@@ -5589,6 +5623,7 @@ export class DownloadManager extends EventEmitter {
     if (result.fileSizeBytes !== null && result.fileSizeBytes > 0 && (!item.totalBytes || item.totalBytes <= 0)) item.totalBytes = result.fileSizeBytes;
     item.onlineStatus = "online";
     item.updatedAt = nowMs();
+    this.markItemDirty(item.id, item.packageId);
     if (item.status === "completed") this.finalizeResolvedMetadataTargetPath(item);
   }
 
@@ -5599,6 +5634,7 @@ export class DownloadManager extends EventEmitter {
       if (!item || !isOneFichierLink(item.url)) continue;
       if (item.status !== "queued" && item.status !== "reconnect_wait" && item.status !== "completed") continue;
       item.onlineStatus = "checking";
+      this.markItemDirty(item.id, item.packageId);
       const existing = itemIdsByUrl.get(item.url) ?? [];
       existing.push(itemId);
       itemIdsByUrl.set(item.url, existing);
@@ -5628,7 +5664,10 @@ export class DownloadManager extends EventEmitter {
 
   private applyOneFichierCheckResult(item: DownloadItem, result: OneFichierCheckResult | null): void {
     if (!result) {
-      if (item.onlineStatus === "checking") item.onlineStatus = undefined;
+      if (item.onlineStatus === "checking") {
+        item.onlineStatus = undefined;
+        this.markItemDirty(item.id, item.packageId);
+      }
       return;
     }
     if (item.status === "failed" && item.onlineStatus === "offline") {
@@ -5638,6 +5677,7 @@ export class DownloadManager extends EventEmitter {
     if (!result.online) {
       item.onlineStatus = "offline";
       item.updatedAt = nowMs();
+      this.markItemDirty(item.id, item.packageId);
       if (item.status === "queued" || item.status === "reconnect_wait") {
         item.status = "failed";
         item.fullStatus = "Offline";
@@ -5652,6 +5692,7 @@ export class DownloadManager extends EventEmitter {
     if (result.fileSizeBytes !== null && result.fileSizeBytes > 0 && (!item.totalBytes || item.totalBytes <= 0)) item.totalBytes = result.fileSizeBytes;
     item.onlineStatus = "online";
     item.updatedAt = nowMs();
+    this.markItemDirty(item.id, item.packageId);
     if (item.status === "completed") this.finalizeResolvedMetadataTargetPath(item);
   }
 

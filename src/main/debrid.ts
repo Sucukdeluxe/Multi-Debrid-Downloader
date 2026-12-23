@@ -4288,6 +4288,7 @@ export function extractDdownloadFilenameFromHtml(html: string): string {
     /class=["'][^"']*dk-dl-icon[^"']*["'][^>]*data-fn=["']([^"']+)["']/i,
     /data-fn=["']([^"']+)["'][^>]*class=["'][^"']*dk-dl-icon[^"']*["']/i,
     /<h2[^>]*class=["'][^"']*dk-dl-name[^"']*["'][^>]*>([^<]+)<\/h2>/i,
+    /class=["'][^"']*dpo-file-name[^"']*["'][^>]*>([^<]+)</i,
     /class=["'][^"']*file-info-name[^"']*["'][^>]*>([^<]+)</i
   ];
   for (const pattern of patterns) {
@@ -4358,10 +4359,14 @@ export async function checkDdownloadOnline(link: string, signal?: AbortSignal): 
       }
       const html = await readResponseTextLimited(response, DDOWNLOAD_SCAN_MAX_BYTES, signal);
       const pageName = extractDdownloadFilenameFromHtml(html);
-      const hasFilePage = Boolean(pageName) || /\bdk-dl-(?:icon|name|size)\b/i.test(html) || /Your file is ready to download|Regular Download via DDownload/i.test(html);
+      const hasFilePage = Boolean(pageName)
+        || /\b(?:dk-dl-(?:icon|name|size)|dpo-file-(?:card|name|size))\b/i.test(html)
+        || /Your file is ready to download|Regular Download via DDownload/i.test(html);
       if (!hasFilePage && DDOWNLOAD_FILE_NOT_FOUND_RE.test(html)) return { online: false, fileName: "", fileSizeBytes: null };
       if (!hasFilePage) return null;
       const sizeMatch = html.match(/class=["'][^"']*dk-dl-size[^"']*["'][^>]*>([^<]+)</i)
+        || html.match(/class=["'][^"']*dpo-file-size[^"']*["'][^>]*>([^<]+)</i)
+        || html.match(/class=["'][^"']*file-info-size[^"']*["'][^>]*>([^<]+)</i)
         || html.match(/(?:File\s*size|Dateigröße)\s*[:\-]?\s*<[^>]*>([^<]+)</i);
       return { online: true, fileName: pageName || filenameFromDdownloadUrlPath(link), fileSizeBytes: parseDdownloadFileSize(sizeMatch?.[1]) };
     } catch (error) {
