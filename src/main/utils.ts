@@ -91,6 +91,10 @@ export function compactErrorText(message: unknown, maxLen = 220): string {
   return `${raw.slice(0, safeMaxLen - 3)}...`;
 }
 
+export function isProxyConnectionFailureText(text: string): boolean {
+  return /Verbindung über Proxy fehlgeschlagen:/i.test(text) && !/HTTP 4\d\d|Proxy-only blockiert/i.test(text);
+}
+
 export function sanitizeFilename(name: string): string {
   const cleaned = String(name || "")
     .replace(/\0/g, "")

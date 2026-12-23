@@ -17,7 +17,7 @@ import { RealDebridApiError, RealDebridClient, UnrestrictedLink } from "./realde
 import { resolveDirectHttpDownload, shouldTryDirectHttpFallback } from "./direct-http-fallback";
 import { MEGA_DEBRID_NO_SERVER_RE } from "./mega-web-fallback";
 import { isMegaFileUrl, resolveMegaFilename } from "./mega-public-api";
-import { compactErrorText, filenameFromUrl, looksLikeOpaqueFilename, sleep } from "./utils";
+import { compactErrorText, filenameFromUrl, isProxyConnectionFailureText, looksLikeOpaqueFilename, sleep } from "./utils";
 
 const API_TIMEOUT_MS = 30000;
 const DEBRID_USER_AGENT = `MDD-Node-Downloader/${APP_VERSION}`;
@@ -1298,6 +1298,7 @@ function isRetryableErrorText(text: string): boolean {
   }
   const lower = String(text || "").toLowerCase();
   return lower.includes("timeout")
+    || isProxyConnectionFailureText(lower)
     || lower.includes("network")
     || lower.includes("fetch failed")
     || lower.includes("aborted")

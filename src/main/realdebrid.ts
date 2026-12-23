@@ -1,5 +1,5 @@
 import { API_BASE_URL, APP_VERSION, REQUEST_RETRIES } from "./constants";
-import { compactErrorText, sleep } from "./utils";
+import { compactErrorText, isProxyConnectionFailureText, sleep } from "./utils";
 
 const DEBRID_USER_AGENT = `MDD-Node-Downloader/${APP_VERSION}`;
 
@@ -92,6 +92,7 @@ function isRetryableErrorText(text: string): boolean {
   }
   const lower = String(text || "").toLowerCase();
   return lower.includes("timeout")
+    || isProxyConnectionFailureText(lower)
     || lower.includes("network")
     || lower.includes("fetch failed")
     || lower.includes("aborted")
