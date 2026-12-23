@@ -1231,10 +1231,7 @@ function isRecoverableBareExtractError(item: DownloadItem): boolean {
   if (!status) {
     return false;
   }
-  if (isDiskSpaceExtractError(item.lastError, status)) {
-    return true;
-  }
-  return status === "Entpacken - Error" && !String(item.lastError || "").trim();
+  return isDiskSpaceExtractError(item.lastError, status);
 }
 
 function computeOuterExtractRequiredBytes(archiveBytes: number): number {
@@ -2296,14 +2293,48 @@ export class DownloadManager extends EventEmitter {
     this.settingsSnapshotBuiltAt = 0;
     this.settingsUsageDirty = false;
     this.cachedRealDebridAccountKey = "";
+    this.usableAccountCache = null;
   }
 
   public getSettingsSnapshotVersion(): number {
     return this.settingsSnapshotVersion;
   }
 
-  private lastEmittedItemHashes = new Map<string, string>();
-  private lastEmittedPackageHashes = new Map<string, string>();
+  private statisticsLedgerRevision = 0;
+  private statisticsProjectionCache: {
+    ledgerRef: StatisticsLedger;
+    revision: number;
+    minuteBucket: number;
+    projected: StatisticsLedger;
+  } | null = null;
+  private usableAccountCache: {
+    version: number;
+    dayKey: string;
+    value: boolean;
+    checkedAt: number;
+  } | null = null;
+  private runTotalsCache: {
+    key: string;
+    capturedAt: number;
+    doneItems: number;
+    remainingBytes: number;
+    unknownItems: number;
+  } | null = null;
+  private healthFingerprintCache: {
+    key: string;
+    queueFingerprint: string;
+    runFingerprint: string;
+  } | null = null;
+  private lastRemainingNotificationEvalAt = 0;
+  private archiveOperationIdCache = new Map<string, string>();
+  private lastEmittedStatisticsLedgerObj: StatisticsLedger | null = null;
+  private lastEmittedStatisticsRev = -1;
+  private lastEmittedStatisticsAt = 0;
+  private lastEmittedRotationKey = "";
+  private lastEmittedAccountRuntimeKey = "";
+  private lastEmittedAccountRuntimeAt = 0;
+  private deltaCandidateBuffer = new Set<string>();
+  private deltaPkgCandidateBuffer = new Set<string>();
   private lastEmittedItemVersions = new Map<string, {
     updatedAt: number;
     status: string;
@@ -3271,8 +3302,46 @@ export class DownloadManager extends EventEmitter {
   }
 
   public getDownloadHealthSnapshot(now = nowMs()): DownloadHealthSnapshot {
+    if (!this.session.running && this.runItemIds.size === 0 && this.runPackageIds.size === 0) {
+      const emptyQueueFp = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+      const emptyRunFp = "3f7c4f2057249b5a69b86c57a3c58e2a3b4f6743f0d97b9b0f8bb649f0360f6d";
+      const cachedEmpty = this.healthFingerprintCache?.key === "empty"
+        ? this.healthFingerprintCache
+        : (() => {
+          const runFingerprint = createHash("sha256").update(`|${emptyQueueFp}`).digest("hex");
+          const entry = { key: "empty", queueFingerprint: emptyQueueFp, runFingerprint };
+          this.healthFingerprintCache = entry;
+          return entry;
+        })();
+      void emptyRunFp;
+      return {
+        runActive: false,
+        runFingerprint: cachedEmpty.runFingerprint,
+        queueFingerprint: cachedEmpty.queueFingerprint,
+        openItems: 0,
+        openPackages: 0,
+        knownDownloadedBytes: 0,
+        activeTasks: 0,
+        startableItems: 0,
+        lastSchedulerTickAt: this.lastSchedulerTickAt,
+        downloadProgressSequence: this.downloadProgressSequence,
+        itemCompletionSequence: this.itemCompletionSequence,
+        lastPositiveByteAt: this.lastPositiveByteAt,
+        technicalRecoveryCount: this.technicalRecoveryCount,
+        paused: this.session.paused,
+        reconnectUntil: this.session.reconnectUntil,
+        nextRetryAt: 0,
+        providerCooldownUntil: 0,
+        blockedOnDisk: false,
+        blockedOnThrottleUntil: 0,
+        activePhaseDeadlineAt: 0,
+        terminalFailure: this.healthTerminalFailure,
+        manualStop: this.healthManualStop,
+        shuttingDown: this.healthShuttingDown,
+        currentSpeedBps: 0
+      };
+    }
     const openPackages = new Set<string>();
-    const queueParts: string[] = [];
     const activeTasks: ActiveTask[] = [];
     let openItems = 0;
     let knownDownloadedBytes = 0;
@@ -3282,7 +3351,6 @@ export class DownloadManager extends EventEmitter {
     let providerCooldownUntil = 0;
 
     for (const itemId of this.runItemIds) {
-      queueParts.push(itemId);
       const item = this.session.items[itemId];
       if (!item || isFinishedStatus(item.status)) {
         continue;
@@ -3322,24 +3390,51 @@ export class DownloadManager extends EventEmitter {
     }
 
     const blockedOnDisk = activeTasks.length > 0 && activeTasks.every((active) => Boolean(active.blockedOnDiskWrite));
-    const throttleDeadlines = activeTasks.map((active) => active.blockedOnThrottleUntil || 0);
-    const blockedOnThrottleUntil = throttleDeadlines.length > 0 && throttleDeadlines.every((deadline) => deadline > now)
-      ? Math.min(...throttleDeadlines)
-      : 0;
-    const phaseDeadlines = activeTasks.map((active) => active.phaseDeadlineAt || 0);
-    const activePhaseDeadlineAt = phaseDeadlines.length > 0 && phaseDeadlines.every((deadline) => deadline > now)
-      ? Math.min(...phaseDeadlines)
-      : 0;
-    const queueFingerprint = createHash("sha256")
-      .update([...queueParts].sort().join("\n"))
-      .digest("hex");
-    const runParts = [...this.runPackageIds].map((packageId) => {
+    let blockedOnThrottleUntil = 0;
+    let allThrottled = activeTasks.length > 0;
+    let activePhaseDeadlineAt = 0;
+    let allPhaseDeadlines = activeTasks.length > 0;
+    for (const active of activeTasks) {
+      const throttleDeadline = active.blockedOnThrottleUntil || 0;
+      if (throttleDeadline > now) {
+        blockedOnThrottleUntil = blockedOnThrottleUntil === 0 ? throttleDeadline : Math.min(blockedOnThrottleUntil, throttleDeadline);
+      } else {
+        allThrottled = false;
+      }
+      const phaseDeadline = active.phaseDeadlineAt || 0;
+      if (phaseDeadline > now) {
+        activePhaseDeadlineAt = activePhaseDeadlineAt === 0 ? phaseDeadline : Math.min(activePhaseDeadlineAt, phaseDeadline);
+      } else {
+        allPhaseDeadlines = false;
+      }
+    }
+    if (!allThrottled) blockedOnThrottleUntil = 0;
+    if (!allPhaseDeadlines) activePhaseDeadlineAt = 0;
+
+    let runGenSignature = `${this.runItemIds.size}|`;
+    for (const packageId of this.runPackageIds) {
       const generation = Math.max(1, Math.floor(Number(this.session.packages[packageId]?.resultGeneration) || 1));
-      return `${packageId}:${generation}`;
-    });
-    const runFingerprint = createHash("sha256")
-      .update(`${runParts.sort().join("\n")}|${queueFingerprint}`)
-      .digest("hex");
+      runGenSignature += `${packageId}:${generation},`;
+    }
+    let queueFingerprint: string;
+    let runFingerprint: string;
+    if (this.healthFingerprintCache && this.healthFingerprintCache.key === runGenSignature) {
+      queueFingerprint = this.healthFingerprintCache.queueFingerprint;
+      runFingerprint = this.healthFingerprintCache.runFingerprint;
+    } else {
+      const sortedQueue = [...this.runItemIds].sort();
+      queueFingerprint = createHash("sha256")
+        .update(sortedQueue.join("\n"))
+        .digest("hex");
+      const runParts = [...this.runPackageIds].map((packageId) => {
+        const generation = Math.max(1, Math.floor(Number(this.session.packages[packageId]?.resultGeneration) || 1));
+        return `${packageId}:${generation}`;
+      });
+      runFingerprint = createHash("sha256")
+        .update(`${runParts.sort().join("\n")}|${queueFingerprint}`)
+        .digest("hex");
+      this.healthFingerprintCache = { key: runGenSignature, queueFingerprint, runFingerprint };
+    }
 
     return {
       runActive: this.session.running && openItems > 0,
@@ -3414,6 +3509,9 @@ export class DownloadManager extends EventEmitter {
 
   private markItemDirty(itemId: string, packageId?: string): void {
     this.dirtyItemIds.add(itemId);
+    if (!this.activeTasks.has(itemId)) {
+      this.runTotalsCache = null;
+    }
     if (packageId) {
       this.dirtyPackageIds.add(packageId);
     }
@@ -3601,7 +3699,47 @@ export class DownloadManager extends EventEmitter {
     let runRemainingUnknownItems = 0;
     if (this.session.running && this.runItemIds.size > 0) {
       totalItems = this.runItemIds.size;
-      for (const itemId of this.runItemIds) {
+      const activeIdsKey = this.activeTasks.size > 0
+        ? Array.from(this.activeTasks.keys()).join(",")
+        : "";
+      const cacheKey = `${totalItems}:${this.runOutcomes.size}:${this.itemCount}:${activeIdsKey}`;
+      let base = this.runTotalsCache;
+      if (!base || base.key !== cacheKey || now - base.capturedAt >= 2000) {
+        let inactiveDone = 0;
+        let inactiveRemainingBytes = 0;
+        let inactiveUnknown = 0;
+        for (const itemId of this.runItemIds) {
+          if (this.activeTasks.has(itemId)) continue;
+          if (this.runOutcomes.has(itemId)) {
+            inactiveDone += 1;
+            continue;
+          }
+          const item = this.session.items[itemId];
+          if (!item) continue;
+          if (isFinishedStatus(item.status)) {
+            inactiveDone += 1;
+            continue;
+          }
+          if (item.totalBytes && item.totalBytes > 0) {
+            inactiveRemainingBytes += Math.max(0, item.totalBytes - Math.max(0, item.downloadedBytes));
+          } else {
+            inactiveUnknown += 1;
+          }
+        }
+        base = {
+          key: cacheKey,
+          capturedAt: now,
+          doneItems: inactiveDone,
+          remainingBytes: inactiveRemainingBytes,
+          unknownItems: inactiveUnknown
+        };
+        this.runTotalsCache = base;
+      }
+      doneItems = base.doneItems;
+      runRemainingBytes = base.remainingBytes;
+      runRemainingUnknownItems = base.unknownItems;
+      for (const itemId of this.activeTasks.keys()) {
+        if (!this.runItemIds.has(itemId)) continue;
         if (this.runOutcomes.has(itemId)) {
           doneItems += 1;
           continue;
@@ -3616,13 +3754,6 @@ export class DownloadManager extends EventEmitter {
           runRemainingBytes += Math.max(0, item.totalBytes - Math.max(0, item.downloadedBytes));
         } else {
           runRemainingUnknownItems += 1;
-        }
-      }
-    } else {
-      for (const id in this.session.items) {
-        totalItems += 1;
-        if (isFinishedStatus(this.session.items[id].status)) {
-          doneItems += 1;
         }
       }
     }
@@ -3682,11 +3813,20 @@ export class DownloadManager extends EventEmitter {
       }
       this.dirtyItemIds.clear();
       this.dirtyPackageIds.clear();
+      this.itemCount = itemCount;
       this.lastEmittedItemCount = itemCount;
       this.lastEmittedPackageCount = packageCount;
       this.lastDeltaSweepAt = now;
       this.firstEmitDone = true;
       this.lastFullEmitAt = now;
+      this.lastEmittedStatisticsLedgerObj = this.statisticsLedger;
+      this.lastEmittedStatisticsRev = this.statisticsLedgerRevision;
+      this.lastEmittedStatisticsAt = now;
+      this.lastEmittedRotationKey = base.rotationEvents && base.rotationEvents.length > 0
+        ? `${base.rotationEvents.length}:${base.rotationEvents[0].id}`
+        : "0";
+      this.lastEmittedAccountRuntimeKey = "";
+      this.lastEmittedAccountRuntimeAt = now;
       return { ...base, payloadKind: "full" };
     }
 
@@ -3695,17 +3835,16 @@ export class DownloadManager extends EventEmitter {
     const removedItemIds: string[] = [];
     const changedPackages: Record<string, PackageEntry> = {};
     const removedPackageIds: string[] = [];
-    const currentItemKeysCount = Object.keys(this.session.items).length;
-    const currentPackageKeysCount = Object.keys(this.session.packages).length;
     const activeWork = this.session.running
       || this.packagePostProcessTasks.size > 0
       || this.hasAnyDeferredPostProcessPending();
+    const sweepDue = now - this.lastDeltaSweepAt >= 5000;
     const needFullItemSweep = !activeWork
-      || currentItemKeysCount !== this.lastEmittedItemCount
-      || (now - this.lastDeltaSweepAt >= 5000);
+      || this.itemCount !== this.lastEmittedItemCount
+      || sweepDue;
     const needFullPackageSweep = !activeWork
-      || currentPackageKeysCount !== this.lastEmittedPackageCount
-      || (now - this.lastDeltaSweepAt >= 5000);
+      || this.session.packageOrder.length !== this.lastEmittedPackageCount
+      || sweepDue;
 
     const nextActiveItemIds = new Set<string>();
     const inspectItem = (id: string): void => {
@@ -3730,10 +3869,13 @@ export class DownloadManager extends EventEmitter {
     };
 
     if (needFullItemSweep) {
+      let countedItems = 0;
       for (const id in this.session.items) {
+        countedItems += 1;
         inspectItem(id);
       }
-      if (this.lastEmittedItemVersions.size > currentItemKeysCount) {
+      this.itemCount = countedItems;
+      if (this.lastEmittedItemVersions.size > countedItems) {
         for (const id of this.lastEmittedItemVersions.keys()) {
           if (!this.session.items[id]) {
             removedItemIds.push(id);
@@ -3744,18 +3886,21 @@ export class DownloadManager extends EventEmitter {
         }
       }
       this.lastDeltaSweepAt = now;
+      this.lastEmittedItemCount = countedItems;
     } else {
-      const candidates = new Set<string>();
+      const candidates = this.deltaCandidateBuffer;
+      candidates.clear();
       for (const id of this.dirtyItemIds) candidates.add(id);
       for (const id of this.activeTasks.keys()) candidates.add(id);
       for (const id of this.lastEmittedActiveItemIds) candidates.add(id);
       for (const id of candidates) {
         inspectItem(id);
       }
+      candidates.clear();
+      this.lastEmittedItemCount = this.itemCount;
     }
     this.dirtyItemIds.clear();
     this.lastEmittedActiveItemIds = nextActiveItemIds;
-    this.lastEmittedItemCount = currentItemKeysCount;
 
     const inspectPackage = (id: string): void => {
       const pkg = this.session.packages[id];
@@ -3781,10 +3926,12 @@ export class DownloadManager extends EventEmitter {
     };
 
     if (needFullPackageSweep) {
+      let countedPackages = 0;
       for (const id in this.session.packages) {
+        countedPackages += 1;
         inspectPackage(id);
       }
-      if (this.lastEmittedPackageVersions.size > currentPackageKeysCount) {
+      if (this.lastEmittedPackageVersions.size > countedPackages) {
         for (const id of this.lastEmittedPackageVersions.keys()) {
           if (!this.session.packages[id]) {
             removedPackageIds.push(id);
@@ -3794,8 +3941,11 @@ export class DownloadManager extends EventEmitter {
           this.lastEmittedPackageVersions.delete(id);
         }
       }
+      this.lastEmittedPackageCount = countedPackages;
     } else {
-      const pkgCandidates = new Set<string>(this.dirtyPackageIds);
+      const pkgCandidates = this.deltaPkgCandidateBuffer;
+      pkgCandidates.clear();
+      for (const pkgId of this.dirtyPackageIds) pkgCandidates.add(pkgId);
       for (const active of this.activeTasks.values()) pkgCandidates.add(active.packageId);
       for (const pkgId of this.packagePostProcessTasks.keys()) pkgCandidates.add(pkgId);
       for (const pkgId of this.packageDeferredPostProcessTasks.keys()) pkgCandidates.add(pkgId);
@@ -3803,19 +3953,65 @@ export class DownloadManager extends EventEmitter {
       for (const id of pkgCandidates) {
         inspectPackage(id);
       }
+      pkgCandidates.clear();
+      this.lastEmittedPackageCount = this.session.packageOrder.length;
     }
     this.dirtyPackageIds.clear();
-    this.lastEmittedPackageCount = currentPackageKeysCount;
+
+    const recentRotations = getRecentRotationEvents(40);
+    const rotationKey = recentRotations.length > 0
+      ? `${recentRotations.length}:${recentRotations[0].id}`
+      : "0";
+    const includeRotations = rotationKey !== this.lastEmittedRotationKey;
+    if (includeRotations) {
+      this.lastEmittedRotationKey = rotationKey;
+    }
+
+    const activeRuntimeItems = this.collectActiveItemsForRuntime();
+    let runtimeKey = `${this.settingsSnapshotVersion}:${activeRuntimeItems.length}:`;
+    for (let i = 0; i < activeRuntimeItems.length; i += 1) {
+      const rtItem = activeRuntimeItems[i];
+      runtimeKey += `${rtItem.id}:${rtItem.status}:${rtItem.provider || ""}:${rtItem.providerAccountId || ""},`;
+    }
+    const includeAccountRuntime = runtimeKey !== this.lastEmittedAccountRuntimeKey
+      || now - this.lastEmittedAccountRuntimeAt >= 2000;
+    let accountRuntime: ReturnType<typeof createAccountRuntimeEntries> | undefined;
+    if (includeAccountRuntime) {
+      accountRuntime = createAccountRuntimeEntries(header.rendererState.accounts, activeRuntimeItems, now);
+      this.lastEmittedAccountRuntimeKey = runtimeKey;
+      this.lastEmittedAccountRuntimeAt = now;
+    }
+
+    const statsChanged = this.statisticsLedger !== this.lastEmittedStatisticsLedgerObj
+      || this.statisticsLedgerRevision !== this.lastEmittedStatisticsRev;
+    const includeHeavyStats = statsChanged && (!activeWork || now - this.lastEmittedStatisticsAt >= 3000);
+    let deltaStats: DownloadStats;
+    if (includeHeavyStats) {
+      deltaStats = this.getStats(now);
+      this.lastEmittedStatisticsLedgerObj = this.statisticsLedger;
+      this.lastEmittedStatisticsRev = this.statisticsLedgerRevision;
+      this.lastEmittedStatisticsAt = now;
+    } else {
+      deltaStats = {
+        totalDownloaded: this.sessionDownloadedBytes,
+        totalDownloadedAllTime: this.settings.totalDownloadedAllTime,
+        totalFiles: this.sessionCompletedFiles,
+        totalFilesSession: this.sessionCompletedFiles,
+        totalFilesAllTime: this.settings.totalCompletedFilesAllTime,
+        totalPackages: this.session.packageOrder.length,
+        sessionStartedAt: this.session.runStartedAt,
+        appSessionStartedAt: this.appSessionStartedAt,
+        sessionRuntimeMs: this.getAppSessionRuntimeMs(now),
+        totalRuntimeMs: this.getLiveTotalRuntimeMs(now),
+        runtimeMeasuredAt: now
+      };
+    }
 
     return {
       snapshotRevision: ++this.snapshotRevision,
       settingsVersion: this.settingsSnapshotVersion,
-      rotationEvents: getRecentRotationEvents(40),
-      accountRuntime: createAccountRuntimeEntries(
-        header.rendererState.accounts,
-        activeWork ? this.collectActiveItemsForRuntime() : Object.values(this.session.items),
-        now
-      ),
+      ...(includeRotations ? { rotationEvents: recentRotations } : {}),
+      ...(includeAccountRuntime ? { accountRuntime } : {}),
       settings: header.rendererState.settings,
       accounts: header.rendererState.accounts,
       session: {
@@ -3825,7 +4021,7 @@ export class DownloadManager extends EventEmitter {
         packages: changedPackages
       },
       summary: header.snapshotSummary,
-      stats: this.getStats(now),
+      stats: deltaStats,
       speedText: `Geschwindigkeit: ${formatSpeed(header.speedBps)}`,
       etaText: header.paused || !this.session.running ? "ETA: --" : `ETA: ${formatEta(header.eta)}`,
       canStart: (!this.session.running || header.paused) && this.hasUsableDownloadAccount(),
@@ -3847,12 +4043,24 @@ export class DownloadManager extends EventEmitter {
     const now = nowMs();
     const header = this.buildSnapshotHeader(now);
     const snapshotSession = cloneSession(this.session);
-    for (const [itemId, item] of Object.entries(snapshotSession.items)) {
-      const speedBps = this.session.running && !header.paused && item.status === "downloading"
+    const runtimeItems: DownloadItem[] = [];
+    const runningNotPaused = this.session.running && !header.paused;
+    for (const itemId in snapshotSession.items) {
+      const item = snapshotSession.items[itemId];
+      const speedBps = runningNotPaused && item.status === "downloading"
         ? Math.floor((this.speedBytesPerItem.get(item.id) ?? 0) / SPEED_WINDOW_SECONDS)
         : 0;
-      if (item.speedBps !== speedBps) {
-        snapshotSession.items[itemId] = { ...item, speedBps };
+      const effectiveItem = item.speedBps !== speedBps ? { ...item, speedBps } : item;
+      if (effectiveItem !== item) {
+        snapshotSession.items[itemId] = effectiveItem;
+      }
+      if (
+        effectiveItem.status === "validating"
+        || effectiveItem.status === "downloading"
+        || effectiveItem.status === "paused"
+        || effectiveItem.status === "reconnect_wait"
+      ) {
+        runtimeItems.push(effectiveItem);
       }
     }
 
@@ -3860,7 +4068,7 @@ export class DownloadManager extends EventEmitter {
       snapshotRevision: ++this.snapshotRevision,
       settingsVersion: this.settingsSnapshotVersion,
       rotationEvents: getRecentRotationEvents(40),
-      accountRuntime: createAccountRuntimeEntries(header.rendererState.accounts, Object.values(snapshotSession.items), now),
+      accountRuntime: createAccountRuntimeEntries(header.rendererState.accounts, runtimeItems, now),
       settings: header.rendererState.settings,
       accounts: header.rendererState.accounts,
       session: snapshotSession,
@@ -3878,6 +4086,27 @@ export class DownloadManager extends EventEmitter {
       runRemainingBytes: header.runRemainingBytes,
       runRemainingUnknownItems: header.runRemainingUnknownItems
     };
+  }
+
+  private getProjectedStatisticsLedger(now: number): StatisticsLedger {
+    const minuteBucket = Math.floor(now / 60_000);
+    const cached = this.statisticsProjectionCache;
+    if (
+      cached
+      && cached.ledgerRef === this.statisticsLedger
+      && cached.revision === this.statisticsLedgerRevision
+      && cached.minuteBucket === minuteBucket
+    ) {
+      return cached.projected;
+    }
+    const projected = projectStatisticsLedger(this.statisticsLedger, now);
+    this.statisticsProjectionCache = {
+      ledgerRef: this.statisticsLedger,
+      revision: this.statisticsLedgerRevision,
+      minuteBucket,
+      projected
+    };
+    return projected;
   }
 
   public getStats(now = nowMs()): DownloadStats {
@@ -3910,7 +4139,7 @@ export class DownloadManager extends EventEmitter {
       sessionRuntimeMs: this.getAppSessionRuntimeMs(now),
       totalRuntimeMs: this.getLiveTotalRuntimeMs(now),
       runtimeMeasuredAt: now,
-      statistics: projectStatisticsLedger(this.statisticsLedger, now),
+      statistics: this.getProjectedStatisticsLedger(now),
       rolling24Hours: this.rollingAccountStatistics.snapshot(now)
     };
     this.statsCache = stats;
@@ -4127,6 +4356,7 @@ export class DownloadManager extends EventEmitter {
     );
     saveStatisticsLedger(this.storagePaths.statisticsFile, rebased);
     this.statisticsLedger = rebased;
+    this.statisticsLedgerRevision += 1;
     this.rollingAccountStatistics.reset(rebased, rebasedAt);
     this.statisticsDirty = false;
     this.statisticsUrgent = false;
@@ -4178,6 +4408,7 @@ export class DownloadManager extends EventEmitter {
     }
     Object.assign(this.settings, nextSettings);
     this.statisticsLedger = nextLedger;
+    this.statisticsLedgerRevision += 1;
     this.statisticsActivityAt = resetAt;
     this.rollingAccountStatistics.reset(nextLedger, resetAt);
     this.statisticsDirty = false;
@@ -4539,6 +4770,22 @@ export class DownloadManager extends EventEmitter {
     return { removed: uniqueIds.length, filesPreserved: true };
   }
 
+  private cleanupItemRuntimeMaps(itemId: string): void {
+    this.retryAfterByItem.delete(itemId);
+    this.sourceAvailabilityRecheckAt.delete(itemId);
+    this.sourcePageMissingByItem.delete(itemId);
+    this.retryStateByItem.delete(itemId);
+    this.cachedDirectLinkByItem.delete(itemId);
+    this.http416FreshRestartByItem.delete(itemId);
+    this.representationRelinksByItem.delete(itemId);
+    this.realDebridRecoveryAttemptsByItem.delete(itemId);
+    this.realDebridFairUseLocksByItem.delete(itemId);
+    this.pacedStartReservationByItem.delete(itemId);
+    this.autoRecoveredForRedownload.delete(itemId);
+    this.backgroundAvailabilityItemIds.delete(itemId);
+    this.lastEmittedItemVersions.delete(itemId);
+  }
+
   public removeItems(itemIds: readonly string[], preserveFiles = false): void {
     let changed = false;
     for (const itemId of new Set(itemIds)) {
@@ -4572,10 +4819,7 @@ export class DownloadManager extends EventEmitter {
         delete this.session.items[itemId];
         this.itemCount = Math.max(0, this.itemCount - 1);
       }
-      this.retryAfterByItem.delete(itemId);
-      this.sourceAvailabilityRecheckAt.delete(itemId);
-      this.sourcePageMissingByItem.delete(itemId);
-      this.retryStateByItem.delete(itemId);
+      this.cleanupItemRuntimeMaps(itemId);
       this.dropItemContribution(itemId);
       if (!hasActiveTask) {
         this.releaseTargetPath(itemId);
@@ -4584,6 +4828,7 @@ export class DownloadManager extends EventEmitter {
     if (!changed) {
       return;
     }
+    this.runTotalsCache = null;
     this.persistSoon();
     this.emitState(true);
   }
@@ -4618,14 +4863,12 @@ export class DownloadManager extends EventEmitter {
       delete this.session.items[itemId];
       this.itemCount = Math.max(0, this.itemCount - 1);
     }
-    this.retryAfterByItem.delete(itemId);
-    this.sourceAvailabilityRecheckAt.delete(itemId);
-    this.sourcePageMissingByItem.delete(itemId);
-    this.retryStateByItem.delete(itemId);
+    this.cleanupItemRuntimeMaps(itemId);
     this.dropItemContribution(itemId);
     if (!hasActiveTask) {
       this.releaseTargetPath(itemId);
     }
+    this.runTotalsCache = null;
     this.persistSoon();
     this.emitState(true);
   }
@@ -4799,6 +5042,19 @@ export class DownloadManager extends EventEmitter {
     this.providerStartReservations.clear();
     this.pacedStartReservationByItem.clear();
     this.retryStateByItem.clear();
+    this.cachedDirectLinkByItem.clear();
+    this.http416FreshRestartByItem.clear();
+    this.representationRelinksByItem.clear();
+    this.realDebridRecoveryAttemptsByItem.clear();
+    this.realDebridFairUseLocksByItem.clear();
+    this.autoRecoveredForRedownload.clear();
+    this.backgroundAvailabilityItemIds.clear();
+    this.lastEmittedItemVersions.clear();
+    this.lastEmittedPackageVersions.clear();
+    this.archiveOperationIdCache.clear();
+    this.packagePostProcessVersions.clear();
+    this.runTotalsCache = null;
+    this.healthFingerprintCache = null;
     this.reservedTargetPaths.clear();
     this.claimedTargetPathByItem.clear();
     this.itemContributedBytes.clear();
@@ -5117,7 +5373,7 @@ export class DownloadManager extends EventEmitter {
         item.fullStatus = "Wartet";
         item.provider = null;
         item.updatedAt = nowMs();
-        this.assignItemTargetPath(item, path.join(pkg.outputDir, sanitizeFilename(item.fileName || filenameFromUrl(item.url))));
+        await this.assignItemTargetPathAsync(item, path.join(pkg.outputDir, sanitizeFilename(item.fileName || filenameFromUrl(item.url))));
         this.runOutcomes.delete(itemId);
         this.dropItemContribution(itemId);
         this.retryAfterByItem.delete(itemId);
@@ -10255,6 +10511,7 @@ export class DownloadManager extends EventEmitter {
         || accountStatus?.email?.trim()
         || item?.providerAccountLabel;
       addStatisticsOutcomeInPlace(this.statisticsLedger, provider, status, nowMs(), accountId, accountLabel);
+      this.statisticsLedgerRevision += 1;
       this.statisticsDirty = true;
       this.statisticsUrgent = true;
     }
@@ -11503,6 +11760,19 @@ export class DownloadManager extends EventEmitter {
     }
     const normalizedTargetPath = path.resolve(rawTargetPath);
     const claimed = this.claimTargetPath(item.id, normalizedTargetPath);
+    item.targetPath = claimed;
+    return claimed;
+  }
+
+  private async assignItemTargetPathAsync(item: DownloadItem, targetPath: string): Promise<string> {
+    const rawTargetPath = String(targetPath || "").trim();
+    if (!rawTargetPath) {
+      this.releaseTargetPath(item.id);
+      item.targetPath = "";
+      return "";
+    }
+    const normalizedTargetPath = path.resolve(rawTargetPath);
+    const claimed = await this.claimTargetPathAsync(item.id, normalizedTargetPath);
     item.targetPath = claimed;
     return claimed;
   }
@@ -13628,16 +13898,27 @@ export class DownloadManager extends EventEmitter {
     this.clearRealDebridPackageLock(packageId);
     this.interruptedDeferredPackages.delete(packageId);
     for (const itemId of itemIds) {
-      this.retryAfterByItem.delete(itemId);
-      this.sourceAvailabilityRecheckAt.delete(itemId);
-      this.sourcePageMissingByItem.delete(itemId);
-      this.retryStateByItem.delete(itemId);
+      this.cleanupItemRuntimeMaps(itemId);
       this.releaseTargetPath(itemId);
       this.dropItemContribution(itemId);
       delete this.session.items[itemId];
       this.itemCount = Math.max(0, this.itemCount - 1);
     }
     delete this.session.packages[packageId];
+    this.packagePostProcessVersions.delete(packageId);
+    this.hybridExtractedPaths.delete(packageId);
+    this.hybridFailedArchives.delete(packageId);
+    this.packageDiskRetryAfterByPackage.delete(packageId);
+    this.extractionDiskNeededBytesByPackage.delete(packageId);
+    this.lastEmittedPackageVersions.delete(packageId);
+    const pkgOpPrefix = `${packageId}:`;
+    for (const cacheKey of this.archiveOperationIdCache.keys()) {
+      if (cacheKey.startsWith(pkgOpPrefix)) {
+        this.archiveOperationIdCache.delete(cacheKey);
+      }
+    }
+    this.runTotalsCache = null;
+    this.healthFingerprintCache = null;
     for (const [id, active] of this.activeArchiveOperations) {
       if (active.packageId === packageId) {
         this.activeArchiveOperations.delete(id);
@@ -13758,6 +14039,7 @@ export class DownloadManager extends EventEmitter {
       statisticsAccountLabel,
       recordedAt
     );
+    this.statisticsLedgerRevision += 1;
     this.statisticsDirty = true;
     this.ensureProviderDailyUsageFresh(recordedAt);
     if (increment <= 0) {
@@ -13847,16 +14129,42 @@ export class DownloadManager extends EventEmitter {
   private updateStatisticsActivity(now: number): void {
     if (this.statisticsActivityAt > 0 && this.statisticsActivityWasActive && now > this.statisticsActivityAt) {
       addStatisticsActiveIntervalInPlace(this.statisticsLedger, this.statisticsActivityAt, now);
+      this.statisticsLedgerRevision += 1;
       this.statisticsDirty = true;
     }
     this.statisticsActivityAt = now;
-    this.statisticsActivityWasActive = this.session.running
-      && !this.session.paused
-      && [...this.activeTasks.values()].some((task) => this.session.items[task.itemId]?.status === "downloading");
+    let anyDownloading = false;
+    if (this.session.running && !this.session.paused) {
+      for (const task of this.activeTasks.values()) {
+        if (this.session.items[task.itemId]?.status === "downloading") {
+          anyDownloading = true;
+          break;
+        }
+      }
+    }
+    this.statisticsActivityWasActive = anyDownloading;
   }
 
   private hasUsableDownloadAccount(): boolean {
-    return DOWNLOAD_ACCOUNT_PROVIDERS.some((provider) => this.isProviderConfigured(provider));
+    const now = nowMs();
+    const dayKey = this.getCachedUsageDayKey(now);
+    const cached = this.usableAccountCache;
+    if (
+      cached
+      && cached.version === this.settingsSnapshotVersion
+      && cached.dayKey === dayKey
+      && now - cached.checkedAt < 1000
+    ) {
+      return cached.value;
+    }
+    const value = DOWNLOAD_ACCOUNT_PROVIDERS.some((provider) => this.isProviderConfigured(provider));
+    this.usableAccountCache = {
+      version: this.settingsSnapshotVersion,
+      dayKey,
+      value,
+      checkedAt: now
+    };
+    return value;
   }
 
   private ensureUsableDownloadAccount(): void {
@@ -16460,7 +16768,30 @@ export class DownloadManager extends EventEmitter {
         let limitWindowBytes = 0;
         let limitWindowStarted = nowMs();
         const announcedTotalBytes = Math.max(0, Number(item.totalBytes) || 0);
-        const proxyResult = await downloadWithProxySegments({
+        let pendingProxyTrafficBytes = 0;
+        let lastProxyTrafficFlushAt = nowMs();
+        const PROXY_TRAFFIC_BATCH_BYTES = 256 * 1024;
+        const PROXY_TRAFFIC_BATCH_INTERVAL_MS = 250;
+        const flushProxyTraffic = (force = false): void => {
+          if (pendingProxyTrafficBytes <= 0) return;
+          const nowTick = nowMs();
+          if (!force && pendingProxyTrafficBytes < PROXY_TRAFFIC_BATCH_BYTES && nowTick - lastProxyTrafficFlushAt < PROXY_TRAFFIC_BATCH_INTERVAL_MS) {
+            return;
+          }
+          const delta = pendingProxyTrafficBytes;
+          pendingProxyTrafficBytes = 0;
+          lastProxyTrafficFlushAt = nowTick;
+          this.recordProviderDownloadedBytes(
+            item.provider,
+            delta,
+            item.providerAccountId,
+            item.providerAccountLabel
+          );
+          this.recordSpeed(delta, item.packageId, active.itemId);
+        };
+        let proxyResult: Awaited<ReturnType<typeof downloadWithProxySegments>>;
+        try {
+          proxyResult = await downloadWithProxySegments({
           directUrl,
           targetPath: effectiveTargetPath,
           proxyListPath: this.settings.proxyListPath,
@@ -16508,13 +16839,10 @@ export class DownloadManager extends EventEmitter {
             }
           },
           onTrafficBytes: (bytes) => {
-            this.recordProviderDownloadedBytes(
-              item.provider,
-              bytes,
-              item.providerAccountId,
-              item.providerAccountLabel
-            );
-            this.recordSpeed(bytes, item.packageId, active.itemId);
+            if (bytes > 0) {
+              pendingProxyTrafficBytes += bytes;
+              flushProxyTraffic(false);
+            }
           },
           onProgress: (deltaBytes, downloadedBytes, totalBytes) => {
             this.session.totalDownloadedBytes = Math.max(0, this.session.totalDownloadedBytes + deltaBytes);
@@ -16561,7 +16889,10 @@ export class DownloadManager extends EventEmitter {
               segmentEnd: event.segmentEnd
             });
           }
-        });
+          });
+        } finally {
+          flushProxyTraffic(true);
+        }
         if (proxyResult.status === "completed") {
           if (announcedTotalBytes > 0 && announcedTotalBytes !== proxyResult.totalBytes) {
             logAttemptEvent("WARN", "Dateigröße weicht von der Angabe des Anbieters ab", {
@@ -17094,26 +17425,32 @@ export class DownloadManager extends EventEmitter {
         let pendingWriteFlush: Promise<void> | null = null;
         let pendingWriteSettled = true;
         let pendingDirectTrafficBytes = 0;
+        let pendingContributedBytes = 0;
         let lastDirectTrafficFlushAt = nowMs();
         const DIRECT_TRAFFIC_BATCH_BYTES = 256 * 1024;
         const DIRECT_TRAFFIC_BATCH_INTERVAL_MS = 250;
 
-        const flushDirectTraffic = (force = false): void => {
-          if (pendingDirectTrafficBytes <= 0) return;
-          const nowTick = nowMs();
+        const flushDirectTraffic = (force = false, nowTick = nowMs()): void => {
+          if (pendingDirectTrafficBytes <= 0 && pendingContributedBytes <= 0) return;
           if (!force && pendingDirectTrafficBytes < DIRECT_TRAFFIC_BATCH_BYTES && nowTick - lastDirectTrafficFlushAt < DIRECT_TRAFFIC_BATCH_INTERVAL_MS) {
             return;
           }
-          const delta = pendingDirectTrafficBytes;
-          pendingDirectTrafficBytes = 0;
-          lastDirectTrafficFlushAt = nowTick;
-          this.recordProviderDownloadedBytes(
-            item.provider,
-            delta,
-            item.providerAccountId,
-            item.providerAccountLabel
-          );
-          this.recordSpeed(delta, item.packageId, active.itemId);
+          if (pendingContributedBytes > 0) {
+            this.itemContributedBytes.set(active.itemId, (this.itemContributedBytes.get(active.itemId) || 0) + pendingContributedBytes);
+            pendingContributedBytes = 0;
+          }
+          if (pendingDirectTrafficBytes > 0) {
+            const delta = pendingDirectTrafficBytes;
+            pendingDirectTrafficBytes = 0;
+            lastDirectTrafficFlushAt = nowTick;
+            this.recordProviderDownloadedBytes(
+              item.provider,
+              delta,
+              item.providerAccountId,
+              item.providerAccountLabel
+            );
+            this.recordSpeed(delta, item.packageId, active.itemId);
+          }
         };
 
         const alignedFlush = async (final = false): Promise<void> => {
@@ -17227,68 +17564,92 @@ export class DownloadManager extends EventEmitter {
               });
             }
           }, idlePulseMs);
-          const readWithTimeout = async (): Promise<ReadableStreamReadResult<Uint8Array>> => {
-            if (stallTimeoutMs <= 0) {
-              return reader.read();
-            }
-            return new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
-              let settled = false;
-              const timer = setTimeout(() => {
-                if (settled) {
-                  return;
-                }
-                settled = true;
+          let stallTimer: NodeJS.Timeout | null = null;
+          let stallTimedOut = false;
+          let readStartedAt = 0;
+          let readingInFlight = false;
+          const scheduleStallWatch = (delayMs: number): void => {
+            if (stallTimeoutMs <= 0) return;
+            stallTimer = setTimeout(() => {
+              stallTimer = null;
+              if (active.abortController.signal.aborted || stallTimedOut) {
+                return;
+              }
+              if (!readingInFlight) {
+                scheduleStallWatch(stallTimeoutMs);
+                return;
+              }
+              const elapsedReadMs = nowMs() - readStartedAt;
+              if (elapsedReadMs >= stallTimeoutMs) {
+                stallTimedOut = true;
                 active.abortReason = "stall";
                 active.abortController.abort("stall");
-                reject(new Error("stall_timeout"));
-              }, stallTimeoutMs);
-
-              reader.read().then((result) => {
-                if (settled) {
-                  return;
-                }
-                settled = true;
-                clearTimeout(timer);
-                resolve(result);
-              }).catch((error) => {
-                if (settled) {
-                  return;
-                }
-                settled = true;
-                clearTimeout(timer);
-                reject(error);
-              });
-            });
+                void reader.cancel().catch(() => {});
+                return;
+              }
+              scheduleStallWatch(Math.max(10, stallTimeoutMs - elapsedReadMs));
+            }, Math.max(10, delayMs));
+            stallTimer.unref?.();
           };
+          if (stallTimeoutMs > 0) {
+            scheduleStallWatch(stallTimeoutMs);
+          }
+
+          const flushThreshold = Math.floor(WRITE_BUFFER_SIZE * 0.80);
 
           try {
             while (true) {
-              const { done, value } = await readWithTimeout();
+              let readResult: ReadableStreamReadResult<Uint8Array>;
+              if (stallTimeoutMs > 0) {
+                readStartedAt = nowMs();
+                readingInFlight = true;
+                try {
+                  readResult = await reader.read();
+                } catch (readErr) {
+                  if (stallTimedOut) {
+                    throw new Error("stall_timeout");
+                  }
+                  throw readErr;
+                } finally {
+                  readingInFlight = false;
+                }
+                if (stallTimedOut) {
+                  throw new Error("stall_timeout");
+                }
+              } else {
+                readResult = await reader.read();
+              }
+              const { done, value } = readResult;
               if (done) {
                 break;
               }
               const chunk = value;
-              lastDataAt = nowMs();
-              active.lastProgressAt = lastDataAt;
+              let chunkNow = nowMs();
+              lastDataAt = chunkNow;
+              active.lastProgressAt = chunkNow;
               if (active.abortController.signal.aborted) {
                 throw new Error(`aborted:${active.abortReason}`);
               }
-              let pausedDuringWait = false;
-              while (this.session.paused && this.session.running && !active.abortController.signal.aborted) {
-                pausedDuringWait = true;
-                item.status = "paused";
-                item.fullStatus = "Pausiert";
-                this.emitState();
-                await sleep(120);
+              if (this.session.paused && this.session.running) {
+                let pausedDuringWait = false;
+                while (this.session.paused && this.session.running && !active.abortController.signal.aborted) {
+                  pausedDuringWait = true;
+                  item.status = "paused";
+                  item.fullStatus = "Pausiert";
+                  this.emitState();
+                  await sleep(120);
+                }
+                if (pausedDuringWait) {
+                  chunkNow = nowMs();
+                  lastDataAt = chunkNow;
+                  throughputWindowStartedAt = chunkNow;
+                  throughputWindowBytes = 0;
+                }
+                if (active.abortController.signal.aborted) {
+                  throw new Error(`aborted:${active.abortReason}`);
+                }
               }
-              if (pausedDuringWait) {
-                throughputWindowStartedAt = nowMs();
-                throughputWindowBytes = 0;
-              }
-              if (active.abortController.signal.aborted) {
-                throw new Error(`aborted:${active.abortReason}`);
-              }
-              if (this.reconnectActive()) {
+              if (this.session.reconnectUntil > 0 && this.reconnectActive()) {
                 active.abortReason = "reconnect";
                 active.abortController.abort("reconnect");
                 throw new Error("aborted:reconnect");
@@ -17299,6 +17660,7 @@ export class DownloadManager extends EventEmitter {
                 try { await reader.cancel(); } catch { }
                 stream.destroy();
                 try { await fs.promises.rm(effectiveTargetPath, { force: true }); } catch { }
+                pendingContributedBytes = 0;
                 this.dropItemContribution(active.itemId);
                 item.downloadedBytes = 0;
                 item.progressPercent = 0;
@@ -17308,76 +17670,83 @@ export class DownloadManager extends EventEmitter {
                 });
                 throw new Error("direct_link_retry_exhausted:unexpected_html_body");
               }
-              await this.applySpeedLimit(buffer.length, windowBytes, windowStarted, active);
-              if (active.abortController.signal.aborted) {
-                throw new Error(`aborted:${active.abortReason}`);
+              if (this.getEffectiveSpeedLimitKbps() > 0) {
+                await this.applySpeedLimit(buffer.length, windowBytes, windowStarted, active);
+                if (active.abortController.signal.aborted) {
+                  throw new Error(`aborted:${active.abortReason}`);
+                }
+                chunkNow = nowMs();
               }
 
+              const bufLen = buffer.length;
               let srcOffset = 0;
-              while (srcOffset < buffer.length) {
+              while (srcOffset < bufLen) {
                 const space = WRITE_BUFFER_SIZE - writeBufPos;
-                const toCopy = Math.min(space, buffer.length - srcOffset);
+                const toCopy = Math.min(space, bufLen - srcOffset);
                 buffer.copy(activeWriteBuf, writeBufPos, srcOffset, srcOffset + toCopy);
                 writeBufPos += toCopy;
                 srcOffset += toCopy;
-                if (writeBufPos >= Math.floor(WRITE_BUFFER_SIZE * 0.80)) {
+                if (writeBufPos >= flushThreshold) {
                   await alignedFlush(false);
+                  chunkNow = nowMs();
                 }
               }
-              if (writeBufPos > 0 && nowMs() - lastFlushAt >= WRITE_FLUSH_TIMEOUT_MS) {
+              if (writeBufPos > 0 && chunkNow - lastFlushAt >= WRITE_FLUSH_TIMEOUT_MS) {
                 await alignedFlush(false);
+                chunkNow = nowMs();
               }
 
-              written += buffer.length;
-              windowBytes += buffer.length;
-              this.session.totalDownloadedBytes += buffer.length;
-              this.sessionDownloadedBytes += buffer.length;
-              this.settings.totalDownloadedAllTime += buffer.length;
-              pendingDirectTrafficBytes += buffer.length;
-              flushDirectTraffic(false);
-              this.itemContributedBytes.set(active.itemId, (this.itemContributedBytes.get(active.itemId) || 0) + buffer.length);
-              throughputWindowBytes += buffer.length;
+              written += bufLen;
+              windowBytes += bufLen;
+              this.session.totalDownloadedBytes += bufLen;
+              this.sessionDownloadedBytes += bufLen;
+              this.settings.totalDownloadedAllTime += bufLen;
+              pendingDirectTrafficBytes += bufLen;
+              pendingContributedBytes += bufLen;
+              flushDirectTraffic(false, chunkNow);
+              throughputWindowBytes += bufLen;
 
               if (completionPlan.canFinishEarly && completionPlan.expectedTotal && written >= completionPlan.expectedTotal) {
                 break;
               }
 
-              const throughputNow = nowMs();
-              if (lowThroughputTimeoutMs > 0 && throughputNow - throughputWindowStartedAt >= lowThroughputTimeoutMs) {
+              if (lowThroughputTimeoutMs > 0 && chunkNow - throughputWindowStartedAt >= lowThroughputTimeoutMs) {
                 if (throughputWindowBytes < lowThroughputMinBytes) {
                   active.abortReason = "stall";
                   active.abortController.abort("stall");
                   throw new Error(`slow_throughput:${throughputWindowBytes}/${lowThroughputMinBytes}`);
                 }
-                throughputWindowStartedAt = throughputNow;
+                throughputWindowStartedAt = chunkNow;
                 throughputWindowBytes = 0;
               }
 
-              const elapsed = Math.max((nowMs() - windowStarted) / 1000, 0.2);
+              const elapsed = Math.max((chunkNow - windowStarted) / 1000, 0.2);
               const speed = windowBytes / elapsed;
               if (elapsed >= 0.5) {
-                windowStarted = nowMs();
+                windowStarted = chunkNow;
                 windowBytes = 0;
               }
 
               item.status = "downloading";
               item.downloadedBytes = written;
-              item.progressPercent = item.totalBytes ? Math.max(0, Math.min(100, Math.floor((written / item.totalBytes) * 100))) : 0;
-              const diskBusy = diskBusyStatusVisible(nowMs());
+              const currentPercent = item.totalBytes ? Math.max(0, Math.min(100, Math.floor((written / item.totalBytes) * 100))) : 0;
+              item.progressPercent = currentPercent;
+              const diskBusy = active.blockedOnDiskWrite ? diskBusyStatusVisible(chunkNow) : false;
               if (diskBusy) {
                 item.speedBps = 0;
                 item.fullStatus = "Warte auf Festplatte";
               } else {
                 item.speedBps = Math.max(0, Math.floor(speed));
-                item.fullStatus = "Download läuft";
+                if (item.fullStatus !== "Download läuft") {
+                  item.fullStatus = "Download läuft";
+                }
               }
-              const progressNow = nowMs();
-              const currentPercent = item.totalBytes ? Math.max(0, Math.min(100, Math.floor((written / item.totalBytes) * 100))) : 0;
-              const shouldLogProgress = currentPercent >= lastLoggedPercent + 10
-                || progressNow - lastPackageLogAt >= 5000
-                || (item.totalBytes ? written >= item.totalBytes : false);
-              if (shouldLogProgress) {
-                lastPackageLogAt = progressNow;
+              if (
+                currentPercent >= lastLoggedPercent + 10
+                || chunkNow - lastPackageLogAt >= 5000
+                || (item.totalBytes ? written >= item.totalBytes : false)
+              ) {
+                lastPackageLogAt = chunkNow;
                 lastLoggedPercent = currentPercent;
                 logAttemptEvent("INFO", "Download-Fortschritt", {
                   attempt,
@@ -17388,15 +17757,18 @@ export class DownloadManager extends EventEmitter {
                   diskBusy
                 });
               }
-              const nowTick = nowMs();
-              if (nowTick - lastUiEmitAt >= uiUpdateIntervalMs) {
-                item.updatedAt = nowTick;
+              if (chunkNow - lastUiEmitAt >= uiUpdateIntervalMs) {
+                item.updatedAt = chunkNow;
                 this.markItemDirty(active.itemId, item.packageId);
                 this.emitState();
-                lastUiEmitAt = nowTick;
+                lastUiEmitAt = chunkNow;
               }
             }
           } finally {
+            if (stallTimer) {
+              clearTimeout(stallTimer);
+              stallTimer = null;
+            }
             clearInterval(idleTimer);
             try {
               await reader.cancel().catch(() => {});
@@ -18134,6 +18506,11 @@ export class DownloadManager extends EventEmitter {
     if (!context || context.downloadsFinished) {
       return;
     }
+    const now = nowMs();
+    if (this.session.running && now - this.lastRemainingNotificationEvalAt < 1000) {
+      return;
+    }
+    this.lastRemainingNotificationEvalAt = now;
     const current = this.buildRunRemainingSnapshot();
     if (current.finalizingItems > 0) {
       return;
@@ -18595,6 +18972,9 @@ export class DownloadManager extends EventEmitter {
   }
 
   private getEffectiveSpeedLimitKbps(): number {
+    if (!this.settings.speedLimitEnabled && this.settings.bandwidthSchedules.length === 0) {
+      return 0;
+    }
     const now = nowMs();
     if (now - this.cachedSpeedLimitAt < 2000) {
       return this.cachedSpeedLimitKbps;
@@ -18792,10 +19172,16 @@ export class DownloadManager extends EventEmitter {
       return !candidateName || looksLikeOpaqueFilename(candidateName) || !KNOWN_PACKAGE_FILE_EXT_RE.test(candidateName);
     });
 
+    const packageItemNames = packageItems.map((item) => path.basename(item.targetPath || item.fileName || ""));
+    const pendingBaseNames: string[] = [];
+    for (const pendingPath of pendingPaths) {
+      pendingBaseNames.push(path.basename(pendingPath).toLowerCase());
+    }
+
     for (const candidate of candidates) {
       const candidateBase = path.basename(candidate);
       const numberedMultipart = isNumberedMultipartEntry(candidateBase);
-      const aliases = planRarVolumeAliases(candidateBase, packageItems.map(item => path.basename(item.targetPath || item.fileName || "")));
+      const aliases = planRarVolumeAliases(candidateBase, packageItemNames);
       if (aliases.length > 0 && resolveArchiveItemsFromList(candidateBase, packageItems).some(item => item.status !== "completed")) {
         continue;
       }
@@ -18805,11 +19191,14 @@ export class DownloadManager extends EventEmitter {
         if (numberedMultipart && pendingPaths.size > 0 && (partsOnDisk.length < 2 || hasUnresolvedPendingItem)) {
           continue;
         }
-        const hasUnstartedParts = [...pendingPaths].some((pendingPath) => {
-          const pendingName = path.basename(pendingPath).toLowerCase();
-          const candidateStem = candidateBase.toLowerCase();
-          return this.looksLikeArchivePart(pendingName, candidateStem);
-        });
+        const candidateStem = candidateBase.toLowerCase();
+        let hasUnstartedParts = false;
+        for (let i = 0; i < pendingBaseNames.length; i += 1) {
+          if (this.looksLikeArchivePart(pendingBaseNames[i], candidateStem)) {
+            hasUnstartedParts = true;
+            break;
+          }
+        }
         if (hasUnstartedParts) {
           continue;
         }
@@ -18856,55 +19245,65 @@ export class DownloadManager extends EventEmitter {
   }
 
   private looksLikeArchivePart(fileName: string, entryPointName: string): boolean {
-    const multipartMatch = entryPointName.match(/^(.*)\.part0*1\.rar$/i);
+    const lowerFile = fileName.toLowerCase();
+    const lowerEntry = entryPointName.toLowerCase();
+    const multipartMatch = lowerEntry.match(/^(.*)\.part0*1\.rar$/);
     if (multipartMatch) {
-      const prefix = multipartMatch[1].toLowerCase();
-      if (new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.part\\d+\\.rar$`, "i").test(fileName)) {
+      const prefix = multipartMatch[1];
+      const filePart = lowerFile.match(/^(.*)\.part\d+\.rar$/);
+      if (!filePart) {
+        return false;
+      }
+      if (filePart[1] === prefix) {
         return true;
       }
-      const filePart = fileName.match(/^(.*)\.part\d+\.rar$/i);
-      if (filePart) {
-        const canonEntry = canonicalizeArchiveStem(multipartMatch[1]);
-        return canonEntry.length > 0 && canonicalizeArchiveStem(filePart[1]) === canonEntry;
-      }
-      return false;
+      const canonEntry = canonicalizeArchiveStem(prefix);
+      return canonEntry.length > 0 && canonicalizeArchiveStem(filePart[1]) === canonEntry;
     }
-    if (/\.rar$/i.test(entryPointName) && !/\.part\d+\.rar$/i.test(entryPointName)) {
-      const stem = entryPointName.replace(/\.rar$/i, "").toLowerCase();
-      const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      if (new RegExp(`^${escaped}\\.r(ar|\\d{2,3})$`, "i").test(fileName)) {
+    if (lowerEntry.endsWith(".rar") && !/\.part\d+\.rar$/.test(lowerEntry)) {
+      const stem = lowerEntry.slice(0, -4);
+      const fileRar = lowerFile.match(/^(.*)\.r(?:ar|\d{2,3})$/);
+      if (!fileRar) {
+        return false;
+      }
+      if (fileRar[1] === stem) {
         return true;
       }
-      const fileRar = fileName.match(/^(.*)\.r(?:ar|\d{2,3})$/i);
-      if (fileRar) {
-        const canonEntry = canonicalizeArchiveStem(stem);
-        return canonEntry.length > 0 && canonicalizeArchiveStem(fileRar[1]) === canonEntry;
-      }
-      return false;
+      const canonEntry = canonicalizeArchiveStem(stem);
+      return canonEntry.length > 0 && canonicalizeArchiveStem(fileRar[1]) === canonEntry;
     }
-    if (/\.zip\.001$/i.test(entryPointName)) {
-      const stem = entryPointName.replace(/\.zip\.001$/i, "").toLowerCase();
-      const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return new RegExp(`^${escaped}\\.zip(\\.\\d+)?$`, "i").test(fileName);
+    if (lowerEntry.endsWith(".zip.001")) {
+      const stem = lowerEntry.slice(0, -8);
+      if (!lowerFile.startsWith(`${stem}.zip`)) return false;
+      const tail = lowerFile.slice(stem.length + 4);
+      return tail === "" || /^\.\d+$/.test(tail);
     }
-    if (/\.7z\.001$/i.test(entryPointName)) {
-      const stem = entryPointName.replace(/\.7z\.001$/i, "").toLowerCase();
-      const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return new RegExp(`^${escaped}\\.7z(\\.\\d+)?$`, "i").test(fileName);
+    if (lowerEntry.endsWith(".7z.001")) {
+      const stem = lowerEntry.slice(0, -7);
+      if (!lowerFile.startsWith(`${stem}.7z`)) return false;
+      const tail = lowerFile.slice(stem.length + 3);
+      return tail === "" || /^\.\d+$/.test(tail);
     }
-    if (/\.001$/i.test(entryPointName) && !/\.(zip|7z)\.001$/i.test(entryPointName)) {
-      const stem = entryPointName.replace(/\.001$/i, "").toLowerCase();
-      const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return new RegExp(`^${escaped}\\.\\d{3}$`, "i").test(fileName);
+    if (lowerEntry.endsWith(".001") && !lowerEntry.endsWith(".zip.001") && !lowerEntry.endsWith(".7z.001")) {
+      const stem = lowerEntry.slice(0, -4);
+      return lowerFile.length === stem.length + 4
+        && lowerFile.startsWith(`${stem}.`)
+        && /^\d{3}$/.test(lowerFile.slice(stem.length + 1));
     }
     return false;
   }
 
-  private async resolveArchivePartCount(archivePath: string): Promise<number> {
-    const directory = path.dirname(archivePath);
-    const directoryFiles = await fs.promises.readdir(directory).catch(() => [] as string[]);
+  private async resolveArchivePartCount(archivePath: string, preloadedDirFiles?: readonly string[]): Promise<number> {
+    const directoryFiles = preloadedDirFiles
+      ?? await fs.promises.readdir(path.dirname(archivePath)).catch(() => [] as string[]);
     const entryPointName = path.basename(archivePath);
-    return Math.max(1, directoryFiles.filter((fileName) => this.looksLikeArchivePart(fileName, entryPointName)).length);
+    let count = 0;
+    for (let i = 0; i < directoryFiles.length; i += 1) {
+      if (this.looksLikeArchivePart(directoryFiles[i], entryPointName)) {
+        count += 1;
+      }
+    }
+    return Math.max(1, count);
   }
 
   private recordArchiveOperation(
@@ -18920,16 +19319,23 @@ export class DownloadManager extends EventEmitter {
     const observedAt = nowMs();
     const durationMs = Math.max(0, Math.floor(Number(progress.elapsedMs) || 0));
     const itemIds = [...new Set(items.map((item) => item.id))];
-    const itemProvenance = items
-      .map((item) => String(item.targetPath || item.id).replace(/\\/g, "/").toLocaleLowerCase("de-DE"))
-      .sort();
     const archivePath = String((progress as ExtractProgressUpdate & { archivePath?: string }).archivePath || "").trim();
-    const archiveIdentity = archivePath
-      ? path.resolve(archivePath).replace(/\\/g, "/").normalize("NFC").toLocaleLowerCase("de-DE")
-      : itemProvenance.length > 0
-        ? itemProvenance.join("|")
-        : progress.archiveName.normalize("NFC").toLocaleLowerCase("de-DE");
-    const id = `${pkg.id}.${createHash("sha256").update(archiveIdentity).digest("hex").slice(0, 24)}`;
+    const cacheKey = `${pkg.id}:${archivePath || `${progress.archiveName}:${itemIds.length}:${itemIds[0] || ""}`}`;
+    let id = this.archiveOperationIdCache.get(cacheKey);
+    if (!id) {
+      const itemProvenance = archivePath
+        ? []
+        : items
+          .map((item) => String(item.targetPath || item.id).replace(/\\/g, "/").toLocaleLowerCase("de-DE"))
+          .sort();
+      const archiveIdentity = archivePath
+        ? path.resolve(archivePath).replace(/\\/g, "/").normalize("NFC").toLocaleLowerCase("de-DE")
+        : itemProvenance.length > 0
+          ? itemProvenance.join("|")
+          : progress.archiveName.normalize("NFC").toLocaleLowerCase("de-DE");
+      id = `${pkg.id}.${createHash("sha256").update(archiveIdentity).digest("hex").slice(0, 24)}`;
+      this.archiveOperationIdCache.set(cacheKey, id);
+    }
     if (progress.archiveDone === true && progress.archiveSkipped === true) {
       this.activeArchiveOperations.delete(id);
       pkg.archiveOperations = (pkg.archiveOperations || []).filter((operation) => operation.id !== id);
@@ -19233,9 +19639,13 @@ export class DownloadManager extends EventEmitter {
     } catch {  }
     const archiveStems = new Set<string>();
     const validatedArchivePartCounts = new Map<string, number>();
+    const archiveCleanupTargetsByKey = new Map<string, string[]>();
+    const outputDirKey = pathKey(pkg.outputDir);
     for (const archiveKey of readyArchives) {
       const parts = collectArchiveCleanupTargets(archiveKey, dirFiles);
-      const validatedPartCount = await this.resolveArchivePartCount(archiveKey);
+      archiveCleanupTargetsByKey.set(archiveKey, parts);
+      const sameDir = Boolean(dirFiles && pathKey(path.dirname(archiveKey)) === outputDirKey);
+      const validatedPartCount = await this.resolveArchivePartCount(archiveKey, sameDir ? dirFiles : undefined);
       validatedArchivePartCounts.set(pathKey(archiveKey), validatedPartCount);
       validatedArchivePartCounts.set(path.basename(archiveKey).toLowerCase(), validatedPartCount);
       for (const part of parts) {
@@ -19281,7 +19691,7 @@ export class DownloadManager extends EventEmitter {
     }
 
     for (const archiveKey of [...readyArchives]) {
-      const archiveParts = collectArchiveCleanupTargets(archiveKey, dirFiles);
+      const archiveParts = archiveCleanupTargetsByKey.get(archiveKey) ?? collectArchiveCleanupTargets(archiveKey, dirFiles);
       const archivePartNames = new Set<string>();
       archivePartNames.add(path.basename(archiveKey).toLowerCase());
       for (const part of archiveParts) {

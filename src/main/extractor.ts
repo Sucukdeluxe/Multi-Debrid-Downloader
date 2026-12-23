@@ -897,14 +897,21 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-async function collectArchiveCleanupTargetsAsync(sourceArchivePath: string): Promise<string[]> {
-  let directoryFiles: string[];
-  try {
-    directoryFiles = (await fs.promises.readdir(path.dirname(sourceArchivePath), { withFileTypes: true }))
-      .filter((entry) => entry.isFile())
-      .map((entry) => entry.name);
-  } catch {
-    return [sourceArchivePath];
+async function collectArchiveCleanupTargetsAsync(
+  sourceArchivePath: string,
+  dirFilesCache?: Map<string, string[]>
+): Promise<string[]> {
+  const dir = path.dirname(sourceArchivePath);
+  let directoryFiles = dirFilesCache?.get(dir);
+  if (!directoryFiles) {
+    try {
+      directoryFiles = (await fs.promises.readdir(dir, { withFileTypes: true }))
+        .filter((entry) => entry.isFile())
+        .map((entry) => entry.name);
+    } catch {
+      return [sourceArchivePath];
+    }
+    dirFilesCache?.set(dir, directoryFiles);
   }
   return collectArchiveCleanupTargets(sourceArchivePath, directoryFiles);
 }
@@ -935,10 +942,11 @@ export function collectArchiveCleanupTargets(sourceArchivePath: string, director
 
   const COMPANION_EXTS_RE = /\.(?:sfv|nfo|nzb|md5|sha1|sha256|crc|srr)$/i;
   const addCompanions = (stemRe: string): void => {
+    const stemPattern = new RegExp(`^${stemRe}$`, "i");
     for (const candidate of filesInDir) {
       if (!COMPANION_EXTS_RE.test(candidate)) continue;
       const candidateStem = candidate.replace(/\.[^.]+$/, "");
-      if (new RegExp(`^${stemRe}$`, "i").test(candidateStem)) {
+      if (stemPattern.test(candidateStem)) {
         targets.add(path.join(dir, candidate));
       }
     }
@@ -1071,6 +1079,32 @@ export async function cleanupArchives(
     return false;
   };
 
+  if (cleanupMode === "delete") {
+    const targetList = Array.from(targets);
+    const batchSize = 6;
+    let nextIndex = 0;
+    const workerCount = Math.min(batchSize, targetList.length);
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (nextIndex < targetList.length) {
+        if (options.shouldAbort?.()) {
+          return;
+        }
+        const filePath = targetList[nextIndex];
+        nextIndex += 1;
+        try {
+          const fileExists = await fs.promises.access(toWindowsLongPathIfNeeded(filePath)).then(() => true, () => false);
+          if (!fileExists) {
+            continue;
+          }
+          await rmWithRetry(filePath, { force: true, shouldAbort: options.shouldAbort });
+          removed += 1;
+        } catch {
+        }
+      }
+    }));
+    return removed;
+  }
+
   for (const filePath of targets) {
     if (options.shouldAbort?.()) {
       return removed;
@@ -1080,14 +1114,9 @@ export async function cleanupArchives(
       if (!fileExists) {
         continue;
       }
-      if (cleanupMode === "trash") {
-        if (await moveToTrashLike(filePath)) {
-          removed += 1;
-        }
-        continue;
+      if (await moveToTrashLike(filePath)) {
+        removed += 1;
       }
-      await rmWithRetry(filePath, { force: true, shouldAbort: options.shouldAbort });
-      removed += 1;
     } catch {
     }
   }
@@ -2411,8 +2440,11 @@ export function computeExtractorThreadCount(
     return Math.max(1, Math.floor(Math.floor(envValue) / divisor));
   }
   const budgetPct = extractCpuBudgetPercent(priority);
-  const effectivePct = hybridMode ? Math.min(budgetPct, 50) : budgetPct;
-  const totalBudget = Math.max(1, Math.min(hybridMode ? 8 : 16, Math.floor((cores * effectivePct) / 100)));
+  const budgeted = Math.max(1, Math.floor((cores * budgetPct) / 100));
+  const hybridCoreCap = Math.max(1, Math.min(12, cores - Math.min(4, Math.ceil(cores / 2))));
+  const totalBudget = hybridMode
+    ? Math.min(hybridCoreCap, budgeted)
+    : Math.min(16, budgeted);
   return Math.max(1, Math.floor(totalBudget / divisor));
 }
 
@@ -2515,6 +2547,7 @@ function runExtractCommand(
     let settled = false;
     let output = "";
     let diagnosticOutput = "";
+    let diagnosticCategory: ExtractErrorCategory = "unknown";
     const child = spawnHosted(command, args, { windowsHide: true });
     const activePasswordAttempt = passwordAttempt ? beginPasswordAttempt(passwordAttempt) : undefined;
     child.once("spawn", () => lowerExtractProcessPriority(child.pid, currentExtractCpuPriority));
@@ -2564,11 +2597,14 @@ function runExtractCommand(
     }
 
     const consumeOutput = (chunk: unknown): void => {
-      const text = String(chunk || "");
-      const diagnosticWindow = output.slice(-256) + text;
-      const category = classifyExtractionError(diagnosticWindow);
-      if (category !== "unknown" && (!diagnosticOutput || category === "missing_parts" || (category === "crc_error" && classifyExtractionError(diagnosticOutput) !== "missing_parts"))) {
-        diagnosticOutput = cleanErrorText(diagnosticWindow);
+      const text = typeof chunk === "string" ? chunk : Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk || "");
+      if (text && !/^[\s\b\r\d%.,:/\\-]+$/.test(text)) {
+        const diagnosticWindow = output.slice(-256) + text;
+        const category = classifyExtractionError(diagnosticWindow);
+        if (category !== "unknown" && (!diagnosticOutput || category === "missing_parts" || (category === "crc_error" && diagnosticCategory !== "missing_parts"))) {
+          diagnosticOutput = cleanErrorText(diagnosticWindow);
+          diagnosticCategory = category;
+        }
       }
       output = appendLimited(output, text);
       onChunk?.(text);
@@ -4169,10 +4205,13 @@ async function getFreeDiskBytes(targetDir: string): Promise<number | null> {
   }
 }
 
-async function estimateArchivesTotalBytes(candidates: string[]): Promise<number> {
+async function estimateArchivesTotalBytes(
+  candidates: string[],
+  caches?: { dirFilesCache?: Map<string, string[]>; archiveBytesCache?: Map<string, number> }
+): Promise<number> {
   let total = 0;
   for (const archivePath of candidates) {
-    total += await computeArchiveSetBytesAsync(archivePath);
+    total += await computeArchiveSetBytesAsync(archivePath, caches);
   }
   return total;
 }
@@ -4184,9 +4223,13 @@ function humanSizeGB(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(0)} MB`;
 }
 
-async function checkDiskSpaceForExtraction(targetDir: string, candidates: string[]): Promise<void> {
+async function checkDiskSpaceForExtraction(
+  targetDir: string,
+  candidates: string[],
+  caches?: { dirFilesCache?: Map<string, string[]>; archiveBytesCache?: Map<string, number> }
+): Promise<void> {
   if (candidates.length === 0) return;
-  const archiveBytes = await estimateArchivesTotalBytes(candidates);
+  const archiveBytes = await estimateArchivesTotalBytes(candidates, caches);
   if (archiveBytes <= 0) return;
   const requiredBytes = computeRequiredExtractBytes(archiveBytes);
 
@@ -4207,20 +4250,21 @@ async function computeEffectiveMaxParallel(
   targetDir: string,
   pendingCandidates: string[],
   requestedMaxParallel: number,
-  deferredOuterCleanup: boolean
+  deferredOuterCleanup: boolean,
+  caches?: { dirFilesCache?: Map<string, string[]>; archiveBytesCache?: Map<string, number>; freeBytes?: number | null }
 ): Promise<{ effectiveMaxParallel: number; freeBytes: number | null; totalBytes: number }> {
   const safeRequested = Math.max(1, requestedMaxParallel);
   if (safeRequested <= 1 || pendingCandidates.length <= 1) {
     return { effectiveMaxParallel: safeRequested, freeBytes: null, totalBytes: 0 };
   }
-  const freeBytes = await getFreeDiskBytes(targetDir);
+  const freeBytes = caches && caches.freeBytes !== undefined ? caches.freeBytes : await getFreeDiskBytes(targetDir);
   if (freeBytes === null) {
     return { effectiveMaxParallel: safeRequested, freeBytes: null, totalBytes: 0 };
   }
   const sizes: number[] = [];
   let totalBytes = 0;
   for (const archivePath of pendingCandidates) {
-    const archiveBytes = await computeArchiveSetBytesAsync(archivePath);
+    const archiveBytes = await computeArchiveSetBytesAsync(archivePath, caches);
     sizes.push(archiveBytes);
     totalBytes += archiveBytes;
   }
@@ -4261,19 +4305,29 @@ async function shouldPreferExternalZip(archivePath: string): Promise<boolean> {
   }
 }
 
-async function computeArchiveSetBytesAsync(archivePath: string): Promise<number> {
+async function computeArchiveSetBytesAsync(
+  archivePath: string,
+  caches?: { dirFilesCache?: Map<string, string[]>; archiveBytesCache?: Map<string, number> }
+): Promise<number> {
+  const cached = caches?.archiveBytesCache?.get(archivePath);
+  if (cached !== undefined) {
+    return cached;
+  }
   try {
-    const relatedFiles = await collectArchiveCleanupTargetsAsync(archivePath);
+    const relatedFiles = await collectArchiveCleanupTargetsAsync(archivePath, caches?.dirFilesCache);
     let totalBytes = 0;
-    for (const filePath of relatedFiles) {
-      try {
-        totalBytes += (await fs.promises.stat(filePath)).size;
-      } catch {
+    const batchSize = 8;
+    for (let i = 0; i < relatedFiles.length; i += batchSize) {
+      const slice = relatedFiles.slice(i, i + batchSize);
+      const sizes = await Promise.all(slice.map((filePath) => fs.promises.stat(filePath).then((stat) => stat.size, () => 0)));
+      for (let j = 0; j < sizes.length; j += 1) {
+        totalBytes += sizes[j];
       }
     }
     if (totalBytes <= 0) {
       totalBytes = (await fs.promises.stat(archivePath)).size;
     }
+    caches?.archiveBytesCache?.set(archivePath, totalBytes);
     return totalBytes;
   } catch {
     return 0;
@@ -4310,8 +4364,11 @@ async function measureDirectoryBytesAsync(rootDir: string, maxEntries = 2000): P
   return total;
 }
 
-async function computeExtractTimeoutMs(archivePath: string): Promise<number> {
-  const totalBytes = await computeArchiveSetBytesAsync(archivePath);
+async function computeExtractTimeoutMs(
+  archivePath: string,
+  caches?: { dirFilesCache?: Map<string, string[]>; archiveBytesCache?: Map<string, number> }
+): Promise<number> {
+  const totalBytes = await computeArchiveSetBytesAsync(archivePath, caches);
   if (totalBytes <= 0) return EXTRACT_BASE_TIMEOUT_MS;
   const gib = totalBytes / (1024 * 1024 * 1024);
   const dynamicMs = EXTRACT_BASE_TIMEOUT_MS + Math.floor(gib * EXTRACT_PER_GIB_TIMEOUT_MS);
@@ -4379,7 +4436,7 @@ async function writeExtractResumeState(packageDir: string, completedArchives: Se
         .sort((a, b) => a.localeCompare(b))
     };
     const tmpPath = progressPath + "." + Date.now() + "." + Math.random().toString(36).slice(2, 8) + ".tmp";
-    await fs.promises.writeFile(tmpPath, JSON.stringify(payload, null, 2), "utf8");
+    await fs.promises.writeFile(tmpPath, JSON.stringify(payload), "utf8");
     await fs.promises.rename(tmpPath, progressPath).catch(async () => {
       await fs.promises.rm(tmpPath, { force: true }).catch(() => {});
     });
@@ -4513,8 +4570,10 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     }
   }
   if (resumeCompleted.size > 0) {
-    await writeExtractResumeState(options.packageDir, resumeCompleted, options.packageId);
-  } else {
+    if (resumeCompleted.size !== resumeCompletedAtStart) {
+      await writeExtractResumeState(options.packageDir, resumeCompleted, options.packageId);
+    }
+  } else if (resumeCompletedAtStart > 0) {
     await clearExtractResumeState(options.packageDir, options.packageId);
   }
 
@@ -4624,14 +4683,42 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
   let lastArchiveFinishedAt: number | null = null;
 
   let nestedExtractionChain: Promise<unknown> = Promise.resolve();
-  let resumeWriteChain: Promise<void> = Promise.resolve();
+  let resumeWriteActive: Promise<void> | null = null;
+  let resumeWritePendingSnapshot: Set<string> | null = null;
+  let resumeWriteWaiters: Array<() => void> = [];
+  const drainResumeStateWrites = (): void => {
+    if (resumeWriteActive) return;
+    resumeWriteActive = (async () => {
+      while (resumeWritePendingSnapshot) {
+        const snapshot = resumeWritePendingSnapshot;
+        const waiters = resumeWriteWaiters;
+        resumeWritePendingSnapshot = null;
+        resumeWriteWaiters = [];
+        try {
+          await writeExtractResumeState(options.packageDir, snapshot, options.packageId);
+        } finally {
+          for (let i = 0; i < waiters.length; i += 1) {
+            waiters[i]();
+          }
+        }
+      }
+    })().finally(() => {
+      resumeWriteActive = null;
+      if (resumeWritePendingSnapshot) {
+        drainResumeStateWrites();
+      }
+    });
+  };
   const queueResumeStateWrite = (): Promise<void> => {
-    const snapshot = new Set(resumeCompleted);
-    const next = resumeWriteChain.catch(() => undefined).then(() =>
-      writeExtractResumeState(options.packageDir, snapshot, options.packageId)
-    );
-    resumeWriteChain = next;
-    return next;
+    resumeWritePendingSnapshot = new Set(resumeCompleted);
+    return new Promise<void>((resolve) => {
+      resumeWriteWaiters.push(resolve);
+      drainResumeStateWrites();
+    });
+  };
+  const archiveSizeCaches = {
+    dirFilesCache: new Map<string, string[]>(),
+    archiveBytesCache: new Map<string, number>()
   };
   const nestedKeyForPath = (nestedArchive: string): { nestedName: string; safeNestedRelDir: string; nestedKey: string } => {
     const nestedName = path.basename(nestedArchive);
@@ -4943,7 +5030,9 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     let activeStagingDir: string | null = null;
     let stagingProbeInFlight = false;
     let stagingProbeGeneration = 0;
-    const archiveExpectedBytes = await computeArchiveSetBytesAsync(archivePath);
+    let lastStdoutProgressAt = 0;
+    let pulseTickCount = 0;
+    const archiveExpectedBytes = await computeArchiveSetBytesAsync(archivePath, archiveSizeCaches);
     const onActivity = (activity: ExtractProgressUpdate["activity"]): void => {
       activityInfo = { activity };
       if (activity !== "publishing") archivePercent = 0;
@@ -4981,6 +5070,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       ? Array.from(new Set([...orderedNonEmpty, ""]))
       : Array.from(new Set(["", ...orderedNonEmpty]));
     const reportArchiveProgress = (value: number): void => {
+      lastStdoutProgressAt = Date.now();
       archivePercent = nextArchivePercent(archivePercent, value);
       if (archivePercent > 0 && activityInfo.activity === "password") {
         activityInfo = { activity: "extracting" };
@@ -5011,7 +5101,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       let chunkedFallbackPlan: RarChunkedExtractionPlan | null = null;
       if (options.cleanupMode === "delete") {
         try {
-          await checkDiskSpaceForExtraction(options.targetDir, [archivePath]);
+          await checkDiskSpaceForExtraction(options.targetDir, [archivePath], archiveSizeCaches);
         } catch (spaceError) {
           if (classifyExtractionError(spaceError) === "disk_full" && isRarArchivePath(archivePath)) {
             chunkedFallbackPlan = await planChunkedRarExtraction(
@@ -5034,7 +5124,10 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       emitProgress(extracted + failed, archiveName, "extracting", archivePercent, 0, undefined, undefined, archivePath);
       pulseTimer = setInterval(() => {
         if (chunkInNestedDrain) return;
-        if (activeStagingDir && !stagingProbeInFlight && (activityInfo.activity === "extracting" || activityInfo.activity === "password")) {
+        pulseTickCount += 1;
+        const nowTick = Date.now();
+        const stdoutSilent = lastStdoutProgressAt === 0 || (nowTick - lastStdoutProgressAt) >= 3_000;
+        if (activeStagingDir && !stagingProbeInFlight && stdoutSilent && (pulseTickCount % 2 === 1) && (activityInfo.activity === "extracting" || activityInfo.activity === "password")) {
           const probeDir = activeStagingDir;
           const probeGen = stagingProbeGeneration;
           stagingProbeInFlight = true;
@@ -5055,7 +5148,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
             stagingProbeInFlight = false;
           });
         }
-        emitProgress(extracted + failed, archiveName, "extracting", archivePercent, Date.now() - archiveStartedAt, activityInfo, undefined, archivePath);
+        emitProgress(extracted + failed, archiveName, "extracting", archivePercent, nowTick - archiveStartedAt, activityInfo, undefined, archivePath);
       }, 1100);
       logger.info(`Entpacke Archiv: ${path.basename(archivePath)} -> ${options.targetDir}${hybrid ? " (hybrid, reduced threads, low I/O)" : ""}${chunkedFallbackPlan ? " (chunked fallback)" : ""}`);
       options.onLog?.("INFO", `Entpacke Archiv: ${path.basename(archivePath)} -> ${options.targetDir}${hybrid ? " (hybrid, reduced threads, low I/O)" : ""}${chunkedFallbackPlan ? " (chunked fallback)" : ""}`);
@@ -5112,7 +5205,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
           options.onLog?.("INFO", `Chunked-Extraction Start: archive=${archiveName}, gruppen=${totalGroups}, gesamt=${humanSizeGB(totalArchiveBytes)}`);
         }
 
-        const batchTimeoutMs = await computeExtractTimeoutMs(archivePath);
+        const batchTimeoutMs = await computeExtractTimeoutMs(archivePath, archiveSizeCaches);
         let batchIndex = 0;
         while (remainingGroups.length > 0) {
           if (options.signal?.aborted) {
@@ -5404,16 +5497,18 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
 
   if (pendingCandidates.length > 0 && options.cleanupMode !== "delete") {
     options.onProgress?.({ current: extracted, total: candidates.length, percent: 0, archiveName: "Speicherplatz prüfen...", phase: "preparing" });
-    await checkDiskSpaceForExtraction(options.targetDir, pendingCandidates);
+    await checkDiskSpaceForExtraction(options.targetDir, pendingCandidates, archiveSizeCaches);
   }
 
+  let cachedFreeBytesForSort: number | null | undefined;
   if (options.cleanupMode === "delete" && pendingCandidates.length > 1) {
     const freeBytesForSort = await getFreeDiskBytes(options.targetDir);
+    cachedFreeBytesForSort = freeBytesForSort;
     if (freeBytesForSort !== null) {
       const candidateSizes = new Map<string, number>();
       let totalPendingBytes = 0;
       for (const archivePath of pendingCandidates) {
-        const bytes = await computeArchiveSetBytesAsync(archivePath);
+        const bytes = await computeArchiveSetBytesAsync(archivePath, archiveSizeCaches);
         candidateSizes.set(archivePath, bytes);
         totalPendingBytes += bytes;
       }
@@ -5435,7 +5530,8 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       options.targetDir,
       pendingCandidates,
       maxParallel,
-      Boolean(options.skipPostCleanup && !options.onOuterArchiveExtracted)
+      Boolean(options.skipPostCleanup && !options.onOuterArchiveExtracted),
+      { ...archiveSizeCaches, freeBytes: cachedFreeBytesForSort }
     );
     if (parallelBudget.effectiveMaxParallel < maxParallel) {
       effectiveMaxParallel = parallelBudget.effectiveMaxParallel;

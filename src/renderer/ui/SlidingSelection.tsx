@@ -1,4 +1,4 @@
-import { createElement, useEffect, useLayoutEffect, useRef, type HTMLAttributes, type ReactElement, type ReactNode } from "react";
+import { createElement, memo, useEffect, useLayoutEffect, useRef, type HTMLAttributes, type ReactElement, type ReactNode } from "react";
 
 const useSelectionLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
 
@@ -37,7 +37,7 @@ export function scheduleSelectionTransitions(
   return requestFrame(enable);
 }
 
-export function SlidingSelection({ activeKey, as = "div", axis, children, className = "", ...attributes }: SlidingSelectionProps): ReactElement {
+export const SlidingSelection = memo(function SlidingSelection({ activeKey, as = "div", axis, children, className = "", ...attributes }: SlidingSelectionProps): ReactElement {
   const ref = useRef<HTMLElement>(null);
   const hasPositionRef = useRef(false);
   const transitionsEnabledRef = useRef(false);
@@ -47,19 +47,37 @@ export function SlidingSelection({ activeKey, as = "div", axis, children, classN
     if (!element) return;
     let frame = 0;
     let transitionFrame = 0;
+    let lastX = Number.NaN;
+    let lastY = Number.NaN;
+    let lastW = Number.NaN;
+    let lastH = Number.NaN;
     const applyLayout = (): void => {
       const active = element.querySelector<HTMLElement>('[data-sliding-selection-active="true"]');
       if (!active) {
-        element.style.setProperty("--ui-sliding-selection-width", "0px");
-        element.style.setProperty("--ui-sliding-selection-height", "0px");
+        if (lastW !== 0 || lastH !== 0) {
+          lastW = 0;
+          lastH = 0;
+          element.style.setProperty("--ui-sliding-selection-width", "0px");
+          element.style.setProperty("--ui-sliding-selection-height", "0px");
+        }
         return;
       }
       const containerRect = element.getBoundingClientRect();
       const activeRect = active.getBoundingClientRect();
-      element.style.setProperty("--ui-sliding-selection-x", `${activeRect.left - containerRect.left - element.clientLeft + element.scrollLeft}px`);
-      element.style.setProperty("--ui-sliding-selection-y", `${activeRect.top - containerRect.top - element.clientTop + element.scrollTop}px`);
-      element.style.setProperty("--ui-sliding-selection-width", `${activeRect.width}px`);
-      element.style.setProperty("--ui-sliding-selection-height", `${activeRect.height}px`);
+      const nextX = activeRect.left - containerRect.left - element.clientLeft + element.scrollLeft;
+      const nextY = activeRect.top - containerRect.top - element.clientTop + element.scrollTop;
+      const nextW = activeRect.width;
+      const nextH = activeRect.height;
+      if (nextX !== lastX || nextY !== lastY || nextW !== lastW || nextH !== lastH) {
+        lastX = nextX;
+        lastY = nextY;
+        lastW = nextW;
+        lastH = nextH;
+        element.style.setProperty("--ui-sliding-selection-x", `${nextX}px`);
+        element.style.setProperty("--ui-sliding-selection-y", `${nextY}px`);
+        element.style.setProperty("--ui-sliding-selection-width", `${nextW}px`);
+        element.style.setProperty("--ui-sliding-selection-height", `${nextH}px`);
+      }
       hasPositionRef.current = true;
     };
     const sync = (): void => {
@@ -92,4 +110,4 @@ export function SlidingSelection({ activeKey, as = "div", axis, children, classN
     className: `ui-sliding-selection ui-sliding-selection-${axis}${className ? ` ${className}` : ""}`,
     ref
   }, children);
-}
+});

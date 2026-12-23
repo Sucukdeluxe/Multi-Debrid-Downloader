@@ -1,4 +1,4 @@
-import { Children, Fragment, isValidElement, useId, useRef, type ReactElement, type ReactNode } from "react";
+import { Children, Fragment, isValidElement, memo, useId, useRef, type ReactElement, type ReactNode } from "react";
 import { Icon } from "./Icon";
 
 export interface ContextInfoButtonProps {
@@ -30,7 +30,7 @@ function hasRenderableContent(content: ReactNode): boolean {
   return Children.toArray(content).some(hasRenderableContent);
 }
 
-export function ContextInfoButton({
+export const ContextInfoButton = memo(function ContextInfoButton({
   contextName,
   content,
   open,
@@ -93,4 +93,4 @@ export function ContextInfoButton({
       ) : null}
     </div>
   );
-}
+});

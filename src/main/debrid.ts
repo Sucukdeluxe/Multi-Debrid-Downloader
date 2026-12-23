@@ -695,12 +695,24 @@ export function getRealDebridAccountAttemptTimeoutMs(): number {
 }
 
 const SKIPPED_PROVIDER_LOG_INTERVAL_MS = 60_000;
+const MAX_SKIPPED_PROVIDER_LOG_ENTRIES = 256;
 const skippedProviderLoggedAt = new Map<string, number>();
 
 function logSkippedProvider(key: string, message: string): void {
   const now = Date.now();
   const last = skippedProviderLoggedAt.get(key);
   if (last !== undefined && now - last < SKIPPED_PROVIDER_LOG_INTERVAL_MS) return;
+  if (skippedProviderLoggedAt.size >= MAX_SKIPPED_PROVIDER_LOG_ENTRIES) {
+    for (const [entryKey, timestamp] of skippedProviderLoggedAt) {
+      if (now - timestamp >= SKIPPED_PROVIDER_LOG_INTERVAL_MS) {
+        skippedProviderLoggedAt.delete(entryKey);
+      }
+    }
+    if (skippedProviderLoggedAt.size >= MAX_SKIPPED_PROVIDER_LOG_ENTRIES) {
+      const oldest = skippedProviderLoggedAt.keys().next().value;
+      if (oldest !== undefined) skippedProviderLoggedAt.delete(oldest);
+    }
+  }
   skippedProviderLoggedAt.set(key, now);
   logger.info(message);
 }
@@ -764,6 +776,21 @@ export function pruneRealDebridRuntimeStateForAccounts(activeAccountIds: Set<str
       realDebridInFlight.delete(accountId);
     }
   }
+  for (const accountId of realDebridAccountLastFairUseAt.keys()) {
+    if (!activeAccountIds.has(accountId)) {
+      realDebridAccountLastFairUseAt.delete(accountId);
+    }
+  }
+  for (const accountId of realDebridAccountLastHosterRefusalAt.keys()) {
+    if (!activeAccountIds.has(accountId)) {
+      realDebridAccountLastHosterRefusalAt.delete(accountId);
+    }
+  }
+  for (const accountId of realDebridLockedAccounts) {
+    if (!activeAccountIds.has(accountId)) {
+      realDebridLockedAccounts.delete(accountId);
+    }
+  }
   if (realDebridStickyAccountId && !activeAccountIds.has(realDebridStickyAccountId)) {
     realDebridStickyAccountId = "";
     realDebridStickyCount = 0;
@@ -790,6 +817,16 @@ export function pruneExpiredRealDebridRuntimeState(now = Date.now()): number {
     if (detail.until <= now) {
       realDebridAccountCooldowns.delete(accountId);
       removed += 1;
+    }
+  }
+  for (const [accountId, timestamp] of realDebridAccountLastFairUseAt) {
+    if (now - timestamp >= REAL_DEBRID_ACCOUNT_FAIR_USE_DEPRIORITY_MS * 10) {
+      realDebridAccountLastFairUseAt.delete(accountId);
+    }
+  }
+  for (const [accountId, timestamp] of realDebridAccountLastHosterRefusalAt) {
+    if (now - timestamp >= REAL_DEBRID_HOSTER_REFUSAL_DEPRIORITY_MS * 2) {
+      realDebridAccountLastHosterRefusalAt.delete(accountId);
     }
   }
   return removed;

@@ -10,6 +10,13 @@ const provenanceQueues = new Map<string, Promise<unknown>>();
 const provenanceFileName = ".rd_verified_extraction.json";
 type OutputIdentity = { size: number; mtimeMs: number; ctimeMs: number; ino: number };
 type OutputRegistry = Record<string, OutputIdentity>;
+interface CachedRegistry {
+  mtimeMs: number;
+  size: number;
+  files: OutputRegistry;
+}
+const registryCache = new Map<string, CachedRegistry>();
+const MAX_REGISTRY_CACHE_ENTRIES = 64;
 
 export function isExtractionStagingDirectoryName(name: string): boolean {
   return /^\.mdd-extract-[a-f0-9]{12}-[a-z0-9]+$/i.test(name);
@@ -33,11 +40,48 @@ async function outputIdentity(filePath: string): Promise<OutputIdentity> {
   return { size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, ino: stat.ino };
 }
 
-async function readRegistry(root: string): Promise<OutputRegistry> {
+function setRegistryCacheEntry(key: string, entry: CachedRegistry): void {
+  registryCache.delete(key);
+  registryCache.set(key, entry);
+  if (registryCache.size > MAX_REGISTRY_CACHE_ENTRIES) {
+    const oldest = registryCache.keys().next().value;
+    if (oldest !== undefined) registryCache.delete(oldest);
+  }
+}
+
+async function readRegistry(root: string, useCache = false): Promise<OutputRegistry> {
+  const filePath = path.join(root, provenanceFileName);
+  const cacheKey = normalizedPath(root);
+  if (useCache) {
+    const cached = registryCache.get(cacheKey);
+    if (cached) {
+      try {
+        const stat = await fs.stat(filePath);
+        if (stat.mtimeMs === cached.mtimeMs && stat.size === cached.size) {
+          return cached.files;
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          registryCache.delete(cacheKey);
+          return Object.create(null);
+        }
+      }
+      registryCache.delete(cacheKey);
+    }
+  }
   try {
-    const value = JSON.parse(await fs.readFile(path.join(root, provenanceFileName), "utf8"));
+    const rawText = await fs.readFile(filePath, "utf8");
+    const value = JSON.parse(rawText);
     if (value?.version === 1 && value.files && typeof value.files === "object" && !Array.isArray(value.files)) {
-      return Object.assign(Object.create(null), value.files);
+      const files: OutputRegistry = Object.assign(Object.create(null), value.files);
+      if (useCache) {
+        try {
+          const stat = await fs.stat(filePath);
+          setRegistryCacheEntry(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, files });
+        } catch {
+        }
+      }
+      return files;
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -54,6 +98,7 @@ async function updateRegistry(root: string, update: (files: OutputRegistry) => P
     const shouldWrite = await update(files);
     const target = path.join(resolvedRoot, provenanceFileName);
     if (Object.keys(files).length === 0) {
+      registryCache.delete(key);
       await rmWithRetry(target, { force: true });
       return;
     }
@@ -64,6 +109,12 @@ async function updateRegistry(root: string, update: (files: OutputRegistry) => P
     try {
       await fs.writeFile(temporary, JSON.stringify({ version: 1, files }), { flag: "wx" });
       await fs.rename(temporary, target);
+      try {
+        const stat = await fs.stat(target);
+        setRegistryCacheEntry(key, { mtimeMs: stat.mtimeMs, size: stat.size, files });
+      } catch {
+        registryCache.delete(key);
+      }
     } finally {
       await rmWithRetry(temporary, { force: true }).catch(() => {});
     }
@@ -80,7 +131,7 @@ export async function isVerifiedExtractionOutput(root: string, filePath: string)
   try {
     const key = outputKey(root, filePath);
     const resolvedRoot = await fs.realpath(root);
-    const files = await readRegistry(resolvedRoot);
+    const files = await readRegistry(resolvedRoot, true);
     const actual = await outputIdentity(filePath);
     const expected = files[key];
     if (expected) {
@@ -121,11 +172,20 @@ export async function recordVerifiedExtractionOutput(root: string, filePath: str
 }
 
 export async function recordVerifiedExtractionOutputs(root: string, filePaths: Iterable<string>): Promise<void> {
+  const pathList = Array.isArray(filePaths) ? filePaths : Array.from(filePaths);
+  if (pathList.length === 0) return;
   const entries: Array<[string, OutputIdentity]> = [];
-  for (const filePath of filePaths) {
-    entries.push([outputKey(root, filePath), await outputIdentity(filePath)]);
+  const batchSize = 8;
+  for (let i = 0; i < pathList.length; i += batchSize) {
+    const slice = pathList.slice(i, i + batchSize);
+    const batch = await Promise.all(slice.map(async (filePath): Promise<[string, OutputIdentity]> => [
+      outputKey(root, filePath),
+      await outputIdentity(filePath)
+    ]));
+    for (const entry of batch) {
+      entries.push(entry);
+    }
   }
-  if (entries.length === 0) return;
   await updateRegistry(root, async files => {
     for (const [key, identity] of entries) {
       files[key] = identity;
@@ -270,11 +330,17 @@ async function listStagedFiles(root: string, relativeDir = ""): Promise<string[]
   return result;
 }
 
-async function prepareParent(root: string, relativePath: string): Promise<void> {
+async function prepareParent(root: string, relativePath: string, preparedDirs?: Set<string>): Promise<void> {
+  const dirName = path.dirname(relativePath);
+  if (dirName === ".") return;
+  if (preparedDirs?.has(dirName)) return;
   let parent = root;
-  for (const part of path.dirname(relativePath).split(path.sep)) {
+  let relAcc = "";
+  for (const part of dirName.split(path.sep)) {
     if (part === ".") continue;
+    relAcc = relAcc ? path.join(relAcc, part) : part;
     parent = path.join(parent, part);
+    if (preparedDirs?.has(relAcc)) continue;
     const stat = await statIfExists(parent);
     if (stat) {
       if (!stat.isDirectory() || stat.isSymbolicLink()) {
@@ -283,6 +349,7 @@ async function prepareParent(root: string, relativePath: string): Promise<void> 
     } else {
       await fs.mkdir(parent);
     }
+    preparedDirs?.add(relAcc);
   }
 }
 
@@ -296,10 +363,11 @@ async function publishFiles(
   checkAbort(signal);
   await fs.mkdir(targetDir, { recursive: true });
   const targetRoot = await fs.realpath(targetDir);
+  const preparedDirs = new Set<string>();
   const publishedPaths: string[] = [];
   for (const relativePath of files) {
     checkAbort(signal);
-    await prepareParent(targetRoot, relativePath);
+    await prepareParent(targetRoot, relativePath, preparedDirs);
     const sourcePath = path.join(stagingDir, relativePath);
     let destinationPath = path.join(targetRoot, relativePath);
     const existing = await statIfExists(destinationPath);

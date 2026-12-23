@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactElement } from "react";
+import { memo, useMemo, useState, type ReactElement } from "react";
 import { formatSpeed } from "../../../shared/speed-format";
 import type { StatisticsChartBucket, StatisticsChartModel, StatisticsProviderRow } from "./statistics-model";
 
@@ -61,7 +61,7 @@ function shouldRenderXAxisLabel(index: number, count: number): boolean {
   return index === 0 || index === count - 1 || index % 5 === 0;
 }
 
-export function StatisticsVolumeChart({
+export const StatisticsVolumeChart = memo(function StatisticsVolumeChart({
   chart,
   accounts,
   highlightedAccountId,
@@ -82,6 +82,19 @@ export function StatisticsVolumeChart({
       }))
     };
   }, [chart.maxBucketBytes]);
+
+  const preparedBuckets = useMemo(() => chart.buckets.map((bucket) => ({
+    bucket,
+    totalPct: ceilingBytes > 0 && bucket.totalBytes > 0
+      ? Math.max(1.5, Math.min(100, (bucket.totalBytes / ceilingBytes) * 100))
+      : 0,
+    orderedSegments: [...bucket.segments].reverse().map((segment) => ({
+      segment,
+      segWeight: bucket.totalBytes > 0
+        ? Math.max(1, Math.round((segment.bytes / bucket.totalBytes) * 1000))
+        : 1
+    }))
+  })), [ceilingBytes, chart.buckets]);
 
   const count = chart.buckets.length;
   const hoveredBucket: StatisticsChartBucket | null = hoveredIndex !== null && hoveredIndex >= 0 && hoveredIndex < count
@@ -122,12 +135,8 @@ export function StatisticsVolumeChart({
             </div>
 
             <div className="statistics-volume-columns">
-              {chart.buckets.map((bucket, index) => {
+              {preparedBuckets.map(({ bucket, totalPct, orderedSegments }, index) => {
                 const isHovered = hoveredIndex === index;
-                const totalPct = ceilingBytes > 0 && bucket.totalBytes > 0
-                  ? Math.max(1.5, Math.min(100, (bucket.totalBytes / ceilingBytes) * 100))
-                  : 0;
-                const orderedSegments = [...bucket.segments].reverse();
 
                 return (
                   <div
@@ -139,10 +148,7 @@ export function StatisticsVolumeChart({
                       className="statistics-volume-stack"
                       style={{ height: `${totalPct}%`, maxWidth: `${barMaxWidth}px` }}
                     >
-                      {orderedSegments.length > 0 ? orderedSegments.map((segment) => {
-                        const segWeight = bucket.totalBytes > 0
-                          ? Math.max(1, Math.round((segment.bytes / bucket.totalBytes) * 1000))
-                          : 1;
+                      {orderedSegments.length > 0 ? orderedSegments.map(({ segment, segWeight }) => {
                         const dimmed = activeAccountId !== null && segment.accountId !== activeAccountId;
                         return (
                           <div
@@ -253,4 +259,4 @@ export function StatisticsVolumeChart({
       )}
     </div>
   );
-}
+});

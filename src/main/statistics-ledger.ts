@@ -40,11 +40,14 @@ const retainedHourCount = 48;
 const maximumAccountIdLength = 128;
 const maximumAccountLabelLength = 96;
 const maximumMemoEntries = 512;
+const ACCOUNT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+const DAY_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const labelCollator = new Intl.Collator("de-DE", { sensitivity: "base" });
 const validAccountIdCache = new Map<string, string | null>();
 const safeAccountLabelCache = new Map<string, string>();
-let cachedDayKeyMinute = Number.NaN;
-let cachedDayKeyValue = "";
+let cachedLocalDayStart = Number.NaN;
+let cachedLocalDayEnd = Number.NaN;
+let cachedLocalDayKey = "";
 
 const providerLabels: Record<DebridProvider, string> = {
   realdebrid: "Real-Debrid",
@@ -91,18 +94,29 @@ function minimumRetainedHour(now: number): number {
   return hourStart(now) - ((retainedHourCount - 1) * hourMs);
 }
 
+function ensureLocalDayBounds(epochMs: number): void {
+  if (epochMs >= cachedLocalDayStart && epochMs < cachedLocalDayEnd) {
+    return;
+  }
+  const startDate = new Date(epochMs);
+  startDate.setHours(0, 0, 0, 0);
+  const startMs = startDate.getTime();
+  const endDate = new Date(startMs);
+  endDate.setHours(24, 0, 0, 0);
+  cachedLocalDayStart = startMs;
+  cachedLocalDayEnd = endDate.getTime();
+  const year = startDate.getFullYear();
+  const month = String(startDate.getMonth() + 1).padStart(2, "0");
+  const day = String(startDate.getDate()).padStart(2, "0");
+  cachedLocalDayKey = `${year}-${month}-${day}`;
+}
+
 function dayKeyForEpoch(epochMs: number): string {
   if (!Number.isFinite(epochMs)) {
     return getProviderUsageDayKey(epochMs);
   }
-  const minute = Math.floor(epochMs / minuteMs);
-  if (minute === cachedDayKeyMinute) {
-    return cachedDayKeyValue;
-  }
-  const key = getProviderUsageDayKey(epochMs);
-  cachedDayKeyMinute = minute;
-  cachedDayKeyValue = key;
-  return key;
+  ensureLocalDayBounds(epochMs);
+  return cachedLocalDayKey;
 }
 
 function setBoundedMemoEntry<V>(cache: Map<string, V>, key: string, value: V): void {
@@ -125,7 +139,7 @@ function validAccountId(value: unknown): string | null {
       const id = value.trim();
       const validated = id.length > 0
         && id.length <= maximumAccountIdLength
-        && /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(id)
+        && ACCOUNT_ID_RE.test(id)
         ? id
         : null;
       setBoundedMemoEntry(validAccountIdCache, value, validated);
@@ -134,14 +148,14 @@ function validAccountId(value: unknown): string | null {
     const id = value.trim();
     return id.length > 0
       && id.length <= maximumAccountIdLength
-      && /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(id)
+      && ACCOUNT_ID_RE.test(id)
       ? id
       : null;
   }
   const id = String(value || "").trim();
   return id.length > 0
     && id.length <= maximumAccountIdLength
-    && /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(id)
+    && ACCOUNT_ID_RE.test(id)
     ? id
     : null;
 }
@@ -187,23 +201,37 @@ function fallbackAccountId(provider: DebridProvider): string {
   return `provider:${provider}`;
 }
 
-function normalizeMinuteAccounts(value: unknown): Record<string, StatisticsAccountMinuteUsage> {
+function normalizeMinuteAccounts(value: unknown): { accounts: Record<string, StatisticsAccountMinuteUsage>; downloadedBytes: number; count: number } {
   const accounts: Record<string, StatisticsAccountMinuteUsage> = {};
-  for (const [rawId, rawUsage] of Object.entries(asRecord(value) ?? {})) {
+  const record = asRecord(value);
+  let downloadedBytes = 0;
+  let count = 0;
+  if (!record) {
+    return { accounts, downloadedBytes, count };
+  }
+  for (const rawId in record) {
     const id = validAccountId(rawId);
-    const usage = asRecord(rawUsage);
-    const provider = String(usage?.provider || "") as DebridProvider;
-    const bytes = finiteNonNegative(usage?.bytes);
-    if (!id || !providers.has(provider) || bytes <= 0) {
+    const usage = asRecord(record[rawId]);
+    if (!id || !usage) {
+      continue;
+    }
+    const provider = (typeof usage.provider === "string" ? usage.provider : String(usage.provider || "")) as DebridProvider;
+    const rawBytes = usage.bytes;
+    const bytes = typeof rawBytes === "number"
+      ? (Number.isFinite(rawBytes) && rawBytes > 0 ? Math.floor(rawBytes) : 0)
+      : finiteNonNegative(rawBytes);
+    if (!providers.has(provider) || bytes <= 0) {
       continue;
     }
     accounts[id] = {
       provider,
-      label: safeAccountLabel(usage?.label, provider),
+      label: safeAccountLabel(usage.label, provider),
       bytes
     };
+    downloadedBytes += bytes;
+    count += 1;
   }
-  return accounts;
+  return { accounts, downloadedBytes, count };
 }
 
 function minimumRetainedMinute(now: number): number {
@@ -211,21 +239,55 @@ function minimumRetainedMinute(now: number): number {
 }
 
 function normalizeMinutes(value: unknown, now: number): StatisticsMinuteBucket[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    return [];
+  }
   const currentMinute = minuteStart(now);
   const minimumMinute = minimumRetainedMinute(now);
-  const buckets = new Map<number, StatisticsMinuteBucket>();
-  for (const rawValue of Array.isArray(value) ? value : []) {
-    const record = asRecord(rawValue);
-    const minute = minuteStart(Number(record?.minute));
-    if (!record || minute < minimumMinute || minute > currentMinute) {
+  const ordered: StatisticsMinuteBucket[] = [];
+  let buckets: Map<number, StatisticsMinuteBucket> | null = null;
+  let lastMinute = -1;
+  for (let i = 0; i < value.length; i += 1) {
+    const record = asRecord(value[i]);
+    if (!record) {
       continue;
     }
-    const accounts = normalizeMinuteAccounts(record.accounts);
-    if (Object.keys(accounts).length === 0) {
+    const minute = minuteStart(Number(record.minute));
+    if (minute < minimumMinute || minute > currentMinute) {
       continue;
     }
-    const target = buckets.get(minute) ?? { minute, downloadedBytes: 0, accounts: {} };
-    for (const [id, usage] of Object.entries(accounts)) {
+    const normalizedAccounts = normalizeMinuteAccounts(record.accounts);
+    if (normalizedAccounts.count === 0) {
+      continue;
+    }
+    if (buckets === null && minute > lastMinute) {
+      ordered.push({
+        minute,
+        downloadedBytes: normalizedAccounts.downloadedBytes,
+        accounts: normalizedAccounts.accounts
+      });
+      lastMinute = minute;
+      continue;
+    }
+    if (buckets === null) {
+      buckets = new Map<number, StatisticsMinuteBucket>();
+      for (let j = 0; j < ordered.length; j += 1) {
+        buckets.set(ordered[j].minute, ordered[j]);
+      }
+      ordered.length = 0;
+    }
+    let target = buckets.get(minute);
+    if (!target) {
+      buckets.set(minute, {
+        minute,
+        downloadedBytes: normalizedAccounts.downloadedBytes,
+        accounts: normalizedAccounts.accounts
+      });
+      continue;
+    }
+    for (const id in normalizedAccounts.accounts) {
+      if (!Object.prototype.hasOwnProperty.call(normalizedAccounts.accounts, id)) continue;
+      const usage = normalizedAccounts.accounts[id];
       const existing = target.accounts[id];
       if (existing && existing.provider === usage.provider) {
         existing.bytes += usage.bytes;
@@ -234,19 +296,33 @@ function normalizeMinutes(value: unknown, now: number): StatisticsMinuteBucket[]
         target.accounts[id] = { ...usage };
       }
     }
-    target.downloadedBytes = Object.values(target.accounts).reduce((total, usage) => total + usage.bytes, 0);
-    buckets.set(minute, target);
+    let totalBytes = 0;
+    for (const id in target.accounts) {
+      if (!Object.prototype.hasOwnProperty.call(target.accounts, id)) continue;
+      totalBytes += target.accounts[id].bytes;
+    }
+    target.downloadedBytes = totalBytes;
+  }
+  if (buckets === null) {
+    return ordered.length > retainedMinuteCount ? ordered.slice(-retainedMinuteCount) : ordered;
   }
   return [...buckets.values()]
     .sort((left, right) => left.minute - right.minute)
     .slice(-retainedMinuteCount);
 }
 
-function normalizeAccountBuckets(value: unknown): Record<string, StatisticsAccountBucket> {
+function normalizeAccountBuckets(value: unknown): { accounts: Record<string, StatisticsAccountBucket>; count: number; totalBytes: number } {
   const accounts: Record<string, StatisticsAccountBucket> = {};
-  for (const [rawId, rawUsage] of Object.entries(asRecord(value) ?? {})) {
+  const record = asRecord(value);
+  let count = 0;
+  let totalBytes = 0;
+  if (!record) {
+    return { accounts, count, totalBytes };
+  }
+  for (const rawId in record) {
+    if (!Object.prototype.hasOwnProperty.call(record, rawId)) continue;
     const id = validAccountId(rawId);
-    const usage = asRecord(rawUsage);
+    const usage = asRecord(record[rawId]);
     const provider = String(usage?.provider || "") as DebridProvider;
     const bytes = finiteNonNegative(usage?.bytes);
     const completed = finiteNonNegative(usage?.completed);
@@ -261,32 +337,39 @@ function normalizeAccountBuckets(value: unknown): Record<string, StatisticsAccou
       completed,
       failed
     };
+    count += 1;
+    totalBytes += bytes;
   }
-  return accounts;
+  return { accounts, count, totalBytes };
 }
 
 function normalizeHours(
   value: unknown,
   minutes: readonly StatisticsMinuteBucket[],
-  now: number
+  now: number,
+  minuteSumsOverride?: Map<number, Record<string, StatisticsAccountMinuteUsage>>
 ): StatisticsHourBucket[] {
   const currentHour = hourStart(now);
   const minimumHour = minimumRetainedHour(now);
   const buckets = new Map<number, StatisticsHourBucket>();
-  for (const rawValue of Array.isArray(value) ? value : []) {
-    const record = asRecord(rawValue);
-    const hour = hourStart(Number(record?.hour));
-    if (!record || hour < minimumHour || hour > currentHour) {
+  const rawHours = Array.isArray(value) ? value : [];
+  for (let i = 0; i < rawHours.length; i += 1) {
+    const record = asRecord(rawHours[i]);
+    if (!record) {
       continue;
     }
-    const accounts = normalizeAccountBuckets(record.accounts);
+    const hour = hourStart(Number(record.hour));
+    if (hour < minimumHour || hour > currentHour) {
+      continue;
+    }
+    const normalizedAccounts = normalizeAccountBuckets(record.accounts);
     const downloadedBytes = finiteNonNegative(record.downloadedBytes);
     const measuredBytes = finiteNonNegative(record.measuredBytes);
     const completedFiles = finiteNonNegative(record.completedFiles);
     const failedFiles = finiteNonNegative(record.failedFiles);
     const activeDownloadMs = finiteNonNegative(record.activeDownloadMs);
     if (
-      Object.keys(accounts).length === 0
+      normalizedAccounts.count === 0
       && downloadedBytes <= 0
       && completedFiles <= 0
       && failedFiles <= 0
@@ -294,54 +377,69 @@ function normalizeHours(
     ) {
       continue;
     }
-    const target = buckets.get(hour) ?? {
-      hour,
-      downloadedBytes: 0,
-      measuredBytes: 0,
-      completedFiles: 0,
-      failedFiles: 0,
-      activeDownloadMs: 0,
-      accounts: {}
-    };
-    target.downloadedBytes += downloadedBytes;
-    target.measuredBytes += measuredBytes;
-    target.completedFiles += completedFiles;
-    target.failedFiles += failedFiles;
-    target.activeDownloadMs += activeDownloadMs;
-    for (const [id, usage] of Object.entries(accounts)) {
-      const existing = target.accounts[id];
+    const existingBucket = buckets.get(hour);
+    if (!existingBucket) {
+      buckets.set(hour, {
+        hour,
+        downloadedBytes: Math.max(downloadedBytes, normalizedAccounts.totalBytes),
+        measuredBytes,
+        completedFiles,
+        failedFiles,
+        activeDownloadMs,
+        accounts: normalizedAccounts.accounts
+      });
+      continue;
+    }
+    existingBucket.downloadedBytes += downloadedBytes;
+    existingBucket.measuredBytes += measuredBytes;
+    existingBucket.completedFiles += completedFiles;
+    existingBucket.failedFiles += failedFiles;
+    existingBucket.activeDownloadMs += activeDownloadMs;
+    for (const id in normalizedAccounts.accounts) {
+      if (!Object.prototype.hasOwnProperty.call(normalizedAccounts.accounts, id)) continue;
+      const usage = normalizedAccounts.accounts[id];
+      const existing = existingBucket.accounts[id];
       if (existing && existing.provider === usage.provider) {
         existing.bytes += usage.bytes;
         existing.completed += usage.completed;
         existing.failed += usage.failed;
         existing.label = usage.label;
       } else {
-        target.accounts[id] = { ...usage };
+        existingBucket.accounts[id] = { ...usage };
       }
     }
-    const accountsBytes = Object.values(target.accounts).reduce((sum, entry) => sum + entry.bytes, 0);
-    target.downloadedBytes = Math.max(target.downloadedBytes, accountsBytes);
-    buckets.set(hour, target);
+    let accountsBytes = 0;
+    for (const id in existingBucket.accounts) {
+      if (!Object.prototype.hasOwnProperty.call(existingBucket.accounts, id)) continue;
+      accountsBytes += existingBucket.accounts[id].bytes;
+    }
+    existingBucket.downloadedBytes = Math.max(existingBucket.downloadedBytes, accountsBytes);
   }
 
-  const minuteSumsByHour = new Map<number, Record<string, StatisticsAccountMinuteUsage>>();
-  for (const minuteBucket of minutes) {
-    const hour = hourStart(minuteBucket.minute);
-    if (hour < minimumHour || hour > currentHour) {
-      continue;
-    }
-    let hourMap = minuteSumsByHour.get(hour);
-    if (!hourMap) {
-      hourMap = {};
-      minuteSumsByHour.set(hour, hourMap);
-    }
-    for (const [id, usage] of Object.entries(minuteBucket.accounts)) {
-      const existing = hourMap[id];
-      if (existing && existing.provider === usage.provider) {
-        existing.bytes += usage.bytes;
-        existing.label = usage.label;
-      } else {
-        hourMap[id] = { ...usage };
+  let minuteSumsByHour = minuteSumsOverride;
+  if (!minuteSumsByHour) {
+    minuteSumsByHour = new Map<number, Record<string, StatisticsAccountMinuteUsage>>();
+    for (let i = 0; i < minutes.length; i += 1) {
+      const minuteBucket = minutes[i];
+      const hour = hourStart(minuteBucket.minute);
+      if (hour < minimumHour || hour > currentHour) {
+        continue;
+      }
+      let hourMap = minuteSumsByHour.get(hour);
+      if (!hourMap) {
+        hourMap = {};
+        minuteSumsByHour.set(hour, hourMap);
+      }
+      for (const id in minuteBucket.accounts) {
+        if (!Object.prototype.hasOwnProperty.call(minuteBucket.accounts, id)) continue;
+        const usage = minuteBucket.accounts[id];
+        const existing = hourMap[id];
+        if (existing && existing.provider === usage.provider) {
+          existing.bytes += usage.bytes;
+          existing.label = usage.label;
+        } else {
+          hourMap[id] = { provider: usage.provider, label: usage.label, bytes: usage.bytes };
+        }
       }
     }
   }
@@ -356,10 +454,14 @@ function normalizeHours(
       activeDownloadMs: 0,
       accounts: {}
     };
-    for (const [id, usage] of Object.entries(minuteAccounts)) {
+    for (const id in minuteAccounts) {
+      if (!Object.prototype.hasOwnProperty.call(minuteAccounts, id)) continue;
+      const usage = minuteAccounts[id];
       const existing = target.accounts[id];
       if (existing && existing.provider === usage.provider) {
-        existing.bytes = Math.max(existing.bytes, usage.bytes);
+        if (usage.bytes > existing.bytes) {
+          existing.bytes = usage.bytes;
+        }
         existing.label = usage.label;
       } else {
         target.accounts[id] = {
@@ -371,7 +473,11 @@ function normalizeHours(
         };
       }
     }
-    const accountsBytes = Object.values(target.accounts).reduce((sum, entry) => sum + entry.bytes, 0);
+    let accountsBytes = 0;
+    for (const id in target.accounts) {
+      if (!Object.prototype.hasOwnProperty.call(target.accounts, id)) continue;
+      accountsBytes += target.accounts[id].bytes;
+    }
     target.downloadedBytes = Math.max(target.downloadedBytes, accountsBytes);
     buckets.set(hour, target);
   }
@@ -423,14 +529,17 @@ function normalizeProviderSeedBaseline(value: unknown): Partial<Record<DebridPro
 function normalizeDay(value: unknown): StatisticsDayBucket | null {
   const record = asRecord(value);
   const day = String(record?.day || "");
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+  if (!DAY_KEY_RE.test(day)) {
     return null;
   }
   const rawProviders = asRecord(record?.providers);
   const normalizedProviders: Partial<Record<DebridProvider, StatisticsProviderBucket>> = {};
-  for (const [provider, bucket] of Object.entries(rawProviders ?? {})) {
-    if (providers.has(provider as DebridProvider)) {
-      normalizedProviders[provider as DebridProvider] = normalizeProviderBucket(bucket);
+  if (rawProviders) {
+    for (const provider in rawProviders) {
+      if (!Object.prototype.hasOwnProperty.call(rawProviders, provider)) continue;
+      if (providers.has(provider as DebridProvider)) {
+        normalizedProviders[provider as DebridProvider] = normalizeProviderBucket(rawProviders[provider]);
+      }
     }
   }
   const normalizedAccounts = normalizeAccountBuckets(record?.accounts);
@@ -442,7 +551,7 @@ function normalizeDay(value: unknown): StatisticsDayBucket | null {
     failedFiles: finiteNonNegative(record?.failedFiles),
     activeDownloadMs: finiteNonNegative(record?.activeDownloadMs),
     providers: normalizedProviders,
-    ...(Object.keys(normalizedAccounts).length > 0 ? { accounts: normalizedAccounts } : {})
+    ...(normalizedAccounts.count > 0 ? { accounts: normalizedAccounts.accounts } : {})
   };
 }
 
@@ -454,59 +563,187 @@ export function createStatisticsLedger(now = Date.now()): StatisticsLedger {
   return { version: 2, startedAt: now, minuteTrackingStartedAt: now, days: [], minutes: [] };
 }
 
-export function normalizeStatisticsLedger(value: unknown, now = Date.now()): StatisticsLedger {
+function normalizeStatisticsLedgerInternal(value: unknown, now: number, includeMinutes: boolean): StatisticsLedger {
   const record = asRecord(value);
   if (!record) {
     return createStatisticsLedger(now);
   }
   const byDay = new Map<string, StatisticsDayBucket>();
-  for (const value of Array.isArray(record.days) ? record.days : []) {
-    const day = normalizeDay(value);
+  const rawDays = Array.isArray(record.days) ? record.days : [];
+  for (let i = 0; i < rawDays.length; i += 1) {
+    const day = normalizeDay(rawDays[i]);
     if (day) {
       byDay.set(day.day, day);
     }
   }
-  const normalizedMinutes = normalizeMinutes(record.minutes, now);
-  const normalizedHours = normalizeHours(record.hours, normalizedMinutes, now);
-  for (const minuteBucket of normalizedMinutes) {
-    const dayKey = getProviderUsageDayKey(minuteBucket.minute);
-    const day = byDay.get(dayKey);
-    if (!day || (day.accounts && Object.keys(day.accounts).length > 0)) {
-      continue;
+  const daysNeedingBackfill = new Map<string, StatisticsDayBucket>();
+  for (const [dayKey, day] of byDay.entries()) {
+    if (!day.accounts) {
+      daysNeedingBackfill.set(dayKey, day);
     }
-    let backfilled = byDay.get(dayKey);
-    if (!backfilled) continue;
-    const accounts: Record<string, StatisticsAccountBucket> = {};
-    for (const candidate of normalizedMinutes) {
-      if (getProviderUsageDayKey(candidate.minute) !== dayKey) continue;
-      for (const [id, usage] of Object.entries(candidate.accounts)) {
-        const existing = accounts[id];
-        if (existing && existing.provider === usage.provider) {
-          existing.bytes += usage.bytes;
-          existing.label = usage.label;
-        } else {
-          accounts[id] = {
-            provider: usage.provider,
-            label: usage.label,
-            bytes: usage.bytes,
-            completed: 0,
-            failed: 0
-          };
+  }
+
+  let normalizedMinutes: StatisticsMinuteBucket[] = [];
+  let normalizedHours: StatisticsHourBucket[];
+
+  if (includeMinutes) {
+    normalizedMinutes = normalizeMinutes(record.minutes, now);
+    normalizedHours = normalizeHours(record.hours, normalizedMinutes, now);
+    if (daysNeedingBackfill.size > 0 && normalizedMinutes.length > 0) {
+      const backfilledByDay = new Map<string, Record<string, StatisticsAccountBucket>>();
+      for (let i = 0; i < normalizedMinutes.length; i += 1) {
+        const minuteBucket = normalizedMinutes[i];
+        const dayKey = dayKeyForEpoch(minuteBucket.minute);
+        if (!daysNeedingBackfill.has(dayKey)) {
+          continue;
+        }
+        let accounts = backfilledByDay.get(dayKey);
+        if (!accounts) {
+          accounts = {};
+          backfilledByDay.set(dayKey, accounts);
+        }
+        for (const id in minuteBucket.accounts) {
+          if (!Object.prototype.hasOwnProperty.call(minuteBucket.accounts, id)) continue;
+          const usage = minuteBucket.accounts[id];
+          const existing = accounts[id];
+          if (existing && existing.provider === usage.provider) {
+            existing.bytes += usage.bytes;
+            existing.label = usage.label;
+          } else {
+            accounts[id] = {
+              provider: usage.provider,
+              label: usage.label,
+              bytes: usage.bytes,
+              completed: 0,
+              failed: 0
+            };
+          }
+        }
+      }
+      for (const [dayKey, accounts] of backfilledByDay.entries()) {
+        const day = daysNeedingBackfill.get(dayKey);
+        if (day) {
+          day.accounts = accounts;
         }
       }
     }
-    if (Object.keys(accounts).length > 0) {
-      backfilled.accounts = accounts;
+  } else {
+    const rawMinutes = Array.isArray(record.minutes) ? record.minutes : [];
+    const currentMinute = minuteStart(now);
+    const minimumMinute = minimumRetainedMinute(now);
+    const currentHour = hourStart(now);
+    const minimumHour = minimumRetainedHour(now);
+    const minuteSumsByHour = new Map<number, Record<string, StatisticsAccountMinuteUsage>>();
+    const needDayBackfill = daysNeedingBackfill.size > 0;
+    const backfilledByDay = needDayBackfill ? new Map<string, Record<string, StatisticsAccountBucket>>() : null;
+    let cachedHour = -1;
+    let cachedHourMap: Record<string, StatisticsAccountMinuteUsage> | undefined;
+    let cachedHourRawLabels: Record<string, unknown> | undefined;
+    for (let i = 0; i < rawMinutes.length; i += 1) {
+      const entry = asRecord(rawMinutes[i]);
+      if (!entry) continue;
+      const rawMin = entry.minute;
+      const minute = typeof rawMin === "number" && Number.isFinite(rawMin) && rawMin >= 0
+        ? Math.floor(rawMin / minuteMs) * minuteMs
+        : minuteStart(Number(rawMin));
+      if (minute < minimumMinute || minute > currentMinute) continue;
+      const rawAccounts = asRecord(entry.accounts);
+      if (!rawAccounts) continue;
+      const hour = Math.floor(minute / hourMs) * hourMs;
+      const inHourWindow = hour >= minimumHour && hour <= currentHour;
+      let dayKey = "";
+      let dayAccounts: Record<string, StatisticsAccountBucket> | undefined;
+      if (needDayBackfill) {
+        dayKey = dayKeyForEpoch(minute);
+        if (daysNeedingBackfill.has(dayKey)) {
+          dayAccounts = backfilledByDay!.get(dayKey);
+        } else {
+          dayKey = "";
+        }
+      }
+      if (!inHourWindow && !dayKey) continue;
+      let hourMap: Record<string, StatisticsAccountMinuteUsage> | undefined;
+      let hourRawLabels: Record<string, unknown> | undefined;
+      if (inHourWindow) {
+        if (hour === cachedHour) {
+          hourMap = cachedHourMap;
+          hourRawLabels = cachedHourRawLabels;
+        } else {
+          hourMap = minuteSumsByHour.get(hour);
+          cachedHour = hour;
+          cachedHourMap = hourMap;
+          cachedHourRawLabels = undefined;
+          hourRawLabels = undefined;
+        }
+      }
+      for (const rawId in rawAccounts) {
+        const id = validAccountId(rawId);
+        const usage = asRecord(rawAccounts[rawId]);
+        if (!id || !usage) continue;
+        const provider = (typeof usage.provider === "string" ? usage.provider : String(usage.provider || "")) as DebridProvider;
+        const rawBytes = usage.bytes;
+        const bytes = typeof rawBytes === "number"
+          ? (Number.isFinite(rawBytes) && rawBytes > 0 ? Math.floor(rawBytes) : 0)
+          : finiteNonNegative(rawBytes);
+        if (!providers.has(provider) || bytes <= 0) continue;
+        const rawLabel = usage.label;
+        if (inHourWindow) {
+          if (!hourMap) {
+            hourMap = {};
+            minuteSumsByHour.set(hour, hourMap);
+            cachedHourMap = hourMap;
+          }
+          if (!hourRawLabels) {
+            hourRawLabels = {};
+            cachedHourRawLabels = hourRawLabels;
+          }
+          const existing = hourMap[id];
+          if (existing && existing.provider === provider) {
+            existing.bytes += bytes;
+            if (hourRawLabels[id] !== rawLabel) {
+              existing.label = safeAccountLabel(rawLabel, provider);
+              hourRawLabels[id] = rawLabel;
+            }
+          } else {
+            hourMap[id] = { provider, label: safeAccountLabel(rawLabel, provider), bytes };
+            hourRawLabels[id] = rawLabel;
+          }
+        }
+        if (dayKey) {
+          const label = inHourWindow && hourMap ? hourMap[id].label : safeAccountLabel(rawLabel, provider);
+          if (!dayAccounts) {
+            dayAccounts = {};
+            backfilledByDay!.set(dayKey, dayAccounts);
+          }
+          const existingDay = dayAccounts[id];
+          if (existingDay && existingDay.provider === provider) {
+            existingDay.bytes += bytes;
+            existingDay.label = label;
+          } else {
+            dayAccounts[id] = { provider, label, bytes, completed: 0, failed: 0 };
+          }
+        }
+      }
     }
+    if (backfilledByDay) {
+      for (const [dayKey, accounts] of backfilledByDay.entries()) {
+        const day = daysNeedingBackfill.get(dayKey);
+        if (day) {
+          day.accounts = accounts;
+        }
+      }
+    }
+    normalizedHours = normalizeHours(record.hours, [], now, minuteSumsByHour);
   }
-  const providerSeedSuppressedDay = /^\d{4}-\d{2}-\d{2}$/.test(String(record.providerSeedSuppressedDay || ""))
+
+  const providerSeedSuppressedDay = DAY_KEY_RE.test(String(record.providerSeedSuppressedDay || ""))
     ? String(record.providerSeedSuppressedDay)
     : undefined;
   const providerBytesOnlyDays = [...new Set(
     (Array.isArray(record.providerBytesOnlyDays) ? record.providerBytesOnlyDays : [])
       .map((day) => String(day || ""))
       .filter((day) => {
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+        if (!DAY_KEY_RE.test(day)) return false;
         const entry = byDay.get(day);
         return Boolean(entry && isPureBytesOnlyDay(entry));
       })
@@ -526,9 +763,12 @@ export function normalizeStatisticsLedger(value: unknown, now = Date.now()): Sta
   };
 }
 
+export function normalizeStatisticsLedger(value: unknown, now = Date.now()): StatisticsLedger {
+  return normalizeStatisticsLedgerInternal(value, now, true);
+}
+
 export function projectStatisticsLedger(ledger: StatisticsLedger, now = Date.now()): StatisticsLedger {
-  const normalized = normalizeStatisticsLedger(ledger, now);
-  return { ...normalized, minutes: [] };
+  return normalizeStatisticsLedgerInternal(ledger, now, false);
 }
 
 function mutableHour(ledger: StatisticsLedger, epochMs: number): StatisticsHourBucket {
@@ -608,17 +848,32 @@ export function addStatisticsAccountBytesInPlace(
   let bucket: StatisticsMinuteBucket | undefined = ledger.minutes[ledger.minutes.length - 1];
   if (!bucket || bucket.minute !== minute) {
     const minimumMinute = minimumRetainedMinute(epochMs);
-    ledger.minutes = ledger.minutes.filter((entry) => entry.minute >= minimumMinute && entry.minute <= minute);
-    bucket = ledger.minutes.find((entry) => entry.minute === minute);
-    if (!bucket) {
-      const previousLast = ledger.minutes[ledger.minutes.length - 1];
+    if (bucket && minute > bucket.minute) {
+      let dropCount = 0;
+      while (dropCount < ledger.minutes.length && ledger.minutes[dropCount].minute < minimumMinute) {
+        dropCount += 1;
+      }
+      if (dropCount > 0) {
+        ledger.minutes.splice(0, dropCount);
+      }
       bucket = { minute, downloadedBytes: 0, accounts: {} };
       ledger.minutes.push(bucket);
-      if (previousLast && minute < previousLast.minute) {
-        ledger.minutes.sort((left, right) => left.minute - right.minute);
-      }
       if (ledger.minutes.length > retainedMinuteCount) {
         ledger.minutes.splice(0, ledger.minutes.length - retainedMinuteCount);
+      }
+    } else {
+      ledger.minutes = ledger.minutes.filter((entry) => entry.minute >= minimumMinute && entry.minute <= minute);
+      bucket = ledger.minutes.find((entry) => entry.minute === minute);
+      if (!bucket) {
+        const previousLast = ledger.minutes[ledger.minutes.length - 1];
+        bucket = { minute, downloadedBytes: 0, accounts: {} };
+        ledger.minutes.push(bucket);
+        if (previousLast && minute < previousLast.minute) {
+          ledger.minutes.sort((left, right) => left.minute - right.minute);
+        }
+        if (ledger.minutes.length > retainedMinuteCount) {
+          ledger.minutes.splice(0, ledger.minutes.length - retainedMinuteCount);
+        }
       }
     }
   }
@@ -1041,6 +1296,10 @@ export function addStatisticsOutcomeInPlace(
 }
 
 function startOfNextLocalDay(epochMs: number): number {
+  if (Number.isFinite(epochMs)) {
+    ensureLocalDayBounds(epochMs);
+    return cachedLocalDayEnd;
+  }
   const date = new Date(epochMs);
   date.setHours(24, 0, 0, 0);
   return date.getTime();
@@ -1164,7 +1423,7 @@ export function saveStatisticsLedger(filePath: string, ledger: StatisticsLedger)
 }
 
 interface StatisticsSave {
-  payload: string;
+  encode: () => string;
   generation: number;
   waiters: Array<{ resolve(): void; reject(error: unknown): void }>;
 }
@@ -1189,10 +1448,12 @@ function statisticsSaveState(filePath: string): StatisticsSaveState {
 
 async function writeStatisticsPayload(filePath: string, save: StatisticsSave, state: StatisticsSaveState): Promise<void> {
   if (save.generation !== state.generation) return;
+  const payload = save.encode();
+  if (save.generation !== state.generation) return;
   const tempPath = `${filePath}.async.tmp`;
   try {
     await fsp.mkdir(path.dirname(filePath), { recursive: true });
-    await runtimePerformance.measure("statistics.write", () => fsp.writeFile(tempPath, save.payload, "utf8"));
+    await runtimePerformance.measure("statistics.write", () => fsp.writeFile(tempPath, payload, "utf8"));
     for (let attempt = 0; ; attempt += 1) {
       if (save.generation !== state.generation) return;
       try {
@@ -1215,6 +1476,7 @@ async function writeStatisticsPayload(filePath: string, save: StatisticsSave, st
 function drainStatisticsSaves(filePath: string, state: StatisticsSaveState): void {
   if (state.active) return;
   state.active = (async () => {
+    await Promise.resolve();
     while (state.queued) {
       const save = state.queued;
       state.queued = null;
@@ -1233,16 +1495,16 @@ function drainStatisticsSaves(filePath: string, state: StatisticsSaveState): voi
 }
 
 export async function saveStatisticsLedgerAsync(filePath: string, ledger: StatisticsLedger): Promise<void> {
-  const payload = statisticsPayload(ledger);
+  const encode = () => statisticsPayload(ledger);
   const state = statisticsSaveState(filePath);
   return new Promise<void>((resolve, reject) => {
     const waiter = { resolve, reject };
     if (state.queued) {
-      state.queued.payload = payload;
+      state.queued.encode = encode;
       state.queued.generation = state.generation;
       state.queued.waiters.push(waiter);
     } else {
-      state.queued = { payload, generation: state.generation, waiters: [waiter] };
+      state.queued = { encode, generation: state.generation, waiters: [waiter] };
     }
     drainStatisticsSaves(filePath, state);
   });

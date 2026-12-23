@@ -1,4 +1,5 @@
 import type { DownloadDisclosureRow } from "./download-disclosure-transition";
+import { DOWNLOAD_FILE_ROW_HEIGHT, DOWNLOAD_PACKAGE_ROW_HEIGHT } from "./download-virtualizer";
 import type { DownloadLogicalRow, DownloadPackageRow } from "./downloads-model";
 
 export interface StickyPackageHeaderState {
@@ -16,6 +17,33 @@ export interface StickyPackageSpan {
   packageTop: number;
   packageHeight: number;
   groupBottom: number;
+}
+
+export function buildStickyPackageSpansFromPackageRows(
+  packageRows: readonly DownloadPackageRow[]
+): StickyPackageSpan[] {
+  if (packageRows.length === 0) return [];
+  const spans: StickyPackageSpan[] = [];
+  let top = 0;
+  for (let i = 0; i < packageRows.length; i += 1) {
+    const row = packageRows[i];
+    const packageTop = top;
+    const packageBottom = packageTop + DOWNLOAD_PACKAGE_ROW_HEIGHT;
+    if (row.collapsed || row.items.length === 0) {
+      top = packageBottom;
+      continue;
+    }
+    const groupBottom = packageBottom + row.items.length * DOWNLOAD_FILE_ROW_HEIGHT;
+    spans.push({
+      packageId: row.package.id,
+      packageRow: row,
+      packageTop,
+      packageHeight: DOWNLOAD_PACKAGE_ROW_HEIGHT,
+      groupBottom
+    });
+    top = groupBottom;
+  }
+  return spans;
 }
 
 export function buildStickyPackageSpans(

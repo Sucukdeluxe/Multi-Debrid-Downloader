@@ -490,13 +490,23 @@ export function loadDownloadHealthState(filePath: string): DownloadHealthState {
   }
 }
 
+function persistedStateSignature(state: DownloadHealthState): string {
+  const persisted = persistedState(state);
+  return JSON.stringify({ ...persisted, lastSampleAt: null });
+}
+
 export class DownloadHealthMonitor {
   private state: DownloadHealthState;
+
+  private lastPersistedSignature: string | null = null;
 
   private operationChain: Promise<void> = Promise.resolve();
 
   public constructor(private readonly filePath: string, initialState?: DownloadHealthState) {
     this.state = initialState ? createDownloadHealthState(initialState) : loadDownloadHealthState(filePath);
+    if (!initialState) {
+      this.lastPersistedSignature = persistedStateSignature(this.state);
+    }
   }
 
   public getState(): DownloadHealthState {
@@ -517,6 +527,7 @@ export class DownloadHealthMonitor {
         lastDeliveredStallEventId: eventId
       });
       await saveDownloadHealthStateAsync(this.filePath, this.state);
+      this.lastPersistedSignature = persistedStateSignature(this.state);
     });
   }
 
@@ -531,7 +542,11 @@ export class DownloadHealthMonitor {
       for (const event of evaluation.events) {
         await enqueue(event);
       }
-      await saveDownloadHealthStateAsync(this.filePath, evaluation.state);
+      const nextSignature = persistedStateSignature(evaluation.state);
+      if (nextSignature !== this.lastPersistedSignature) {
+        await saveDownloadHealthStateAsync(this.filePath, evaluation.state);
+        this.lastPersistedSignature = nextSignature;
+      }
       this.state = evaluation.state;
       return evaluation;
     });

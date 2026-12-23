@@ -283,6 +283,13 @@ const prefixedPairs = [
   ["Metadatenprüfung fehlgeschlagen: ", "Metadata check failed: "], ["Linksammler konnte nicht gespeichert werden: ", "Link collector could not be saved: "], ["Linksammler konnte nicht wiederhergestellt werden: ", "Link collector could not be restored: "], ["Links konnten nicht vorbereitet werden: ", "Links could not be prepared: "], ["Übergabe fehlgeschlagen: ", "Transfer failed: "],
   ["Start fehlgeschlagen: ", "Start failed: "], ["Pause fehlgeschlagen: ", "Pause failed: "]
 ] as const;
+const dePrefixToEn = new Map<string, string>(prefixedPairs);
+const enPrefixToDe = new Map<string, string>(prefixedPairs.map(([de, en]) => [en, de]));
+const TRANSLATION_CACHE_LIMIT = 4096;
+const translationCacheByLang: Record<AppLanguage, Map<string, string>> = {
+  de: new Map(),
+  en: new Map()
+};
 
 export function normalizeLanguage(value: unknown): AppLanguage {
   return value === "de" ? "de" : "en";
@@ -305,34 +312,52 @@ function formatGermanInteger(value: string): string {
 }
 
 function translateDynamic(value: string, language: AppLanguage): string {
+  const hasSpace = value.includes(" ");
+  if (!hasSpace) {
+    if (language === "en") {
+      if (/^\d{1,3}(?:\.\d{3})+$/.test(value)) return value.replace(/\./g, ",");
+      if (value.startsWith("fehlgeschlagen")) return `failed${value.slice(14)}`;
+    } else {
+      if (/^\d{1,3}(?:,\d{3})+$/.test(value)) return value.replace(/,/g, ".");
+      if (value.startsWith("failed")) return `fehlgeschlagen${value.slice(6)}`;
+    }
+    return value;
+  }
+  const firstChar = value.charCodeAt(0);
+  if (firstChar >= 48 && firstChar <= 57) {
+    if (/^\d[\d.,]* (?:B|KB|MB|GB|TB|PB) \/ \d[\d.,]* (?:B|KB|MB|GB|TB|PB)$/.test(value)) return value;
+    if (/^\d{2}\.\d{2}\.\d{4} - \d{2}:\d{2}$/.test(value)) return value;
+  }
   if (value.startsWith("Error: ")) return `Error: ${translateUiText(value.slice(7), language)}`;
-  if (language === "en") {
-    const statisticsStatus = value.match(/^(Daten|Dateien|Erfolg|Fehler|Provider|Accounts): ((?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d+)?(?: (?:B|KB|MB|GB|TB|PB)(?:\/s)?| %)?$)/);
-    if (statisticsStatus) {
-      const labels: Record<string, string> = { Daten: "Data", Dateien: "Files", Erfolg: "Success", Fehler: "Errors", Provider: "Providers", Accounts: "Accounts" };
-      return `${labels[statisticsStatus[1]]}: ${translateUiText(statisticsStatus[2], language)}`;
+  const colonIndex = value.indexOf(": ");
+  if (colonIndex > 0) {
+    if (language === "en") {
+      const statisticsStatus = value.match(/^(Daten|Dateien|Erfolg|Fehler|Provider|Accounts): ((?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d+)?(?: (?:B|KB|MB|GB|TB|PB)(?:\/s)?| %)?$)/);
+      if (statisticsStatus) {
+        const labels: Record<string, string> = { Daten: "Data", Dateien: "Files", Erfolg: "Success", Fehler: "Errors", Provider: "Providers", Accounts: "Accounts" };
+        return `${labels[statisticsStatus[1]]}: ${translateUiText(statisticsStatus[2], language)}`;
+      }
+    } else {
+      const statisticsStatus = value.match(/^(Data|Files|Success|Errors|Providers|Accounts): ((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?: (?:B|KB|MB|GB|TB|PB)(?:\/s)?| %)?$)/);
+      if (statisticsStatus) {
+        const labels: Record<string, string> = { Data: "Daten", Files: "Dateien", Success: "Erfolg", Errors: "Fehler", Providers: "Provider", Accounts: "Accounts" };
+        return `${labels[statisticsStatus[1]]}: ${translateUiText(statisticsStatus[2], language)}`;
+      }
     }
-  } else {
-    const statisticsStatus = value.match(/^(Data|Files|Success|Errors|Providers|Accounts): ((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?: (?:B|KB|MB|GB|TB|PB)(?:\/s)?| %)?$)/);
-    if (statisticsStatus) {
-      const labels: Record<string, string> = { Data: "Daten", Files: "Dateien", Success: "Erfolg", Errors: "Fehler", Providers: "Provider", Accounts: "Accounts" };
-      return `${labels[statisticsStatus[1]]}: ${translateUiText(statisticsStatus[2], language)}`;
+    const prefix = value.slice(0, colonIndex + 2);
+    const mappedPrefix = (language === "en" ? dePrefixToEn : enPrefixToDe).get(prefix);
+    if (mappedPrefix !== undefined) {
+      const suffix = value.slice(prefix.length);
+      return `${mappedPrefix}${suffix ? translateUiText(suffix, language) : ""}`;
     }
+  }
+  if (language === "de") {
     const germanCountAction = value.match(/^(Ausgewählte Downloads starten|Ausgewählte Pakete exportieren|Ausgewählte Dateien exportieren|Ausgewählte Dateien entfernen|Zurücksetzen|überspringen|Ausgewählte entfernen) \(([\d.,]+)\)$/);
     if (germanCountAction) return `${germanCountAction[1]} (${formatGermanInteger(germanCountAction[2])})`;
     const germanToggleAll = value.match(/^Alle ([\d.,]+) umschalten$/);
     if (germanToggleAll) return `Alle ${formatGermanInteger(germanToggleAll[1])} umschalten`;
   }
-  for (const [german, english] of prefixedPairs) {
-    const source = language === "en" ? german : english;
-    if (value.startsWith(source)) {
-      const suffix = value.slice(source.length);
-      return `${language === "en" ? english : german}${suffix ? translateUiText(suffix, language) : ""}`;
-    }
-  }
   if (language === "en") {
-    const groupedInteger = value.match(/^\d{1,3}(?:\.\d{3})+$/);
-    if (groupedInteger) return value.replace(/\./g, ",");
     const englishMeasurement = value.match(/^(?:\d{1,3}(?:,\d{3})+|\d{1,3})(?:\.\d{1,2})? (?:B|KB|MB|GB|TB|PB)(?:\/s)?$/);
     if (englishMeasurement) return value;
     const englishPercentage = value.match(/^(?:\d{1,3}(?:,\d{3})+|\d{1,3})(?:\.\d{1,2})? %$/);
@@ -770,15 +795,47 @@ function translateDynamic(value: string, language: AppLanguage): string {
 }
 
 export function translateUiText(value: string, language: AppLanguage): string {
-  const leading = value.match(/^\s*/)?.[0] ?? "";
-  const trailing = value.match(/\s*$/)?.[0] ?? "";
-  const core = value.slice(leading.length, value.length - trailing.length);
-  if (!core) return value;
-  const translated = (language === "en" ? deToEn : enToDe).get(core) ?? translateDynamic(core, language);
+  const len = value.length;
+  if (len === 0) return value;
+  const firstCode = value.charCodeAt(0);
+  const lastCode = value.charCodeAt(len - 1);
+  let leading = "";
+  let trailing = "";
+  let core = value;
+  if (firstCode <= 32 || firstCode >= 160 || lastCode <= 32 || lastCode >= 160) {
+    const trimmedStart = value.trimStart();
+    if (!trimmedStart) return value;
+    const startIdx = len - trimmedStart.length;
+    core = trimmedStart.trimEnd();
+    const endIdx = startIdx + core.length;
+    if (startIdx > 0) leading = value.slice(0, startIdx);
+    if (endIdx < len) trailing = value.slice(endIdx);
+  }
+  const staticMap = language === "en" ? deToEn : enToDe;
+  let translated = staticMap.get(core);
+  if (translated === undefined) {
+    const cache = translationCacheByLang[language];
+    translated = cache.get(core);
+    if (translated === undefined) {
+      translated = translateDynamic(core, language);
+      if (cache.size >= TRANSLATION_CACHE_LIMIT) {
+        cache.clear();
+      }
+      cache.set(core, translated);
+    }
+  }
+  if (!leading && !trailing) return translated;
   return `${leading}${translated}${trailing}`;
 }
 
 type Localizer = { setLanguage: (language: AppLanguage) => void; disconnect: () => void };
+
+const SKIPPED_LOCALIZER_TAGS = new Set(["SCRIPT", "STYLE", "CANVAS", "NOSCRIPT"]);
+const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+
+function isSkippedLocalizerElement(element: Element): boolean {
+  return element.namespaceURI === SVG_NAMESPACE || SKIPPED_LOCALIZER_TAGS.has(element.tagName);
+}
 
 export function createUiLocalizer(documentRef: Document, initialLanguage: AppLanguage): Localizer {
   let language = initialLanguage;
@@ -787,61 +844,202 @@ export function createUiLocalizer(documentRef: Document, initialLanguage: AppLan
   const sourceAttributes = new WeakMap<Element, Map<string, string>>();
   const renderedAttributes = new WeakMap<Element, Map<string, string>>();
 
-  const ignored = (node: Node): boolean => node.parentElement?.closest('[data-i18n-ignore="true"]') !== null;
-  const localizeText = (node: Text): void => {
-    if (ignored(node)) return;
+  const hasIgnoredAncestor = (node: Node): boolean => {
+    const parent = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+    return parent !== null && parent.closest('[data-i18n-ignore="true"]') !== null;
+  };
+
+  const localizeText = (node: Text, checkAncestor: boolean): void => {
     const current = node.data;
     const lastRendered = renderedText.get(node);
-    if (!sourceText.has(node) || (lastRendered !== undefined && current !== lastRendered)) sourceText.set(node, current);
+    if (lastRendered === current) return;
+    if (checkAncestor && hasIgnoredAncestor(node)) return;
+    if (!sourceText.has(node) || lastRendered !== undefined) {
+      sourceText.set(node, current);
+    }
     const next = translateUiText(sourceText.get(node) ?? current, language);
     renderedText.set(node, next);
     if (current !== next) node.data = next;
   };
-  const localizeElement = (element: Element): void => {
-    if (element.closest('[data-i18n-ignore="true"]')) return;
-    let sources = sourceAttributes.get(element);
+
+  const localizeSingleAttribute = (element: Element, attribute: string, checkAncestor: boolean): void => {
+    const current = element.getAttribute(attribute);
+    if (current === null) return;
     let rendered = renderedAttributes.get(element);
-    if (!sources) { sources = new Map(); sourceAttributes.set(element, sources); }
-    if (!rendered) { rendered = new Map(); renderedAttributes.set(element, rendered); }
-    for (const attribute of attributes) {
-      const current = element.getAttribute(attribute);
-      if (current === null) continue;
-      const lastRendered = rendered.get(attribute);
-      if (!sources.has(attribute) || (lastRendered !== undefined && current !== lastRendered)) sources.set(attribute, current);
-      const next = translateUiText(sources.get(attribute) ?? current, language);
-      rendered.set(attribute, next);
-      if (current !== next) element.setAttribute(attribute, next);
+    const lastRendered = rendered?.get(attribute);
+    if (lastRendered === current) return;
+    if (checkAncestor && hasIgnoredAncestor(element)) return;
+    let sources = sourceAttributes.get(element);
+    if (!sources) {
+      sources = new Map();
+      sourceAttributes.set(element, sources);
+    }
+    if (!rendered) {
+      rendered = new Map();
+      renderedAttributes.set(element, rendered);
+    }
+    if (!sources.has(attribute) || lastRendered !== undefined) {
+      sources.set(attribute, current);
+    }
+    const next = translateUiText(sources.get(attribute) ?? current, language);
+    rendered.set(attribute, next);
+    if (current !== next) element.setAttribute(attribute, next);
+  };
+
+  const localizeElement = (element: Element, checkAncestor: boolean): void => {
+    if (!element.hasAttributes() || isSkippedLocalizerElement(element)) return;
+    if (checkAncestor && hasIgnoredAncestor(element)) return;
+    for (let i = 0; i < attributes.length; i += 1) {
+      localizeSingleAttribute(element, attributes[i], false);
     }
   };
-  const localizeTree = (root: Node): void => {
-    if (root.nodeType === Node.TEXT_NODE) localizeText(root as Text);
-    if (root.nodeType === Node.ELEMENT_NODE) localizeElement(root as Element);
-    const walker = documentRef.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
-    let node = walker.nextNode();
-    while (node) {
-      if (node.nodeType === Node.TEXT_NODE) localizeText(node as Text);
-      else localizeElement(node as Element);
-      node = walker.nextNode();
+
+  const localizeSubtree = (root: Node): void => {
+    if (root.nodeType === Node.TEXT_NODE) {
+      localizeText(root as Text, true);
+      return;
+    }
+    if (root.nodeType !== Node.ELEMENT_NODE) return;
+    const rootEl = root as Element;
+    if (isSkippedLocalizerElement(rootEl) || rootEl.getAttribute("data-i18n-ignore") === "true" || hasIgnoredAncestor(rootEl)) {
+      return;
+    }
+    const stack: Node[] = [rootEl];
+    while (stack.length > 0) {
+      const node = stack.pop()!;
+      if (node.nodeType === Node.TEXT_NODE) {
+        localizeText(node as Text, false);
+        continue;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) continue;
+      const el = node as Element;
+      if (isSkippedLocalizerElement(el) || el.getAttribute("data-i18n-ignore") === "true") {
+        continue;
+      }
+      if (el.hasAttributes()) {
+        for (let i = 0; i < attributes.length; i += 1) {
+          localizeSingleAttribute(el, attributes[i], false);
+        }
+      }
+      for (let child = el.lastChild; child !== null; child = child.previousSibling) {
+        if (child.nodeType === Node.TEXT_NODE || child.nodeType === Node.ELEMENT_NODE) {
+          stack.push(child);
+        }
+      }
     }
   };
+
+  const localizeTreeOnLanguageChange = (root: Node): void => {
+    if (root.nodeType !== Node.ELEMENT_NODE) return;
+    const stack: Node[] = [root];
+    while (stack.length > 0) {
+      const node = stack.pop()!;
+      if (node.nodeType === Node.TEXT_NODE) {
+        const textNode = node as Text;
+        const current = textNode.data;
+        const lastRendered = renderedText.get(textNode);
+        if (!sourceText.has(textNode) || (lastRendered !== undefined && current !== lastRendered)) {
+          sourceText.set(textNode, current);
+        }
+        const next = translateUiText(sourceText.get(textNode) ?? current, language);
+        renderedText.set(textNode, next);
+        if (current !== next) textNode.data = next;
+        continue;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) continue;
+      const el = node as Element;
+      if (isSkippedLocalizerElement(el) || el.getAttribute("data-i18n-ignore") === "true") {
+        continue;
+      }
+      if (el.hasAttributes()) {
+        let sources = sourceAttributes.get(el);
+        let rendered = renderedAttributes.get(el);
+        for (let i = 0; i < attributes.length; i += 1) {
+          const attribute = attributes[i];
+          const current = el.getAttribute(attribute);
+          if (current === null) continue;
+          if (!sources) {
+            sources = new Map();
+            sourceAttributes.set(el, sources);
+          }
+          if (!rendered) {
+            rendered = new Map();
+            renderedAttributes.set(el, rendered);
+          }
+          const lastRendered = rendered.get(attribute);
+          if (!sources.has(attribute) || (lastRendered !== undefined && current !== lastRendered)) {
+            sources.set(attribute, current);
+          }
+          const next = translateUiText(sources.get(attribute) ?? current, language);
+          rendered.set(attribute, next);
+          if (current !== next) el.setAttribute(attribute, next);
+        }
+      }
+      for (let child = el.lastChild; child !== null; child = child.previousSibling) {
+        if (child.nodeType === Node.TEXT_NODE || child.nodeType === Node.ELEMENT_NODE) {
+          stack.push(child);
+        }
+      }
+    }
+  };
+
   const observer = new MutationObserver((mutations) => {
-    for (const mutation of mutations) {
-      if (mutation.type === "characterData") localizeText(mutation.target as Text);
-      else if (mutation.type === "attributes") localizeElement(mutation.target as Element);
-      else for (const node of mutation.addedNodes) localizeTree(node);
+    if (mutations.length === 1) {
+      const mutation = mutations[0];
+      if (mutation.type === "characterData") {
+        localizeText(mutation.target as Text, true);
+      } else if (mutation.type === "attributes") {
+        const el = mutation.target as Element;
+        if (!isSkippedLocalizerElement(el)) {
+          if (mutation.attributeName) localizeSingleAttribute(el, mutation.attributeName, true);
+          else localizeElement(el, true);
+        }
+      } else {
+        for (let i = 0; i < mutation.addedNodes.length; i += 1) {
+          localizeSubtree(mutation.addedNodes[i]);
+        }
+      }
+      return;
+    }
+    const seenTexts = new Set<Text>();
+    const seenAdded = new Set<Node>();
+    for (let m = 0; m < mutations.length; m += 1) {
+      const mutation = mutations[m];
+      if (mutation.type === "characterData") {
+        const t = mutation.target as Text;
+        if (!seenTexts.has(t)) {
+          seenTexts.add(t);
+          localizeText(t, true);
+        }
+      } else if (mutation.type === "attributes") {
+        const el = mutation.target as Element;
+        if (!isSkippedLocalizerElement(el)) {
+          if (mutation.attributeName) localizeSingleAttribute(el, mutation.attributeName, true);
+          else localizeElement(el, true);
+        }
+      } else {
+        for (let i = 0; i < mutation.addedNodes.length; i += 1) {
+          const added = mutation.addedNodes[i];
+          if (!seenAdded.has(added)) {
+            seenAdded.add(added);
+            localizeSubtree(added);
+          }
+        }
+      }
     }
   });
   const start = (): void => {
     documentRef.documentElement.lang = language;
-    localizeTree(documentRef.body);
+    localizeTreeOnLanguageChange(documentRef.body);
     observer.observe(documentRef.body, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: [...attributes] });
   };
   start();
   return {
     setLanguage(nextLanguage) {
+      if (language === nextLanguage) return;
       language = nextLanguage;
       documentRef.documentElement.lang = language;
-      localizeTree(documentRef.body);
+      localizeTreeOnLanguageChange(documentRef.body);
     },
     disconnect() { observer.disconnect(); }
   };

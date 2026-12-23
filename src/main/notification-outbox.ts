@@ -294,15 +294,19 @@ export class NotificationOutbox {
         if (this.persistenceRequired) {
           await this.persist(currentNow);
         }
-        this.enforceLimits(currentNow);
+        const pruned = this.enforceLimits(currentNow);
         const next = this.events[0] || null;
         if (!next) {
           this.clearRetryTimer();
-          await this.persist(finiteInteger(this.clock(), currentNow));
+          if (pruned || this.persistenceRequired) {
+            await this.persist(finiteInteger(this.clock(), currentNow));
+          }
           return null;
         }
         if (next.nextAttemptAt > currentNow) {
-          await this.persist(currentNow);
+          if (pruned || this.persistenceRequired) {
+            await this.persist(currentNow);
+          }
           if (this.autoDrain) {
             this.scheduleDrain(Math.max(0, next.nextAttemptAt - this.clock()));
           }
@@ -405,8 +409,11 @@ export class NotificationOutbox {
     if (!fs.existsSync(this.filePath)) {
       return;
     }
+    let rawText = "";
+    let parseFailed = false;
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as Partial<PersistedNotificationOutbox>;
+      rawText = fs.readFileSync(this.filePath, "utf8");
+      const parsed = JSON.parse(rawText) as Partial<PersistedNotificationOutbox>;
       this.events = Array.isArray(parsed.events)
         ? parsed.events.flatMap((event) => {
           const normalized = sanitizeEvent(event);
@@ -417,9 +424,21 @@ export class NotificationOutbox {
       this.lastFailureAt = finiteInteger(parsed.lastFailureAt);
       this.enforceLimits(this.clock());
     } catch {
+      parseFailed = true;
       this.events = [];
       this.lastSuccessAt = 0;
       this.lastFailureAt = 0;
+    }
+    if (!parseFailed) {
+      const normalizedPayload = JSON.stringify({
+        version: 1,
+        events: this.events,
+        lastSuccessAt: this.lastSuccessAt,
+        lastFailureAt: this.lastFailureAt
+      });
+      if (normalizedPayload === rawText) {
+        return;
+      }
     }
     try {
       this.persistSync(this.clock());
@@ -435,7 +454,8 @@ export class NotificationOutbox {
     }
   }
 
-  private enforceLimits(now: number): void {
+  private enforceLimits(now: number): boolean {
+    const before = this.events.length;
     this.events = this.events.filter((event) => event === this.inFlightEvent || event.expiresAt > now);
     while (this.events.length > MAX_EVENTS) {
       const successIndex = oldestIndex(this.events, (event) => event !== this.inFlightEvent && event.priority === "success");
@@ -447,6 +467,7 @@ export class NotificationOutbox {
       }
       this.events.splice(removeIndex, 1);
     }
+    return this.events.length !== before;
   }
 
   private async persist(now: number): Promise<void> {

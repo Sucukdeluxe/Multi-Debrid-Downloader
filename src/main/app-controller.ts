@@ -1893,7 +1893,7 @@ export class AppController {
     this.pendingRealDebridWebAccountIds.clear();
     this.allDebridWebFallback.dispose();
     this.bestDebridWebFallback.dispose();
-    this.ddownloadWebSession.closeLoginWindow();
+    this.ddownloadWebSession?.closeLoginWindow();
     await shutdownNetworkProxy();
     if (this.settings.historyRetentionMode === "session") {
       this.runHistoryLifecycleCleanup("Beenden", () => clearHistory(this.storagePaths));

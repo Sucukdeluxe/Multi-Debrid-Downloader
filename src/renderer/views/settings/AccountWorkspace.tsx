@@ -1,5 +1,9 @@
 import {
-  cloneElement,
+  memo,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
   type DragEvent,
   type KeyboardEvent,
   type MouseEvent,
@@ -40,29 +44,30 @@ const ACCOUNT_WORKSPACE_PANELS: readonly { id: AccountWorkspacePanel; label: str
 ];
 
 const ACCOUNT_TABLE_COLUMN_STORAGE_KEY = "mdd.account-table-columns.v1";
-let accountTableResizeSession: { column: AccountTableColumnId; startX: number; initial: AccountTableColumnWidths } | null = null;
+let accountTableResizeSession: { column: AccountTableColumnId; startX: number; initial: AccountTableColumnWidths; latest: AccountTableColumnWidths } | null = null;
+let cachedAccountColumnWidths: AccountTableColumnWidths | null = null;
 
 function loadAccountTableColumnWidths(): AccountTableColumnWidths {
+  if (cachedAccountColumnWidths) return cachedAccountColumnWidths;
   try {
     const stored = typeof window === "undefined" ? null : window.localStorage.getItem(ACCOUNT_TABLE_COLUMN_STORAGE_KEY);
-    return createAccountTableColumnWidths(stored ? JSON.parse(stored) : undefined);
+    cachedAccountColumnWidths = createAccountTableColumnWidths(stored ? JSON.parse(stored) : undefined);
+    return cachedAccountColumnWidths;
   } catch {
-    return createAccountTableColumnWidths();
+    cachedAccountColumnWidths = createAccountTableColumnWidths();
+    return cachedAccountColumnWidths;
   }
 }
 
 function applyAccountTableColumnWidths(source: HTMLElement, widths: AccountTableColumnWidths): void {
-  const table = source.closest(".settings-account-table");
+  const table = source.closest<HTMLElement>(".settings-account-table");
   if (!table) return;
-  const template = getAccountTableGridTemplate(widths);
-  const minWidth = `${getAccountTableMinWidth(widths)}px`;
-  table.querySelectorAll<HTMLElement>(".settings-account-table-grid, .settings-account-row").forEach((row) => {
-    row.style.gridTemplateColumns = template;
-    row.style.minWidth = minWidth;
-  });
+  table.style.setProperty("--account-grid-template", getAccountTableGridTemplate(widths));
+  table.style.setProperty("--account-min-width", `${getAccountTableMinWidth(widths)}px`);
 }
 
 function persistAccountTableColumnWidths(widths: AccountTableColumnWidths): void {
+  cachedAccountColumnWidths = widths;
   try {
     window.localStorage.setItem(ACCOUNT_TABLE_COLUMN_STORAGE_KEY, JSON.stringify(widths));
   } catch {
@@ -319,20 +324,36 @@ function AccountDialogFields({
   );
 }
 
-function AccountRow({
+function areAccountRowsEqual(left: AccountRowViewModel, right: AccountRowViewModel): boolean {
+  if (left === right) return true;
+  return left.id === right.id
+    && left.enabled === right.enabled
+    && left.hoster === right.hoster
+    && left.mode === right.mode
+    && left.icon === right.icon
+    && left.problem === right.problem
+    && left.canCheck === right.canCheck
+    && left.status.tone === right.status.tone
+    && left.status.text === right.status.text
+    && left.status.checkedAgo === right.status.checkedAgo
+    && left.username === right.username
+    && left.email === right.email
+    && left.expires === right.expires
+    && left.traffic === right.traffic
+    && left.traffic24h === right.traffic24h
+    && left.credential === right.credential;
+}
+
+const AccountRow = memo(function AccountRow({
   row,
   selected,
   busy,
-  actions,
-  gridTemplateColumns,
-  minWidth
+  actions
 }: {
   row: AccountRowViewModel;
   selected: boolean;
   busy: boolean;
   actions: AccountWorkspaceActions;
-  gridTemplateColumns: string;
-  minWidth: number;
 }): ReactElement {
   const selectRow = (additive = false): void => actions.onSelect(row.id, additive);
   const onClick = (event: MouseEvent<HTMLDivElement>): void => selectRow(event.ctrlKey || event.metaKey);
@@ -357,7 +378,6 @@ function AccountRow({
       onDoubleClick={() => actions.onEdit(row.id)}
       onKeyDown={onKeyDown}
       role="row"
-      style={{ gridTemplateColumns, minWidth }}
       tabIndex={0}
     >
       <span className="settings-account-column-enable" role="cell">
@@ -404,7 +424,12 @@ function AccountRow({
       </span>
     </div>
   );
-}
+}, (prev, next) => (
+  prev.selected === next.selected
+  && prev.busy === next.busy
+  && prev.actions === next.actions
+  && areAccountRowsEqual(prev.row, next.row)
+));
 
 function syncAccountTableScroll(event: UIEvent<HTMLDivElement>): void {
   const header = event.currentTarget.parentElement?.querySelector<HTMLElement>(".settings-account-table-header");
@@ -413,28 +438,34 @@ function syncAccountTableScroll(event: UIEvent<HTMLDivElement>): void {
   }
 }
 
-function AccountOverview({ model, actions }: AccountWorkspaceProps): ReactElement {
-  const selectedIds = new Set(model.selectedIds);
-  const columnWidths = loadAccountTableColumnWidths();
-  const gridTemplateColumns = getAccountTableGridTemplate(columnWidths);
-  const minWidth = getAccountTableMinWidth(columnWidths);
+const AccountOverview = memo(function AccountOverview({ model, actions }: AccountWorkspaceProps & { hidden: boolean }): ReactElement {
+  const selectedIds = useMemo(() => new Set(model.selectedIds), [model.selectedIds]);
+  const [columnWidths, setColumnWidths] = useState<AccountTableColumnWidths>(() => loadAccountTableColumnWidths());
+  const tableStyle = useMemo(() => ({
+    "--account-grid-template": getAccountTableGridTemplate(columnWidths),
+    "--account-min-width": `${getAccountTableMinWidth(columnWidths)}px`
+  } as CSSProperties), [columnWidths]);
   const beginResize = (event: PointerEvent<HTMLButtonElement>, column: AccountTableColumnId): void => {
     event.preventDefault();
     event.stopPropagation();
     event.currentTarget.setPointerCapture?.(event.pointerId);
-    accountTableResizeSession = { column, startX: event.clientX, initial: loadAccountTableColumnWidths() };
+    const initial = loadAccountTableColumnWidths();
+    accountTableResizeSession = { column, startX: event.clientX, initial, latest: initial };
   };
   const continueResize = (event: PointerEvent<HTMLButtonElement>): void => {
     const active = accountTableResizeSession;
     if (!active) return;
     const next = resizeAccountTableColumn(active.initial, active.column, event.clientX - active.startX);
+    active.latest = next;
     applyAccountTableColumnWidths(event.currentTarget, next);
-    persistAccountTableColumnWidths(next);
   };
   const finishResize = (event: PointerEvent<HTMLButtonElement>): void => {
-    if (!accountTableResizeSession) return;
+    const active = accountTableResizeSession;
+    if (!active) return;
     event.currentTarget.releasePointerCapture?.(event.pointerId);
     accountTableResizeSession = null;
+    persistAccountTableColumnWidths(active.latest);
+    setColumnWidths(active.latest);
   };
   const resizeWithKeyboard = (event: KeyboardEvent<HTMLButtonElement>, column: AccountTableColumnId): void => {
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
@@ -443,12 +474,13 @@ function AccountOverview({ model, actions }: AccountWorkspaceProps): ReactElemen
     const next = resizeAccountTableColumn(loadAccountTableColumnWidths(), column, event.key === "ArrowRight" ? 16 : -16);
     applyAccountTableColumnWidths(event.currentTarget, next);
     persistAccountTableColumnWidths(next);
+    setColumnWidths(next);
   };
   return (
     <>
-      <DataTable aria-busy={model.busy} className="settings-account-table" label="Accounts">
+      <DataTable aria-busy={model.busy} className="settings-account-table" label="Accounts" style={tableStyle}>
         <DataTableHeader className="settings-account-table-header">
-          <div className="settings-account-table-grid" role="row" style={{ gridTemplateColumns, minWidth }}>
+          <div className="settings-account-table-grid" role="row">
             <span aria-label="Aktiviert" className="settings-account-column-enable" role="columnheader" />
             {ACCOUNT_COLUMNS.map((column, index) => (
               <span className="settings-account-resizable-header" key={column} role="columnheader">
@@ -482,9 +514,14 @@ function AccountOverview({ model, actions }: AccountWorkspaceProps): ReactElemen
             <DataTableEmpty className="settings-account-table-error" description="Die gespeicherten Accounts bleiben unverändert." title={model.error} />
           ) : model.rows.length === 0 ? (
             <DataTableEmpty description="Füge einen Account hinzu, um Downloads über einen Anbieter zu starten." title="Noch keine Accounts" />
-          ) : model.rows.map((row) => cloneElement(
-            AccountRow({ actions, busy: model.busy, gridTemplateColumns, minWidth, row, selected: selectedIds.has(row.id) }),
-            { key: row.id }
+          ) : model.rows.map((row) => (
+            <AccountRow
+              actions={actions}
+              busy={model.busy}
+              key={row.id}
+              row={row}
+              selected={selectedIds.has(row.id)}
+            />
           ))}
         </DataTableBody>
       </DataTable>
@@ -499,9 +536,17 @@ function AccountOverview({ model, actions }: AccountWorkspaceProps): ReactElemen
       </div>
     </>
   );
-}
+}, (prev, next) => (prev.hidden && next.hidden) || (
+  prev.hidden === next.hidden
+  && prev.actions === next.actions
+  && prev.model.busy === next.model.busy
+  && prev.model.error === next.model.error
+  && prev.model.statusSort === next.model.statusSort
+  && prev.model.selectedIds === next.model.selectedIds
+  && prev.model.rows === next.model.rows
+));
 
-function AccountRules({ model, actions }: AccountWorkspaceProps): ReactElement {
+const AccountRules = memo(function AccountRules({ model, actions }: AccountWorkspaceProps & { hidden: boolean }): ReactElement {
   return (
     <div className="settings-account-rules">
       <section className="settings-rule-section">
@@ -620,9 +665,14 @@ function AccountRules({ model, actions }: AccountWorkspaceProps): ReactElement {
       ) : null}
     </div>
   );
-}
+}, (prev, next) => (prev.hidden && next.hidden) || (
+  prev.hidden === next.hidden
+  && prev.actions === next.actions
+  && prev.model.busy === next.model.busy
+  && prev.model.rules === next.model.rules
+));
 
-function AccountRuntime({ model }: AccountWorkspaceProps): ReactElement {
+const AccountRuntime = memo(function AccountRuntime({ model }: Pick<AccountWorkspaceProps, "model"> & { hidden: boolean }): ReactElement {
   return (
     <div className="settings-account-runtime">
       <section aria-label="Provider-Laufzeit" className="settings-runtime-provider-grid">
@@ -672,9 +722,54 @@ function AccountRuntime({ model }: AccountWorkspaceProps): ReactElement {
       </section>
     </div>
   );
-}
+}, (prev, next) => (prev.hidden && next.hidden) || (
+  prev.hidden === next.hidden
+  && prev.model.runtime === next.model.runtime
+));
 
 export function AccountWorkspace({ model, actions }: AccountWorkspaceProps): ReactElement {
+  const actionsRef = useRef(actions);
+  actionsRef.current = actions;
+  const hasOptionalActionsKey = [
+    Boolean(actions.onStatusSort),
+    Boolean(actions.onMoveProvider),
+    Boolean(actions.onAccountSelectionMode),
+    Boolean(actions.onMovePriorityAccount),
+    Boolean(actions.onProviderDragStart),
+    Boolean(actions.onToggleAutoFallback),
+    Boolean(actions.onToggleRememberCredentials),
+    Boolean(actions.onRoutingProviderChange),
+    Boolean(actions.onRoutingRemove),
+    Boolean(actions.onRoutingAdd)
+  ].join("");
+  const stableActions = useMemo<AccountWorkspaceActions>(() => ({
+    onPanelChange: (panel) => actionsRef.current.onPanelChange(panel),
+    onSelect: (rowId, additive) => actionsRef.current.onSelect(rowId, additive),
+    onToggleEnabled: (rowId, enabled) => actionsRef.current.onToggleEnabled(rowId, enabled),
+    onEdit: (rowId) => actionsRef.current.onEdit(rowId),
+    onContextMenu: (rowId, x, y) => actionsRef.current.onContextMenu(rowId, x, y),
+    onCopyIdentity: (label, value) => actionsRef.current.onCopyIdentity(label, value),
+    onAdd: () => actionsRef.current.onAdd(),
+    onRemoveSelected: () => actionsRef.current.onRemoveSelected(),
+    onCheckActive: () => actionsRef.current.onCheckActive(),
+    onCheckAll: () => actionsRef.current.onCheckAll(),
+    onStatusSort: actionsRef.current.onStatusSort ? () => actionsRef.current.onStatusSort?.() : undefined,
+    onMoveProvider: actionsRef.current.onMoveProvider ? (index, direction) => actionsRef.current.onMoveProvider?.(index, direction) : undefined,
+    onAccountSelectionMode: actionsRef.current.onAccountSelectionMode ? (provider, mode) => actionsRef.current.onAccountSelectionMode?.(provider, mode) : undefined,
+    onMovePriorityAccount: actionsRef.current.onMovePriorityAccount ? (provider, accountId, targetId) => actionsRef.current.onMovePriorityAccount?.(provider, accountId, targetId) : undefined,
+    onProviderDragStart: actionsRef.current.onProviderDragStart ? (event, index) => actionsRef.current.onProviderDragStart?.(event, index) : undefined,
+    onProviderDragOver: actionsRef.current.onProviderDragOver ? (event, index) => actionsRef.current.onProviderDragOver?.(event, index) : undefined,
+    onProviderDrop: actionsRef.current.onProviderDrop ? (event, index) => actionsRef.current.onProviderDrop?.(event, index) : undefined,
+    onProviderDragEnd: actionsRef.current.onProviderDragEnd ? () => actionsRef.current.onProviderDragEnd?.() : undefined,
+    onToggleAutoFallback: actionsRef.current.onToggleAutoFallback ? (enabled) => actionsRef.current.onToggleAutoFallback?.(enabled) : undefined,
+    onToggleRememberCredentials: actionsRef.current.onToggleRememberCredentials ? (enabled) => actionsRef.current.onToggleRememberCredentials?.(enabled) : undefined,
+    onRoutingProviderChange: actionsRef.current.onRoutingProviderChange ? (hosterId, provider) => actionsRef.current.onRoutingProviderChange?.(hosterId, provider) : undefined,
+    onRoutingRemove: actionsRef.current.onRoutingRemove ? (hosterId) => actionsRef.current.onRoutingRemove?.(hosterId) : undefined,
+    onRoutingAdd: actionsRef.current.onRoutingAdd ? (hosterId) => actionsRef.current.onRoutingAdd?.(hosterId) : undefined
+  }), [hasOptionalActionsKey]);
+  const overviewHidden = model.activePanel !== "overview";
+  const rulesHidden = model.activePanel !== "rules";
+  const runtimeHidden = model.activePanel !== "runtime";
   return (
     <div className="settings-account-workspace">
       {model.busy ? <span aria-live="polite" className="settings-visually-hidden" role="status">Accountdaten werden aktualisiert.</span> : null}
@@ -694,7 +789,7 @@ export function AccountWorkspace({ model, actions }: AccountWorkspaceProps): Rea
             data-sliding-selection-item="true"
             id={`settings-account-${panel.id}-tab`}
             key={panel.id}
-            onClick={() => actions.onPanelChange(panel.id)}
+            onClick={() => stableActions.onPanelChange(panel.id)}
             onKeyDown={(event) => {
               const nextIndex = getAccountPanelNavigationIndex(index, event.key);
               if (nextIndex === null) {
@@ -704,7 +799,7 @@ export function AccountWorkspace({ model, actions }: AccountWorkspaceProps): Rea
               const tablist = event.currentTarget.closest('[role="tablist"]');
               const tabs = tablist?.querySelectorAll<HTMLElement>('[role="tab"]');
               tabs?.[nextIndex]?.focus();
-              actions.onPanelChange(ACCOUNT_WORKSPACE_PANELS[nextIndex].id);
+              stableActions.onPanelChange(ACCOUNT_WORKSPACE_PANELS[nextIndex].id);
             }}
             role="tab"
             tabIndex={model.activePanel === panel.id ? 0 : -1}
@@ -715,29 +810,29 @@ export function AccountWorkspace({ model, actions }: AccountWorkspaceProps): Rea
       <div
         aria-labelledby="settings-account-overview-tab"
         className="settings-account-panel"
-        hidden={model.activePanel !== "overview"}
+        hidden={overviewHidden}
         id="settings-account-overview"
         role="tabpanel"
       >
-        {AccountOverview({ actions, model })}
+        <AccountOverview actions={stableActions} hidden={overviewHidden} model={model} />
       </div>
       <div
         aria-labelledby="settings-account-rules-tab"
         className="settings-account-panel"
-        hidden={model.activePanel !== "rules"}
+        hidden={rulesHidden}
         id="settings-account-rules"
         role="tabpanel"
       >
-        {AccountRules({ actions, model })}
+        <AccountRules actions={stableActions} hidden={rulesHidden} model={model} />
       </div>
       <div
         aria-labelledby="settings-account-runtime-tab"
         className="settings-account-panel"
-        hidden={model.activePanel !== "runtime"}
+        hidden={runtimeHidden}
         id="settings-account-runtime"
         role="tabpanel"
       >
-        {AccountRuntime({ actions, model })}
+        <AccountRuntime hidden={runtimeHidden} model={model} />
       </div>
     </div>
   );

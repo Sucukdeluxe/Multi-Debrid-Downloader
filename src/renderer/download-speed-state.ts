@@ -16,9 +16,18 @@ export function updateDownloadSpeedHistory(
   if (display < 1) {
     display = 0;
   }
-  const history = [...state.history, display];
-  if (history.length > maxSamples) {
-    history.splice(0, history.length - maxSamples);
+  if (display === 0 && state.display === 0 && state.history.length >= maxSamples) {
+    let allZero = true;
+    for (let i = 0; i < state.history.length; i += 1) {
+      if (state.history[i] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) return state;
   }
+  const history = state.history.length >= maxSamples
+    ? [...state.history.slice(state.history.length - maxSamples + 1), display]
+    : [...state.history, display];
   return { history, display };
 }

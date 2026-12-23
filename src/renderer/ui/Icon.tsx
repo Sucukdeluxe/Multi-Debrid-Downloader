@@ -1,4 +1,4 @@
-import type { ReactElement, SVGProps } from "react";
+import { memo, type ReactElement, type SVGProps } from "react";
 
 export const ICON_NAMES = [
   "download",
@@ -115,7 +115,7 @@ function IconDrawing({ name }: { name: IconName }): ReactElement {
   }
 }
 
-export function Icon({ name, label, size = 18, className, ...props }: IconProps): ReactElement {
+export const Icon = memo(function Icon({ name, label, size = 18, className, ...props }: IconProps): ReactElement {
   const labelled = typeof label === "string" && label.trim().length > 0;
 
   return (
@@ -138,4 +138,4 @@ export function Icon({ name, label, size = 18, className, ...props }: IconProps)
       <IconDrawing name={name} />
     </svg>
   );
-}
+});

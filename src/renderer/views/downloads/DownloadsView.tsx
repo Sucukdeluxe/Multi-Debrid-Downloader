@@ -1,4 +1,4 @@
-import type { ReactElement } from "react";
+import { memo, type ReactElement } from "react";
 import { Icon, type IconName } from "../../ui/Icon";
 import { RollingMetricValue } from "../../ui/RollingMetricValue";
 import { SlidingSelection } from "../../ui/SlidingSelection";
@@ -12,6 +12,8 @@ import { VirtualizedDownloadsBody } from "./VirtualizedDownloadsBody";
 import "./downloads.css";
 
 const integerFormatter = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 0 });
+const SPEED_PREFIX_RE = /^Geschwindigkeit:\s*/i;
+const ETA_PREFIX_RE = /^ETA:\s*/i;
 
 export type DailyScheduleStartDay = "today" | "tomorrow";
 
@@ -186,7 +188,7 @@ const filters: Array<{ id: DownloadSidebarFilter; label: string; icon: IconName 
   { id: "failed", label: "Fehler", icon: "alert-circle" }
 ];
 
-export function DownloadsSidebar({ actions, model }: { actions: DownloadsViewActions; model: DownloadsViewModel }): ReactElement {
+export const DownloadsSidebar = memo(function DownloadsSidebar({ actions, model }: { actions: DownloadsViewActions; model: DownloadsViewModel }): ReactElement {
   return (
     <aside className="downloads-sidebar" data-visual-region="downloads-sidebar">
       <div className="downloads-filter-controls">
@@ -202,11 +204,20 @@ export function DownloadsSidebar({ actions, model }: { actions: DownloadsViewAct
       </div>
     </aside>
   );
-}
+}, (previous, next) => (
+  previous.actions === next.actions
+  && previous.model.query === next.model.query
+  && previous.model.providerFilter === next.model.providerFilter
+  && previous.model.providerOptions === next.model.providerOptions
+  && previous.model.filter === next.model.filter
+  && previous.model.counts === next.model.counts
+  && previous.model.clipboardWatcher === next.model.clipboardWatcher
+  && previous.model.empty === next.model.empty
+));
 
-export function DownloadsSidebarStatus({ model }: { model: DownloadsViewModel }): ReactElement {
-  const speed = model.status.speed.replace(/^Geschwindigkeit:\s*/i, "");
-  const eta = model.status.eta.replace(/^ETA:\s*/i, "");
+export const DownloadsSidebarStatus = memo(function DownloadsSidebarStatus({ model }: { model: DownloadsViewModel }): ReactElement {
+  const speed = model.status.speed.replace(SPEED_PREFIX_RE, "");
+  const eta = model.status.eta.replace(ETA_PREFIX_RE, "");
   const entries: Array<{ label: string; metric: string; numericValue: number; value: string; tooltip?: string }> = [
     { label: "Pakete", metric: "packages", numericValue: model.status.packages, value: integerFormatter.format(model.status.packages) },
     { label: "Links", metric: "links", numericValue: model.status.links, value: integerFormatter.format(model.status.links) },
@@ -219,9 +230,26 @@ export function DownloadsSidebarStatus({ model }: { model: DownloadsViewModel })
     const tooltipId = entry.tooltip ? `downloads-status-${entry.metric}-tooltip` : undefined;
     return <div aria-describedby={tooltipId} className={entry.tooltip ? "has-tooltip" : undefined} key={entry.metric} title={entry.tooltip || undefined}><span>{entry.label}</span><RollingMetricValue numericValue={entry.numericValue} value={entry.value} />{entry.tooltip ? <span className="downloads-visually-hidden" id={tooltipId}>{entry.tooltip}</span> : null}</div>;
   })}<div><span>Geschwindigkeit</span><strong data-status-metric="speed">{speed}</strong></div><div><span>ETA</span><strong data-status-metric="eta">{eta}</strong></div></section>;
-}
+}, (previous, next) => {
+  const a = previous.model.status;
+  const b = next.model.status;
+  return a === b || (
+    a.packages === b.packages
+    && a.links === b.links
+    && a.session === b.session
+    && a.sessionBytes === b.sessionBytes
+    && a.total === b.total
+    && a.totalBytes === b.totalBytes
+    && a.remaining === b.remaining
+    && a.remainingBytes === b.remainingBytes
+    && a.remainingTooltip === b.remainingTooltip
+    && a.hosters === b.hosters
+    && a.speed === b.speed
+    && a.eta === b.eta
+  );
+});
 
-export function DownloadsToolbar({ actions, model }: { actions: DownloadsViewActions; model: DownloadsViewModel }): ReactElement {
+export const DownloadsToolbar = memo(function DownloadsToolbar({ actions, model }: { actions: DownloadsViewActions; model: DownloadsViewModel }): ReactElement {
   const hasSelection = model.actionableSelectedIds.length > 0;
   const hasSelectedPackage = model.actionableSelectedPackageIds.length > 0;
   const onePackage = model.actionableSelectedPackageIds.length === 1 && model.actionableSelectedIds.length === 1;
@@ -250,7 +278,27 @@ export function DownloadsToolbar({ actions, model }: { actions: DownloadsViewAct
       </span>
     </div>
   );
-}
+}, (previous, next) => {
+  const a = previous.model;
+  const b = next.model;
+  return previous.actions === next.actions
+    && a.actionBusy === b.actionBusy
+    && a.canStart === b.canStart
+    && a.canPause === b.canPause
+    && a.paused === b.paused
+    && a.canStop === b.canStop
+    && a.scheduleActive === b.scheduleActive
+    && a.scheduleOpen === b.scheduleOpen
+    && a.scheduleTime === b.scheduleTime
+    && a.scheduleTimeValid === b.scheduleTimeValid
+    && a.scheduleStartDay === b.scheduleStartDay
+    && a.scheduleLabel === b.scheduleLabel
+    && a.animationsEnabled === b.animationsEnabled
+    && a.presentationEmpty === b.presentationEmpty
+    && (a.actionableSelectedIds.length > 0) === (b.actionableSelectedIds.length > 0)
+    && (a.actionableSelectedPackageIds.length > 0) === (b.actionableSelectedPackageIds.length > 0)
+    && (a.actionableSelectedPackageIds.length === 1 && a.actionableSelectedIds.length === 1) === (b.actionableSelectedPackageIds.length === 1 && b.actionableSelectedIds.length === 1);
+});
 
 function tableState(model: DownloadsViewModel): ReactElement | null {
   if (model.empty) return <div className="downloads-empty-state" data-visual-region="downloads-empty-state" role="row"><div role="cell"><strong>Noch keine Downloads</strong><span>Füge Links hinzu, um den ersten Download zu starten.</span></div></div>;
@@ -271,7 +319,7 @@ export function DownloadsContent({ actions, model }: { actions: DownloadsViewAct
   );
 }
 
-export function DownloadsFooter({ actions, model }: { actions: DownloadsViewActions; model: DownloadsViewModel }): ReactElement {
+export const DownloadsFooter = memo(function DownloadsFooter({ actions, model }: { actions: DownloadsViewActions; model: DownloadsViewModel }): ReactElement {
   return (
     <footer className="downloads-footer" data-visual-region="downloads-pagination">
       <span>{model.paginationLabel}</span>
@@ -279,7 +327,13 @@ export function DownloadsFooter({ actions, model }: { actions: DownloadsViewActi
       <span>{model.running ? model.paused ? "Pausiert" : "Download läuft" : "Bereit"}</span>
     </footer>
   );
-}
+}, (previous, next) => (
+  previous.actions === next.actions
+  && previous.model.paginationLabel === next.model.paginationLabel
+  && previous.model.limited === next.model.limited
+  && previous.model.running === next.model.running
+  && previous.model.paused === next.model.paused
+));
 
 export function DownloadsView({ actions, model }: { actions: DownloadsViewActions; model: DownloadsViewModel }): ReactElement {
   return (

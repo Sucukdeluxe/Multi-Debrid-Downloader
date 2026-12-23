@@ -1,19 +1,24 @@
-import type { ReactElement } from "react";
+import { memo, type ReactElement } from "react";
 import type { AccountSelectionMode } from "../../../shared/account-usage-rules";
+
+const integerFormatters = {
+  de: new Intl.NumberFormat("de-DE", { maximumFractionDigits: 0 }),
+  en: new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 })
+};
 
 export interface AccountPriorityModel {
   mode: AccountSelectionMode;
   accounts: readonly { id: string; label: string; mode: string; status: string }[];
 }
 
-export function AccountPriorityControls({ provider, model, busy, onModeChange, onMove }: {
+export const AccountPriorityControls = memo(function AccountPriorityControls({ provider, model, busy, onModeChange, onMove }: {
   provider: string;
   model: AccountPriorityModel;
   busy: boolean;
   onModeChange?: (provider: string, mode: AccountSelectionMode) => void;
   onMove?: (provider: string, accountId: string, targetId: string) => void;
 }): ReactElement {
-  const locale = typeof document !== "undefined" && document.documentElement.lang === "de" ? "de-DE" : "en-US";
+  const formatter = typeof document !== "undefined" && document.documentElement.lang === "de" ? integerFormatters.de : integerFormatters.en;
   return <details className="settings-account-priority" onDragStart={(event) => event.stopPropagation()} onDragOver={(event) => event.stopPropagation()} onDrop={(event) => event.stopPropagation()}>
     <summary>Account-Reihenfolge</summary>
     <fieldset disabled={busy} className="settings-account-priority-mode">
@@ -37,7 +42,7 @@ export function AccountPriorityControls({ provider, model, busy, onModeChange, o
             if (source.provider === provider && model.accounts.some((candidate) => candidate.id === source.id)) onMove?.(provider, source.id, account.id);
           } catch {}
         }}>
-        <span className="settings-account-priority-identity"><span aria-hidden="true">{(index + 1).toLocaleString(locale)}.</span> <span>{account.label}</span><small>{account.mode} · {account.status}</small></span>
+        <span className="settings-account-priority-identity"><span aria-hidden="true">{formatter.format(index + 1)}.</span> <span>{account.label}</span><small>{account.mode} · {account.status}</small></span>
         <span className="settings-provider-order-actions">
           <button type="button" disabled={busy || !onMove || index === 0} aria-label={`${account.label} nach oben`} onClick={() => onMove?.(provider, account.id, model.accounts[index - 1].id)}>↑</button>
           <button type="button" disabled={busy || !onMove || index === model.accounts.length - 1} aria-label={`${account.label} nach unten`} onClick={() => onMove?.(provider, account.id, model.accounts[index + 1].id)}>↓</button>
@@ -46,4 +51,4 @@ export function AccountPriorityControls({ provider, model, busy, onModeChange, o
     </ol>
     {model.accounts.length === 0 ? <p>Keine Accounts vorhanden.</p> : null}
   </details>;
-}
+});

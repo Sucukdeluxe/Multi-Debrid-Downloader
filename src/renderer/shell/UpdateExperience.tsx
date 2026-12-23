@@ -1,4 +1,4 @@
-import { useState, type ReactElement } from "react";
+import { memo, useState, type ReactElement } from "react";
 import type { UpdateInstallProgress } from "../../shared/types";
 import { Dialog } from "../ui/Dialog";
 
@@ -34,7 +34,7 @@ const activeStates = new Set<UpdateExperienceState>([
   "launching"
 ]);
 
-export function UpdateExperience({
+export const UpdateExperience = memo(function UpdateExperience({
   available,
   latestTag,
   currentVersion,
@@ -138,4 +138,4 @@ export function UpdateExperience({
       ) : null}
     </>
   );
-}
+});

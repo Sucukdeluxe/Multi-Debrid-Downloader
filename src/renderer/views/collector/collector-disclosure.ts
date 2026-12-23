@@ -7,13 +7,20 @@ export function getCollectorDisclosurePinnedIds(
   previousVisibleIds: readonly string[],
   previousCollapsed: ReadonlyMap<string, boolean>,
   nextRows: readonly CollectorDisclosureRow[],
-  enabled: boolean
+  enabled: boolean,
+  nextCollapsedMap?: ReadonlyMap<string, boolean>
 ): string[] {
   if (!enabled || previousVisibleIds.length === 0) return [];
-  const nextCollapsed = new Map(nextRows.map((row) => [row.id, row.collapsed]));
-  return previousVisibleIds.filter((id) => previousCollapsed.has(id)
-    && nextCollapsed.has(id)
-    && previousCollapsed.get(id) !== nextCollapsed.get(id));
+  const nextCollapsed = nextCollapsedMap ?? new Map(nextRows.map((row) => [row.id, row.collapsed]));
+  const result: string[] = [];
+  for (let i = 0; i < previousVisibleIds.length; i += 1) {
+    const id = previousVisibleIds[i];
+    const prev = previousCollapsed.get(id);
+    if (prev === undefined) continue;
+    const next = nextCollapsed.get(id);
+    if (next !== undefined && prev !== next) result.push(id);
+  }
+  return result;
 }
 
 export function getCollectorDisclosureViewportIds(
@@ -32,7 +39,20 @@ export function getCollectorFocusPackageId(
   ranges: readonly { id: string; focusIndexStart: number; focusCount: number }[],
   focusIndex: number
 ): string | null {
-  return ranges.find((range) => focusIndex >= range.focusIndexStart && focusIndex < range.focusIndexStart + range.focusCount)?.id ?? null;
+  let low = 0;
+  let high = ranges.length - 1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    const range = ranges[mid];
+    if (focusIndex < range.focusIndexStart) {
+      high = mid - 1;
+    } else if (focusIndex >= range.focusIndexStart + range.focusCount) {
+      low = mid + 1;
+    } else {
+      return range.id;
+    }
+  }
+  return null;
 }
 
 export function resolveCollectorTransitionPins(current: readonly string[], fresh: readonly string[], maximum = 8): string[] {
