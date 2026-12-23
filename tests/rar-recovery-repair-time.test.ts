@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { extractPackageArchives } from "../src/main/extractor";
 import { keepFilePageCacheWarm } from "../src/main/file-cache-warmup";
 import { rarRecoveryAttemptTimeoutMs, rarRecoveryTotalTimeoutMs, withRecoveredRar } from "../src/main/rar-recovery";
@@ -14,6 +14,17 @@ const HAS_RAR = fsSync.existsSync(RAR_BIN);
 const MIB = 1024 ** 2;
 const GIB = 1024 ** 3;
 const roots: string[] = [];
+let isolatedTemp = "";
+
+beforeAll(async () => {
+  isolatedTemp = await fs.mkdtemp(path.join(os.tmpdir(), "mdd-rr-temp-"));
+  for (const name of ["TEMP", "TMP", "TMPDIR"]) vi.stubEnv(name, isolatedTemp);
+});
+
+afterAll(async () => {
+  vi.unstubAllEnvs();
+  await fs.rm(isolatedTemp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
 
 afterEach(async () => {
   for (const root of roots.splice(0)) {
