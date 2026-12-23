@@ -73,6 +73,7 @@ describe("Real-Debrid accounts that release a file on the second request", () =>
     for (let index = 0; index < 6; index += 1) expect(await ask(service, link(`locked-${index}`))).toContain("real_debrid_file_cooldown");
     expect(isRealDebridSustainedFairUse()).toBe(true);
     locked = false;
+    await vi.advanceTimersByTimeAsync(61_000);
     expect(await ask(service, link("released"))).toMatch(/^rda_(four|five|six)$/);
     expect(calls.filter((call) => call.link === link("released")).length).toBeLessThanOrEqual(5);
     expect(isRealDebridSustainedFairUse()).toBe(false);

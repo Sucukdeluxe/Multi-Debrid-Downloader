@@ -713,6 +713,9 @@ export function resetRealDebridFairUseRuntimeState(): void {
   realDebridAccountLastHosterRefusalAt.clear();
   realDebridFailedHosterSweeps = 0;
   realDebridLastHosterSweepAt = 0;
+  realDebridLastFullLockAt = 0;
+  realDebridFullLocks = 0;
+  realDebridLockedAccounts.clear();
   wakeRealDebridFairUsePacingWaiters();
   for (const [accountId, detail] of realDebridAccountCooldowns) {
     if (/fair[ _-]?use/i.test(detail.message)) {
@@ -835,6 +838,40 @@ const REAL_DEBRID_HOSTER_OUTAGE_SWEEP_INTERVAL_MS = 15_000;
 const realDebridAccountLastHosterRefusalAt = new Map<string, number>();
 let realDebridFailedHosterSweeps = 0;
 let realDebridLastHosterSweepAt = 0;
+const REAL_DEBRID_LOCKED_FILES_BEFORE_QUICK_CHECK = 2;
+const REAL_DEBRID_FULL_CHECK_INTERVAL_MS = 60_000;
+const REAL_DEBRID_QUICK_CHECK_PACING_MS = 1_000;
+let realDebridLastFullLockAt = 0;
+let realDebridFullLocks = 0;
+const realDebridLockedAccounts = new Set<string>();
+
+function refusedRealDebridHosterRecently(accountId: string, now = Date.now()): boolean {
+  return now - (realDebridAccountLastHosterRefusalAt.get(accountId) || 0) < REAL_DEBRID_HOSTER_REFUSAL_DEPRIORITY_MS;
+}
+
+function isRealDebridQuickCheckActive(now = Date.now()): boolean {
+  return realDebridFullLocks >= REAL_DEBRID_LOCKED_FILES_BEFORE_QUICK_CHECK
+    && now - realDebridLastFullLockAt < REAL_DEBRID_FULL_CHECK_INTERVAL_MS
+    && [...realDebridAccountLastHosterRefusalAt.keys()].some((accountId) => refusedRealDebridHosterRecently(accountId, now));
+}
+
+function noteRealDebridFullLock(): void {
+  realDebridFullLocks += 1;
+  realDebridLastFullLockAt = Date.now();
+}
+
+function lockRealDebridFile(link: string, accountLabel: string, attempts: number, error: unknown, details: string[]): Error {
+  const canonicalLocked = canonicalRealDebridLink(link);
+  if (canonicalLocked !== realDebridLastConsecutiveFairUseLink) {
+    realDebridConsecutiveFairUseFiles += 1;
+    realDebridLastConsecutiveFairUseLink = canonicalLocked;
+  }
+  const reason = error instanceof RealDebridUnlockedLinkError ? `, ${error.message}` : attempts === 0 ? ", Kurzprüfung" : "";
+  const parkMs = noteRealDebridLockedFile(link);
+  const accountsTrace = details.length > 0 ? ` [${details.join(", ")}]` : "";
+  logger.info(`Real-Debrid ${accountLabel}: Fair Use, ${attempts} Versuche ohne Freigabe${reason}, neuer Versuch in ${Math.round(parkMs / 60_000)} min: ${filenameFromUrl(link) || link}${accountsTrace}`);
+  return new Error(`real_debrid_file_cooldown:${parkMs}:Real-Debrid: Datei derzeit nicht freigegeben (Fair Use)`);
+}
 
 function wakeRealDebridFairUsePacingWaiters(): void {
   for (const wake of realDebridFairUsePacingWaiters) {
@@ -901,7 +938,7 @@ function noteRealDebridUnlockedFile(link: string): number {
 function reserveRealDebridFairUsePacingWait(now = Date.now()): number {
   if (!isRealDebridFairUseProbing(now)) return 0;
   const waitMs = Math.min(Math.max(0, realDebridFairUsePacing.nextAt - now), REAL_DEBRID_FAIR_USAGE_PACING_MAX_WAIT_MS);
-  realDebridFairUsePacing.nextAt = now + waitMs + REAL_DEBRID_FAIR_USAGE_PACING_MS;
+  realDebridFairUsePacing.nextAt = now + waitMs + (isRealDebridQuickCheckActive(now) ? REAL_DEBRID_QUICK_CHECK_PACING_MS : REAL_DEBRID_FAIR_USAGE_PACING_MS);
   return waitMs;
 }
 
@@ -5084,7 +5121,7 @@ export class DebridService {
         break;
       }
       const notRefusedRecently = lastHosterRefusal
-        ? available.filter((candidate) => Date.now() - (realDebridAccountLastHosterRefusalAt.get(candidate.id) || 0) >= REAL_DEBRID_HOSTER_REFUSAL_DEPRIORITY_MS)
+        ? available.filter((candidate) => !refusedRealDebridHosterRecently(candidate.id))
         : [];
       const answering = notRefusedRecently.length > 0 ? notRefusedRecently : available;
       const delivering = answering.filter((candidate) => !refusesRealDebridDownload(candidate.id, link));
@@ -5108,6 +5145,10 @@ export class DebridService {
         traceConversionPhase({ phase: "account-ok", provider: "realdebrid", account: account.label, workMs: Date.now() - accountStartedAt, outcome: "ok" });
         realDebridAccountCooldowns.delete(account.id);
         realDebridAccountLastFairUseAt.delete(account.id);
+        if (lastHosterRefusal) {
+          realDebridLockedAccounts.delete(account.id);
+          realDebridFullLocks = 0;
+        }
         realDebridConsecutiveFairUseFiles = 0;
         realDebridLastConsecutiveFairUseLink = "";
         realDebridFailedHosterSweeps = 0;
@@ -5143,6 +5184,7 @@ export class DebridService {
           lastFairUsageError = error;
           lastFairUsageAccountLabel = account.label;
           realDebridAccountLastFairUseAt.set(account.id, Date.now());
+          realDebridLockedAccounts.add(account.id);
           realDebridConsecutiveSuccessFiles = 0;
           fairUsageDetails.push(`${account.label}:${describeRealDebridRefusal(error)}`);
           realDebridStickyAccountId = "";
@@ -5156,16 +5198,8 @@ export class DebridService {
             await sleepWithSignal(REAL_DEBRID_FAIR_USAGE_RETRY_MS, signal);
             continue;
           }
-          const reason = error instanceof RealDebridUnlockedLinkError ? `, ${error.message}` : "";
-          const canonicalLocked = canonicalRealDebridLink(link);
-          if (canonicalLocked !== realDebridLastConsecutiveFairUseLink) {
-            realDebridConsecutiveFairUseFiles += 1;
-            realDebridLastConsecutiveFairUseLink = canonicalLocked;
-          }
-          const parkMs = noteRealDebridLockedFile(link);
-          const accountsTrace = fairUsageDetails.length > 0 ? ` [${fairUsageDetails.join(", ")}]` : "";
-          logger.info(`Real-Debrid ${account.label}: Fair Use, ${fairUsage.attempts} Versuche ohne Freigabe${reason}, neuer Versuch in ${Math.round(parkMs / 60_000)} min: ${filenameFromUrl(link) || link}${accountsTrace}`);
-          throw new Error(`real_debrid_file_cooldown:${parkMs}:Real-Debrid: Datei derzeit nicht freigegeben (Fair Use)`);
+          noteRealDebridFullLock();
+          throw lockRealDebridFile(link, account.label, fairUsage.attempts, error, fairUsageDetails);
         }
         if (this.isRealDebridHosterRefusal(error)) {
           lastHosterRefusal = error;
@@ -5178,6 +5212,12 @@ export class DebridService {
           if (realDebridFailedHosterSweeps >= REAL_DEBRID_HOSTER_OUTAGE_SWEEPS
             && Date.now() - realDebridLastHosterSweepAt < REAL_DEBRID_HOSTER_OUTAGE_SWEEP_INTERVAL_MS) {
             throw error;
+          }
+          if (isRealDebridQuickCheckActive()
+            && this.getAvailableRealDebridAccounts(settings).every((candidate) => attempted.has(candidate.id)
+              || realDebridLockedAccounts.has(candidate.id)
+              || refusedRealDebridHosterRecently(candidate.id))) {
+            throw lockRealDebridFile(link, account.label, fairUsage.attempts, lastFairUsageError, fairUsageDetails);
           }
           continue;
         }
@@ -5208,16 +5248,8 @@ export class DebridService {
       }
     }
     if (lastFairUsageError) {
-      const reason = lastFairUsageError instanceof RealDebridUnlockedLinkError ? `, ${lastFairUsageError.message}` : "";
-      const canonicalLocked = canonicalRealDebridLink(link);
-      if (canonicalLocked !== realDebridLastConsecutiveFairUseLink) {
-        realDebridConsecutiveFairUseFiles += 1;
-        realDebridLastConsecutiveFairUseLink = canonicalLocked;
-      }
-      const parkMs = noteRealDebridLockedFile(link);
-      const accountsTrace = fairUsageDetails.length > 0 ? ` [${fairUsageDetails.join(", ")}]` : "";
-      logger.info(`Real-Debrid ${lastFairUsageAccountLabel || "Pool"}: Fair Use, ${fairUsage.attempts} Versuche ohne Freigabe${reason}, neuer Versuch in ${Math.round(parkMs / 60_000)} min: ${filenameFromUrl(link) || link}${accountsTrace}`);
-      throw new Error(`real_debrid_file_cooldown:${parkMs}:Real-Debrid: Datei derzeit nicht freigegeben (Fair Use)`);
+      noteRealDebridFullLock();
+      throw lockRealDebridFile(link, lastFairUsageAccountLabel || "Pool", fairUsage.attempts, lastFairUsageError, fairUsageDetails);
     }
     if (lastHosterRefusal) {
       realDebridFailedHosterSweeps += 1;
