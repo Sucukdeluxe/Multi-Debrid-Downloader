@@ -132,7 +132,9 @@ type ActiveTask = {
   itemId: string;
   packageId: string;
   abortController: AbortController;
-  abortReason: "stop" | "cancel" | "reconnect" | "package_toggle" | "stall" | "shutdown" | "reset" | "offline_skip" | "none";
+  abortReason: "stop" | "cancel" | "reconnect" | "package_toggle" | "stall" | "shutdown" | "reset" | "offline_skip" | "account_switch" | "none";
+  accountSwitchSample?: { at: number; bytes: number };
+  accountSwitchCheckedAt?: number;
   resumable: boolean;
   nonResumableCounted: boolean;
   freshRetryUsed?: boolean;
@@ -149,6 +151,11 @@ type ActiveTask = {
   phaseDeadlineAt?: number;
   lastProgressAt?: number;
 };
+
+const ACCOUNT_SWITCH_SAMPLE_MS = 20_000;
+const ACCOUNT_SWITCH_RECHECK_MS = 2 * 60_000;
+const ACCOUNT_SWITCH_MIN_BYTES_PER_SECOND = 3 * 1024 * 1024;
+const ACCOUNT_SWITCH_MIN_REMAINING_SECONDS = 60;
 
 const DOWNLOAD_ACCOUNT_PROVIDERS: readonly DebridProvider[] = [
   "realdebrid",
@@ -507,7 +514,7 @@ export function resolveUnrestrictTimeoutBudgetMs(
     return total
       + Math.max(baseTimeoutMs, realDebridAccountAttemptTimeoutMs * accountCount)
       + REAL_DEBRID_FAIR_USAGE_PACING_MAX_WAIT_MS
-      + (REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS - 1) * (REAL_DEBRID_FAIR_USAGE_RETRY_MS + realDebridAccountAttemptTimeoutMs);
+      + Math.max(REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS - 1, accountCount) * (REAL_DEBRID_FAIR_USAGE_RETRY_MS + realDebridAccountAttemptTimeoutMs);
   }, 0);
   return Math.max(baseTimeoutMs, Math.min(Number.MAX_SAFE_INTEGER, budgetMs));
 }
@@ -2390,6 +2397,54 @@ export class DownloadManager extends EventEmitter {
       && refusesRealDebridDownload(accountId!, item.url, now)
       && !isRealDebridSustainedFairUse()
       && getAvailableRealDebridAccounts(this.settings, now).some((account) => account.id !== accountId && !refusesRealDebridDownload(account.id, item.url, now));
+  }
+
+  private switchSlowDownloadsFromPausedAccounts(now: number): void {
+    if (!this.session.running || this.session.paused || this.getEffectiveSpeedLimitKbps() > 0) return;
+    for (const active of this.activeTasks.values()) {
+      const item = this.session.items[active.itemId];
+      if (!item
+        || item.status !== "downloading"
+        || item.provider !== "realdebrid"
+        || active.abortController.signal.aborted
+        || !this.shouldReplaceRealDebridLink(item, item.providerAccountId, now)) {
+        active.accountSwitchSample = undefined;
+        continue;
+      }
+      const bytes = Math.max(0, item.downloadedBytes || 0);
+      const sample = active.accountSwitchSample;
+      if (sample && now - sample.at < ACCOUNT_SWITCH_SAMPLE_MS) continue;
+      active.accountSwitchSample = { at: now, bytes };
+      if (!sample || now - (active.accountSwitchCheckedAt || 0) < ACCOUNT_SWITCH_RECHECK_MS) continue;
+      const bytesPerSecond = Math.max(0, bytes - sample.bytes) * 1000 / (now - sample.at);
+      const remainingSeconds = Math.max(0, (item.totalBytes || 0) - bytes) / Math.max(1, bytesPerSecond);
+      if (bytesPerSecond >= ACCOUNT_SWITCH_MIN_BYTES_PER_SECOND || remainingSeconds < ACCOUNT_SWITCH_MIN_REMAINING_SECONDS) continue;
+      active.accountSwitchCheckedAt = now;
+      void this.switchDownloadAccount(active, item);
+    }
+  }
+
+  private async switchDownloadAccount(active: ActiveTask, item: DownloadItem): Promise<void> {
+    const controller = active.abortController;
+    const previousAccountId = item.providerAccountId;
+    try {
+      const replacement = await this.debridService.unrestrictLink(item.url, controller.signal, undefined, "realdebrid");
+      if (controller.signal.aborted
+        || active.abortController !== controller
+        || this.activeTasks.get(item.id) !== active
+        || item.status !== "downloading"
+        || replacement.provider !== "realdebrid"
+        || !replacement.directUrl
+        || !replacement.sourceAccountId
+        || replacement.sourceAccountId === previousAccountId) return;
+      this.cachedDirectLinkByItem.set(item.id, { unrestricted: replacement, cachedAt: nowMs(), url: item.url, reuseCount: 0 });
+      active.abortReason = "account_switch";
+      controller.abort("account_switch");
+    } catch (error) {
+      this.logPackageForItem(item, "INFO", "Kein anderes Real-Debrid-Konto für laufenden Download", {
+        error: compactErrorText(error)
+      });
+    }
   }
 
   private dropCachedDirectLinkAfterFailedAttempts(item: DownloadItem): void {
@@ -12648,6 +12703,7 @@ export class DownloadManager extends EventEmitter {
         this.updateStatisticsActivity(nowMs());
 
         this.runGlobalStallWatchdog(now);
+        this.switchSlowDownloadsFromPausedAccounts(now);
 
         const queuePresence = this.activeTasks.size === 0 ? this.getQueuePresence(now) : { hasImmediate: true, hasDelayed: false };
         const downloadsComplete = this.activeTasks.size === 0 && !queuePresence.hasImmediate && !queuePresence.hasDelayed;
@@ -13909,6 +13965,24 @@ export class DownloadManager extends EventEmitter {
           });
         } else if (reason === "reset") {
           this.retryStateByItem.delete(item.id);
+        } else if (reason === "account_switch") {
+          this.logPackageForItem(item, "WARN", "Download wechselt das Real-Debrid-Konto", {
+            previousAccount: item.providerAccountLabel || "",
+            downloadedBytes: item.downloadedBytes
+          });
+          const partialPath = this.claimedTargetPathByItem.get(item.id) || String(item.targetPath || "").trim();
+          if (partialPath) {
+            try { fs.rmSync(partialPath, { force: true }); } catch {  }
+          }
+          this.releaseTargetPath(item.id);
+          item.downloadedBytes = 0;
+          item.progressPercent = 0;
+          item.totalBytes = null;
+          this.dropItemContribution(item.id);
+          this.queueRetry(item, active, 0, "Anderes Real-Debrid-Konto, Download startet neu");
+          this.persistSoon();
+          this.emitState();
+          return;
         } else if (reason === "offline_skip") {
           this.logPackageForItem(item, "WARN", "Download wegen Offline-Link im Zusammenhang übersprungen", {
             reason

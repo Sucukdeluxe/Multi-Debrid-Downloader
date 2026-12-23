@@ -186,6 +186,81 @@ describe("Real-Debrid account whose downloads are rejected", () => {
     expect(accounts).toEqual(["rda_one", "rda_one", "rda_one", "rda_two", "rda_two", "rda_two", "rda_two"]);
   });
 
+  async function startHangingDownload(replacementAccount: string) {
+    const { internal, items, start } = fixture();
+    const payload = Buffer.alloc(65536, 43);
+    const item = items[0];
+    let current = "rda_one";
+    internal.debridService.unrestrictLink = vi.fn(async (url: string) => ({ fileName: path.basename(url), directUrl: `https://download.example.test/${current}/${path.basename(url)}`, fileSize: payload.length, retriesUsed: 0, provider: "realdebrid", providerLabel: "Real-Debrid", sourceAccountId: current, sourceAccountLabel: current }));
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const headers = { "Content-Length": String(payload.length), "Accept-Ranges": "bytes" };
+      if (!String(url).includes("rda_one")) return new Response(payload, { headers });
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(payload.subarray(0, 4096));
+          init?.signal?.addEventListener("abort", () => controller.error(new Error("aborted")), { once: true });
+        }
+      }), { headers });
+    }));
+    const running = start(item);
+    await vi.waitFor(() => expect(item.status).toBe("downloading"));
+    await vi.waitFor(() => expect(globalThis.fetch).toHaveBeenCalled());
+    current = replacementAccount;
+    return { internal, item, payload, running, start };
+  }
+
+  it("moves a crawling download from the paused account to another one and finishes it there", async () => {
+    const { internal, item, payload, running, start } = await startHangingDownload("rda_two");
+    const now = Date.now();
+    internal.switchSlowDownloadsFromPausedAccounts(now);
+    internal.switchSlowDownloadsFromPausedAccounts(now + 25_000);
+    expect(internal.debridService.unrestrictLink).toHaveBeenCalledTimes(1);
+    blockAccount("rda_one");
+    internal.switchSlowDownloadsFromPausedAccounts(now + 30_000);
+    internal.switchSlowDownloadsFromPausedAccounts(now + 55_000);
+    await running;
+    expect(item.status).toBe("queued");
+    expect(item.downloadedBytes).toBe(0);
+    await start(item);
+    expect(item.status).toBe("completed");
+    expect(item.providerAccountId).toBe("rda_two");
+    expect(fs.readFileSync(item.targetPath)).toEqual(payload);
+    expect(internal.debridService.unrestrictLink).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves the crawling download alone if only the paused account delivers the file", async () => {
+    const { internal, item, running } = await startHangingDownload("rda_one");
+    const now = Date.now();
+    blockAccount("rda_one");
+    for (let second = 0; second <= 100; second += 5) {
+      internal.switchSlowDownloadsFromPausedAccounts(now + second * 1000);
+      await Promise.resolve();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(item.status).toBe("downloading");
+    expect(internal.debridService.unrestrictLink).toHaveBeenCalledTimes(2);
+    const active = internal.activeTasks.get(item.id);
+    active.abortReason = "stop";
+    active.abortController.abort("stop");
+    await running;
+  });
+
+  it("does not touch a paused account's download that still runs fast", async () => {
+    const { internal, item, running } = await startHangingDownload("rda_two");
+    const now = Date.now();
+    blockAccount("rda_one");
+    item.totalBytes = 2_000_000_000;
+    for (let step = 0; step < 5; step += 1) {
+      item.downloadedBytes = step * 250_000_000;
+      internal.switchSlowDownloadsFromPausedAccounts(now + step * 25_000);
+    }
+    expect(internal.debridService.unrestrictLink).toHaveBeenCalledTimes(1);
+    const active = internal.activeTasks.get(item.id);
+    active.abortReason = "stop";
+    active.abortController.abort("stop");
+    await running;
+  });
+
   it("keeps the link while no other account can take over", async () => {
     const { internal, items, start } = fixture();
     internal.settings.realDebridDisabledAccountIds = ["rda_two", "rda_three"];

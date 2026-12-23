@@ -814,6 +814,7 @@ function setRealDebridAccountCooldown(
 
 export const REAL_DEBRID_FAIR_USAGE_RETRY_MS = 500;
 export const REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS = 4;
+export const REAL_DEBRID_FAIR_USAGE_ATTEMPTS_PER_ACCOUNT = 2;
 export const REAL_DEBRID_FAIR_USAGE_FILE_PARK_STEPS_MS = [10, 10, 20, 30, 60, 120].map((minutes) => minutes * 60_000);
 export const REAL_DEBRID_FAIR_USAGE_PACING_MS = 6_000;
 export const REAL_DEBRID_FAIR_USAGE_PACING_MAX_WAIT_MS = 30_000;
@@ -5064,10 +5065,10 @@ export class DebridService {
     let lastHosterRefusal: unknown = null;
     let lastFairUsageAccountLabel = "";
     const initialAvailableCount = this.getAvailableRealDebridAccounts(settings).length;
-    const sustainedFairUse = realDebridConsecutiveFairUseFiles >= 5;
-    const totalFairUsageBudget = sustainedFairUse
-      ? Math.max(1, initialAvailableCount)
-      : Math.max(REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS, initialAvailableCount > 1 ? initialAvailableCount + 1 : REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS);
+    const perAccountFairUsageLimit = initialAvailableCount > 1 || realDebridConsecutiveFairUseFiles >= 5
+      ? REAL_DEBRID_FAIR_USAGE_ATTEMPTS_PER_ACCOUNT
+      : REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS;
+    const totalFairUsageBudget = perAccountFairUsageLimit * Math.max(1, initialAvailableCount);
     if (initialAvailableCount > 0) {
       const pacingWaitMs = reserveRealDebridFairUsePacingWait();
       if (pacingWaitMs > 0) {
@@ -5092,12 +5093,6 @@ export class DebridService {
         ? orderAccountsByRule(candidates, settings.accountUsageRules.realdebrid)[0]
         : this.selectRealDebridAccount(candidates, available);
       attempted.add(account.id);
-      const hasOtherAccounts = available.length > 1;
-      const perAccountFairUsageLimit = sustainedFairUse
-        ? 1
-        : (hasOtherAccounts
-          ? (attempted.size === 1 ? 2 : 1)
-          : Math.max(1, totalFairUsageBudget - fairUsage.attempts));
       realDebridInFlight.set(account.id, (realDebridInFlight.get(account.id) || 0) + 1);
       recordAccountRuntimeAttempt("realdebrid", account.id);
       const accountStartedAt = Date.now();
