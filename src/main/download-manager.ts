@@ -6003,6 +6003,7 @@ export class DownloadManager extends EventEmitter {
           logger.info(`Archive nach dem Entpacken entfernt: pkg=${pkg.name}, entfernt=${removed}`);
           this.logPackageForPackage(pkg, "INFO", "Archive nach dem Entpacken entfernt", { removed });
           this.retryDiskWaitingPackages(nowMs(), true);
+          this.persistSoon();
         }
       })
       .catch((error) => {
@@ -17578,6 +17579,7 @@ export class DownloadManager extends EventEmitter {
               }
               hybridResolvedItems.delete(progress.archiveName);
               hybridStartTimes.delete(progress.archiveName);
+              if (progress.archiveSuccess === true) this.queueExtractedArchiveCleanup(packageId);
               const done = currentCount;
               if (done < progress.total) {
                 pkg.postProcessLabel = `Entpacken (${done}/${progress.total}) - Nächstes Archiv...`;
@@ -17791,6 +17793,7 @@ export class DownloadManager extends EventEmitter {
           entry.updatedAt = updatedAt;
         }
       }
+      if (result.extracted > 0) this.queueExtractedArchiveCleanup(packageId);
       return result.extracted;
     } catch (error) {
       const errorText = String(error || "");
