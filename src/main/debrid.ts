@@ -10,6 +10,7 @@ import { APP_VERSION, REQUEST_RETRIES } from "./constants";
 import { DEEPBRID_ACCOUNT_ID, DeepbridClient } from "./deepbrid";
 import { pruneAccountRuntimeSession, recordAccountRuntimeAttempt, recordAccountRuntimeFailure, recordAccountRuntimeSuccess, resetAccountRuntimeSessionForProvider } from "./account-runtime";
 import { logger } from "./logger";
+import { pruneRealDebridDownloadRejections, refusesRealDebridDownload, resetRealDebridDownloadRejections } from "./realdebrid-download-rejections";
 import { logAccountRotation } from "./account-rotation-log";
 import { traceConversionPhase } from "./conversion-trace";
 import { RealDebridApiError, RealDebridClient, UnrestrictedLink } from "./realdebrid";
@@ -622,6 +623,7 @@ interface DebridServiceOptions {
   allDebridWebUnrestrict?: AllDebridWebUnrestrictor;
   realDebridWebUnrestrict?: RealDebridWebUnrestrictor;
   bestDebridWebUnrestrict?: BestDebridWebUnrestrictor;
+  realDebridActiveDownloads?: (accountId: string) => number;
 }
 
 function cloneSettings(settings: AppSettings): AppSettings {
@@ -740,11 +742,13 @@ export function resetRealDebridRuntimeStateForTests(): void {
   realDebridStickyAccountId = "";
   realDebridStickyCount = 0;
   skippedProviderLoggedAt.clear();
+  resetRealDebridDownloadRejections();
   resetRealDebridFairUseRuntimeState();
   resetAccountRuntimeSessionForProvider("realdebrid");
 }
 
 export function pruneRealDebridRuntimeStateForAccounts(activeAccountIds: Set<string>): void {
+  pruneRealDebridDownloadRejections(activeAccountIds);
   for (const accountId of realDebridAccountCooldowns.keys()) {
     if (!activeAccountIds.has(accountId)) {
       realDebridAccountCooldowns.delete(accountId);
@@ -4986,18 +4990,20 @@ export class DebridService {
     return Boolean(this.shouldUseBestDebridWeb(settings) || settings.bestToken.trim());
   }
 
-  private selectRealDebridAccount(accounts: RealDebridAccountEntry[]): RealDebridAccountEntry {
+  private selectRealDebridAccount(accounts: RealDebridAccountEntry[], rotation: RealDebridAccountEntry[]): RealDebridAccountEntry {
     const now = Date.now();
     const freshAccounts = accounts.filter((account) => now - (realDebridAccountLastFairUseAt.get(account.id) || 0) >= REAL_DEBRID_ACCOUNT_FAIR_USE_DEPRIORITY_MS);
     const pool = freshAccounts.length > 0 ? freshAccounts : accounts;
-    const minimumInFlight = Math.min(...pool.map((account) => realDebridInFlight.get(account.id) || 0));
-    const leastBusy = pool.filter((account) => (realDebridInFlight.get(account.id) || 0) === minimumInFlight);
+    const load = new Map(pool.map((account) => [account.id, (realDebridInFlight.get(account.id) || 0) + (this.options.realDebridActiveDownloads?.(account.id) || 0)]));
+    const minimumLoad = Math.min(...load.values());
+    const leastBusy = pool.filter((account) => load.get(account.id) === minimumLoad);
     const sticky = leastBusy.find((account) => account.id === realDebridStickyAccountId);
     if (sticky && realDebridStickyCount < REAL_DEBRID_STICKY_LINKS) {
       return sticky;
     }
-    const selected = leastBusy[realDebridRotationCursor % leastBusy.length];
-    return selected;
+    const ids = new Set(leastBusy.map((account) => account.id));
+    const next = rotation.map((_, offset) => rotation[(realDebridRotationCursor + offset) % rotation.length]).find((account) => ids.has(account.id));
+    return next || leastBusy[0];
   }
 
   private isRealDebridHosterRefusal(error: unknown): boolean {
@@ -5079,10 +5085,12 @@ export class DebridService {
       const notRefusedRecently = lastHosterRefusal
         ? available.filter((candidate) => Date.now() - (realDebridAccountLastHosterRefusalAt.get(candidate.id) || 0) >= REAL_DEBRID_HOSTER_REFUSAL_DEPRIORITY_MS)
         : [];
-      const candidates = notRefusedRecently.length > 0 ? notRefusedRecently : available;
+      const answering = notRefusedRecently.length > 0 ? notRefusedRecently : available;
+      const delivering = answering.filter((candidate) => !refusesRealDebridDownload(candidate.id, link));
+      const candidates = delivering.length > 0 ? delivering : answering;
       const account = settings.accountUsageRules?.realdebrid?.mode === "priority"
         ? orderAccountsByRule(candidates, settings.accountUsageRules.realdebrid)[0]
-        : this.selectRealDebridAccount(candidates);
+        : this.selectRealDebridAccount(candidates, available);
       attempted.add(account.id);
       const hasOtherAccounts = available.length > 1;
       const perAccountFairUsageLimit = sustainedFairUse

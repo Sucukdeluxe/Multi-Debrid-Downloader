@@ -51,6 +51,7 @@ import {
 import { REQUEST_RETRIES, SAMPLE_VIDEO_EXTENSIONS, SPEED_WINDOW_SECONDS, WRITE_BUFFER_SIZE, WRITE_FLUSH_TIMEOUT_MS, ALLOCATION_UNIT_SIZE, STREAM_HIGH_WATER_MARK, DISK_BUSY_THRESHOLD_MS, DISK_BUSY_STATUS_THRESHOLD_MS } from "./constants";
 import { parseCollectorInput } from "./link-parser";
 import { chooseFocusedPackageCandidate, choosePackageCandidate, type PackageFocusCandidate } from "./package-spread";
+import { noteRealDebridDownloadRejection, noteRealDebridDownloadSuccess, refusesRealDebridDownload } from "./realdebrid-download-rejections";
 import { RealDebridDownloadBackoffError, RealDebridRepresentationChangedError, getRealDebridDownloadRetryDelay, shouldRelinkAfterRepresentationChange } from "./download-server-backoff";
 import { getProcessingBudget } from "./processing-budget";
 
@@ -2366,12 +2367,29 @@ export class DownloadManager extends EventEmitter {
       || now - entry.cachedAt >= DownloadManager.DIRECT_LINK_CACHE_TTL_MS
       || entry.reuseCount >= DownloadManager.DIRECT_LINK_CACHE_MAX_REUSES
       || (entry.unrestricted.provider !== null && !this.isProviderConfigured(entry.unrestricted.provider))
+      || this.shouldReplaceRealDebridLink(item, entry.unrestricted.sourceAccountId, now)
     ) {
       this.cachedDirectLinkByItem.delete(item.id);
       return null;
     }
     entry.reuseCount += 1;
     return { unrestricted: entry.unrestricted, reuseCount: entry.reuseCount };
+  }
+
+  private countRealDebridDownloads(accountId: string): number {
+    let count = 0;
+    for (const itemId of this.activeTasks.keys()) {
+      const item = this.session.items[itemId];
+      if (item?.status === "downloading" && item.provider === "realdebrid" && item.providerAccountId === accountId) count += 1;
+    }
+    return count;
+  }
+
+  private shouldReplaceRealDebridLink(item: DownloadItem, accountId: string | undefined, now = nowMs()): boolean {
+    return Boolean(accountId)
+      && refusesRealDebridDownload(accountId!, item.url, now)
+      && !isRealDebridSustainedFairUse()
+      && getAvailableRealDebridAccounts(this.settings, now).some((account) => account.id !== accountId && !refusesRealDebridDownload(account.id, item.url, now));
   }
 
   private dropCachedDirectLinkAfterFailedAttempts(item: DownloadItem): void {
@@ -2439,7 +2457,8 @@ export class DownloadManager extends EventEmitter {
       megaWebUnrestrict: options.megaWebUnrestrict,
       allDebridWebUnrestrict: options.allDebridWebUnrestrict,
       realDebridWebUnrestrict: options.realDebridWebUnrestrict,
-      bestDebridWebUnrestrict: options.bestDebridWebUnrestrict
+      bestDebridWebUnrestrict: options.bestDebridWebUnrestrict,
+      realDebridActiveDownloads: (accountId) => this.countRealDebridDownloads(accountId)
     });
     this.invalidateMegaSessionFn = options.invalidateMegaSession;
     this.onHistoryEntryCallback = options.onHistoryEntry;
@@ -13351,6 +13370,7 @@ export class DownloadManager extends EventEmitter {
     const maxUnrestrictRetries = maxItemRetries;
     const maxStallRetries = maxItemRetries;
     const maxHttp416Retries = configuredRetryLimit <= 0 ? 3 : Math.max(1, Math.min(maxItemRetries, 3));
+    let transferStartedAt = 0;
     while (true) {
       try {
         const preflightReason = `${item.fullStatus || ""} ${item.lastError || ""}`.trim();
@@ -13657,6 +13677,7 @@ export class DownloadManager extends EventEmitter {
             item.updatedAt = nowMs();
             this.emitState();
           }
+          transferStartedAt = nowMs();
           const result = await this.downloadToFile(active, unrestricted.directUrl, item.targetPath, item.totalBytes, unrestricted.skipTlsVerify, pLabel, Boolean(unrestricted.bypassProxySegments));
           active.resumable = result.resumable;
           if (!active.resumable && !active.nonResumableCounted) {
@@ -13789,6 +13810,9 @@ export class DownloadManager extends EventEmitter {
         this.representationRelinksByItem.delete(item.id);
         this.markItemDirty(item.id, pkg.id);
         this.evaluateRemainingNotification();
+        if (item.provider === "realdebrid" && item.providerAccountId) {
+          noteRealDebridDownloadSuccess(item.providerAccountId, item.url, transferStartedAt);
+        }
         logger.info(`Download fertig: ${item.fileName} (${humanSize(item.downloadedBytes)}), pkg=${pkg.name}`);
         this.logPackageForItem(item, "INFO", "Download abgeschlossen", {
           downloadedBytes: item.downloadedBytes,
@@ -14049,10 +14073,18 @@ export class DownloadManager extends EventEmitter {
           }
           if (error instanceof RealDebridDownloadBackoffError) {
             item.lastError = error.message;
+            const accountPauseMs = noteRealDebridDownloadRejection(item.providerAccountId || "", item.url, transferStartedAt);
+            if (accountPauseMs > 0) {
+              logger.warn(`Real-Debrid ${item.providerAccountLabel || "Account"}: Downloadserver lehnt Downloads ab (HTTP ${error.status}), andere Accounts werden ${Math.round(accountPauseMs / 60_000)} min bevorzugt`);
+            }
+            const replacesLink = this.shouldReplaceRealDebridLink(item, item.providerAccountId);
+            if (replacesLink) {
+              this.cachedDirectLinkByItem.delete(item.id);
+            }
             if (active.genericErrorRetries < maxGenericErrorRetries) {
               active.genericErrorRetries += 1;
               item.retries += 1;
-              const delayMs = getRealDebridDownloadRetryDelay(error, active.genericErrorRetries);
+              const delayMs = getRealDebridDownloadRetryDelay(error, replacesLink ? 1 : active.genericErrorRetries);
               const keepsCachedLink = this.cachedDirectLinkByItem.has(item.id);
               this.logPackageForItem(item, "WARN", "Real-Debrid-Downloadfehler: nur diese Datei wird wiederholt", {
                 status: error.status,
