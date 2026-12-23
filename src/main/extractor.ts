@@ -3955,50 +3955,66 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
   let lastArchiveFinishedAt: number | null = null;
 
   let nestedExtractionChain: Promise<void> = Promise.resolve();
-  const extractOneNestedArchive = async (nestedArchive: string, depth: number): Promise<boolean> => {
-    if (depth >= 5 || options.signal?.aborted) return false;
+  let resumeWriteChain: Promise<void> = Promise.resolve();
+  const queueResumeStateWrite = (): Promise<void> => {
+    const snapshot = new Set(resumeCompleted);
+    const next = resumeWriteChain.catch(() => undefined).then(() =>
+      writeExtractResumeState(options.packageDir, snapshot, options.packageId)
+    );
+    resumeWriteChain = next;
+    return next;
+  };
+  const nestedKeyForPath = (nestedArchive: string): { nestedName: string; safeNestedRelDir: string; nestedKey: string } => {
     const nestedName = path.basename(nestedArchive);
     const rawNestedRelDir = path.relative(options.targetDir, path.dirname(nestedArchive));
     const safeNestedRelDir = rawNestedRelDir && rawNestedRelDir !== "." && !rawNestedRelDir.startsWith("..") && !path.isAbsolute(rawNestedRelDir)
       ? rawNestedRelDir
       : "";
     const nestedKey = archiveNameKey(safeNestedRelDir ? `nested:${safeNestedRelDir}/${nestedName}` : `nested:${nestedName}`);
-    if (resumeCompleted.has(nestedKey)) {
+    return { nestedName, safeNestedRelDir, nestedKey };
+  };
+  const inFlightNestedKeys = new Set<string>();
+  const extractOneNestedArchive = async (nestedArchive: string, depth: number): Promise<boolean> => {
+    if (depth >= 5 || options.signal?.aborted) return false;
+    const { nestedName, safeNestedRelDir, nestedKey } = nestedKeyForPath(nestedArchive);
+    if (resumeCompleted.has(nestedKey) || inFlightNestedKeys.has(nestedKey)) {
       return false;
     }
-    if (options.cleanupMode === "delete") {
-      try {
-        await checkDiskSpaceForExtraction(options.targetDir, [nestedArchive]);
-      } catch (spaceError) {
-        logger.warn(`Nested-Extraction Disk-Space-Check fehlgeschlagen (${nestedName}): ${String(spaceError)}`);
-        return false;
-      }
-    }
-    const nestedStartedAt = Date.now();
-    let nestedPercent = 0;
-    let nestedActiveStagingDir: string | null = null;
-    let nestedProbeInFlight = false;
-    const nestedExpectedBytes = await computeArchiveSetBytesAsync(nestedArchive);
-    emitProgress(extracted + failed, `nested: ${nestedName}`, "extracting", nestedPercent, 0, { activity: "extracting" }, undefined, nestedArchive);
-    const nestedPulse = setInterval(() => {
-      if (nestedActiveStagingDir && !nestedProbeInFlight) {
-        const probeDir = nestedActiveStagingDir;
-        nestedProbeInFlight = true;
-        void measureDirectoryBytesAsync(probeDir).then((stagedBytes) => {
-          if (nestedActiveStagingDir !== probeDir || stagedBytes <= 0 || nestedExpectedBytes <= 0) return;
-          const inferredPct = Math.max(1, Math.min(98, Math.floor((stagedBytes / nestedExpectedBytes) * 100)));
-          nestedPercent = nextArchivePercent(nestedPercent, inferredPct);
-        }).finally(() => {
-          nestedProbeInFlight = false;
-        });
-      }
-      emitProgress(extracted + failed, `nested: ${nestedName}`, "extracting", nestedPercent, Date.now() - nestedStartedAt, { activity: "extracting" }, undefined, nestedArchive);
-    }, 1100);
-    const hybrid = Boolean(options.hybridMode);
-    logger.info(`Nested-Entpacke (Ebene ${depth + 1}): ${nestedName} -> ${options.targetDir}${hybrid ? " (hybrid)" : ""}`);
-    const searchDir = path.dirname(nestedArchive);
-    const beforeChildren = new Set((await findNestedArchiveCandidates(searchDir)).map((p) => pathSetKey(p)));
+    inFlightNestedKeys.add(nestedKey);
+    let nestedPulse: ReturnType<typeof setInterval> | null = null;
     try {
+      if (options.cleanupMode === "delete") {
+        try {
+          await checkDiskSpaceForExtraction(options.targetDir, [nestedArchive]);
+        } catch (spaceError) {
+          logger.warn(`Nested-Extraction Disk-Space-Check fehlgeschlagen (${nestedName}): ${String(spaceError)}`);
+          return false;
+        }
+      }
+      const nestedStartedAt = Date.now();
+      let nestedPercent = 0;
+      let nestedActiveStagingDir: string | null = null;
+      let nestedProbeInFlight = false;
+      const nestedExpectedBytes = await computeArchiveSetBytesAsync(nestedArchive);
+      emitProgress(extracted + failed, `nested: ${nestedName}`, "extracting", nestedPercent, 0, { activity: "extracting" }, undefined, nestedArchive);
+      nestedPulse = setInterval(() => {
+        if (nestedActiveStagingDir && !nestedProbeInFlight) {
+          const probeDir = nestedActiveStagingDir;
+          nestedProbeInFlight = true;
+          void measureDirectoryBytesAsync(probeDir).then((stagedBytes) => {
+            if (nestedActiveStagingDir !== probeDir || stagedBytes <= 0 || nestedExpectedBytes <= 0) return;
+            const inferredPct = Math.max(1, Math.min(98, Math.floor((stagedBytes / nestedExpectedBytes) * 100)));
+            nestedPercent = nextArchivePercent(nestedPercent, inferredPct);
+          }).finally(() => {
+            nestedProbeInFlight = false;
+          });
+        }
+        emitProgress(extracted + failed, `nested: ${nestedName}`, "extracting", nestedPercent, Date.now() - nestedStartedAt, { activity: "extracting" }, undefined, nestedArchive);
+      }, 1100);
+      const hybrid = Boolean(options.hybridMode);
+      logger.info(`Nested-Entpacke (Ebene ${depth + 1}): ${nestedName} -> ${options.targetDir}${hybrid ? " (hybrid)" : ""}`);
+      const searchDir = path.dirname(nestedArchive);
+      const beforeChildren = new Set((await findNestedArchiveCandidates(searchDir)).map((p) => pathSetKey(p)));
       const ext = path.extname(nestedArchive).toLowerCase();
       committedOutputCount += await withStagedExtraction(options.targetDir, options.conflictMode, async (stagingDir, resetStage) => {
         const nestedStagingDir = safeNestedRelDir ? path.join(stagingDir, safeNestedRelDir) : stagingDir;
@@ -4034,21 +4050,25 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       extracted += 1;
       extractedArchives.add(nestedArchive);
       resumeCompleted.add(nestedKey);
-      await writeExtractResumeState(options.packageDir, resumeCompleted, options.packageId);
+      await queueResumeStateWrite();
       logger.info(`Nested-Entpacken erfolgreich (Ebene ${depth + 1}): ${nestedName}`);
       if (options.cleanupMode !== "none") {
         await cleanupArchives([nestedArchive], options.cleanupMode);
       }
       const afterChildren = (await findNestedArchiveCandidates(searchDir)).filter((child) => {
         if (beforeChildren.has(pathSetKey(child))) return false;
-        return true;
+        const childInfo = nestedKeyForPath(child);
+        return !resumeCompleted.has(childInfo.nestedKey) && !inFlightNestedKeys.has(childInfo.nestedKey);
       });
+      let descendedChild = false;
       if (afterChildren.length > 0 && depth + 1 < 5) {
         for (const childArchive of afterChildren) {
           if (options.signal?.aborted) throw new Error("aborted:extract");
-          await extractOneNestedArchive(childArchive, depth + 1);
+          const childOk = await extractOneNestedArchive(childArchive, depth + 1);
+          if (childOk) descendedChild = true;
         }
-      } else if (options.onNestedArchiveExtracted) {
+      }
+      if (!descendedChild && options.onNestedArchiveExtracted) {
         await options.onNestedArchiveExtracted(nestedArchive);
       }
       return true;
@@ -4066,7 +4086,8 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       logger.error(`Nested-Entpack-Fehler ${nestedName} [${nestedCategory}]: ${errText}`);
       return false;
     } finally {
-      clearInterval(nestedPulse);
+      if (nestedPulse) clearInterval(nestedPulse);
+      inFlightNestedKeys.delete(nestedKey);
     }
   };
   const runNestedExtractionPass = (): Promise<void> => {
@@ -4076,19 +4097,13 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
         for (let round = 0; round < 5; round += 1) {
           const allNestedCandidates = await findNestedArchiveCandidates(options.targetDir);
           const nestedCandidates = allNestedCandidates.filter((nestedArchive) => {
-            const nestedName = path.basename(nestedArchive);
-            const rawNestedRelDir = path.relative(options.targetDir, path.dirname(nestedArchive));
-            const safeNestedRelDir = rawNestedRelDir && rawNestedRelDir !== "." && !rawNestedRelDir.startsWith("..") && !path.isAbsolute(rawNestedRelDir)
-              ? rawNestedRelDir
-              : "";
-            const nestedKey = archiveNameKey(safeNestedRelDir ? `nested:${safeNestedRelDir}/${nestedName}` : `nested:${nestedName}`);
-            return !resumeCompleted.has(nestedKey);
+            const { nestedKey } = nestedKeyForPath(nestedArchive);
+            return !resumeCompleted.has(nestedKey) && !inFlightNestedKeys.has(nestedKey);
           });
           if (nestedCandidates.length === 0) {
             break;
           }
           nestedCandidates.sort((a, b) => b.split(/[\\/]/).length - a.split(/[\\/]/).length || a.localeCompare(b));
-          logger.info(`Nested-Extraction (Runde ${round + 1}): ${nestedCandidates.length} Archive im Output gefunden`);
           if (options.cleanupMode !== "delete") {
             try {
               await checkDiskSpaceForExtraction(options.targetDir, nestedCandidates);
@@ -4097,12 +4112,56 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
               break;
             }
           }
+          const nestedTargetParallel = Math.min(3, maxParallel);
+          const nestedParallelPlan = nestedTargetParallel > 1 && nestedCandidates.length > 1
+            ? await computeEffectiveMaxParallel(options.targetDir, nestedCandidates, nestedTargetParallel, options.cleanupMode !== "delete")
+            : { effectiveMaxParallel: 1, freeBytes: null, totalBytes: 0 };
+          const nestedWorkerCount = Math.min(nestedParallelPlan.effectiveMaxParallel, nestedCandidates.length);
+          logger.info(`Nested-Extraction (Runde ${round + 1}): ${nestedCandidates.length} Archive im Output gefunden${nestedWorkerCount > 1 ? ` (parallel=${nestedWorkerCount})` : ""}`);
           let roundExtracted = 0;
-          for (const nestedArchive of nestedCandidates) {
-            if (options.signal?.aborted || noExtractorEncountered) break;
-            if (!fs.existsSync(nestedArchive)) continue;
-            const ok = await extractOneNestedArchive(nestedArchive, 0);
-            if (ok) roundExtracted += 1;
+          if (nestedWorkerCount <= 1) {
+            for (const nestedArchive of nestedCandidates) {
+              if (options.signal?.aborted || noExtractorEncountered) break;
+              if (!fs.existsSync(nestedArchive)) continue;
+              const ok = await extractOneNestedArchive(nestedArchive, 0);
+              if (ok) roundExtracted += 1;
+            }
+          } else {
+            let parallelNestedQueue = nestedCandidates;
+            if (passwordCandidates.length > 1 && !learnedPassword && nestedCandidates.length > 1) {
+              const firstNested = nestedCandidates[0];
+              if (fs.existsSync(firstNested)) {
+                const ok = await extractOneNestedArchive(firstNested, 0);
+                if (ok) roundExtracted += 1;
+              }
+              parallelNestedQueue = nestedCandidates.slice(1);
+            }
+            if (parallelNestedQueue.length > 0 && !options.signal?.aborted && !noExtractorEncountered) {
+              let nextIdx = 0;
+              let nestedAbortError: Error | null = null;
+              const nestedWorker = async (): Promise<void> => {
+                while (nextIdx < parallelNestedQueue.length && !nestedAbortError && !noExtractorEncountered) {
+                  if (options.signal?.aborted) break;
+                  const idx = nextIdx;
+                  nextIdx += 1;
+                  const candidate = parallelNestedQueue[idx];
+                  if (!fs.existsSync(candidate)) continue;
+                  try {
+                    const ok = await extractOneNestedArchive(candidate, 0);
+                    if (ok) roundExtracted += 1;
+                  } catch (err) {
+                    const errText = String(err);
+                    if (isExtractAbortError(errText)) {
+                      nestedAbortError = err instanceof Error ? err : new Error(errText);
+                      break;
+                    }
+                  }
+                }
+              };
+              const workerCount = Math.min(nestedWorkerCount, parallelNestedQueue.length);
+              await Promise.all(Array.from({ length: workerCount }, () => nestedWorker()));
+              if (nestedAbortError) throw nestedAbortError;
+            }
           }
           if (roundExtracted === 0 || noExtractorEncountered) {
             break;
