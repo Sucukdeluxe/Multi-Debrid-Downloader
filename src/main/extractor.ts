@@ -3904,9 +3904,10 @@ async function runExternalExtractUnrepaired(
         ? Number(initialLegacyHints.legacyBestPercent || 0)
         : 0;
       const isCrcOrWrongPw = initialLegacyCategory === "crc_error" || initialLegacyCategory === "wrong_password";
+      const alreadyTriedAlternativeExtractor = usedCommand !== command;
       let finalLegacyError: Error;
 
-      if (isCrcOrWrongPw && !signal?.aborted) {
+      if (isCrcOrWrongPw && !alreadyTriedAlternativeExtractor && !signal?.aborted) {
         onActivity?.("retrying");
         const retryDelayMs = 2500;
         logger.warn(

@@ -13,6 +13,7 @@ if (!parentPort) {
 const HTML_DOWNLOAD_PREFIX_RE = /^\s*(?:<script\b[\s\S]{0,256}<\/script>\s*)*(?:<!doctype\s+html\b|<html\b)/i;
 const MAX_REDIRECTS = 10;
 const MAX_ERROR_BODY_BYTES = 8192;
+const MAX_IN_FLIGHT_WRITES = 2;
 
 const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 64, keepAliveMsecs: 15000 });
 const httpsAgentStrict = new https.Agent({ keepAlive: true, maxSockets: 64, keepAliveMsecs: 15000, rejectUnauthorized: true });
@@ -77,7 +78,8 @@ function startConnect(msg) {
     pausedByMain: false,
     pausedByDisk: false,
     pausedByLimit: false,
-    streaming: false
+    streaming: false,
+    preStreamError: null
   };
   sessions.set(id, session);
 
@@ -122,6 +124,10 @@ function startConnect(msg) {
 
     req.once("error", (err) => {
       if (session.closed) return;
+      if (session.streaming) {
+        if (session.onReqError) session.onReqError(err);
+        return;
+      }
       cleanupSession(id);
       post({
         type: "connect-error",
@@ -209,6 +215,13 @@ function startConnect(msg) {
       res.pause();
       session.res = res;
       session.finalUrl = currentUrl;
+      const onPreStreamError = (err) => {
+        if (!session.streaming) {
+          session.preStreamError = err || new Error("Verbindung vor Stream-Start getrennt");
+        }
+      };
+      session.onPreStreamError = onPreStreamError;
+      res.once("error", onPreStreamError);
       post({
         type: "headers",
         id,
@@ -253,9 +266,27 @@ async function startStream(msg) {
     return;
   }
 
+  if (session.preStreamError) {
+    const preErr = session.preStreamError;
+    cleanupSession(id);
+    post({
+      type: "error",
+      id,
+      message: String(preErr && preErr.message ? preErr.message : preErr),
+      code: preErr && preErr.code ? String(preErr.code) : "ECONNRESET",
+      written: existingBytes,
+      finalDeltaBytes: 0
+    });
+    return;
+  }
+
   session.streaming = true;
   session.speedLimitBps = Number(speedLimitBps) || 0;
   const res = session.res;
+  if (session.onPreStreamError) {
+    res.off("error", session.onPreStreamError);
+    session.onPreStreamError = null;
+  }
   let written = writeMode === "a" ? Number(existingBytes || 0) : 0;
   let unreportedDeltaBytes = 0;
 
@@ -296,8 +327,8 @@ async function startStream(msg) {
   session.stream = stream;
 
   const flushThreshold = Math.floor(writeBufferSize * 0.8);
+  const freeBufs = [];
   let activeBuf = Buffer.allocUnsafe(writeBufferSize);
-  let spareBuf = Buffer.allocUnsafe(writeBufferSize);
   let bufPos = 0;
   let lastFlushAt = Date.now();
   let lastDataAt = Date.now();
@@ -309,8 +340,10 @@ async function startStream(msg) {
   let limitWindowStarted = Date.now();
   let limitWindowBytes = 0;
   let blockedOnDiskSince = 0;
-  let pendingWriteCallbacks = 0;
+  let inFlightWrites = 0;
+  let streamNeedsDrain = false;
   let finishing = false;
+  let streamFinished = false;
   let checkedHtml = existingBytes > 0 || expectsHtml;
   const drainTimeoutMs = Math.max(30000, Math.min(300000, stallTimeoutMs > 0 ? stallTimeoutMs * 12 : 120000));
   const idlePulseMs = Math.max(1500, Math.min(3500, Math.floor(stallTimeoutMs / 4) || 2000));
@@ -340,6 +373,10 @@ async function startStream(msg) {
       finalDeltaBytes: finalDelta
     });
   }
+  session.onReqError = (err) => {
+    if (finishing || session.closed) return;
+    failStream(err && err.message ? err.message : String(err), err && err.code ? err.code : "", false);
+  };
 
   function clearDrainTimer() {
     if (session.drainTimer) {
@@ -359,8 +396,9 @@ async function startStream(msg) {
     }, drainTimeoutMs);
   }
 
-  function leaveDiskBackpressure() {
+  function maybeLeaveDiskBackpressure() {
     if (!session.pausedByDisk) return;
+    if (streamNeedsDrain || inFlightWrites >= MAX_IN_FLIGHT_WRITES) return;
     session.pausedByDisk = false;
     blockedOnDiskSince = 0;
     lastDataAt = Date.now();
@@ -375,28 +413,32 @@ async function startStream(msg) {
       toWrite = toWrite - (toWrite % allocationUnitSize);
     }
     const remainder = bufPos - toWrite;
-    if (remainder > 0) {
-      activeBuf.copy(spareBuf, 0, toWrite, bufPos);
-    }
     const flushBuf = activeBuf;
-    activeBuf = spareBuf;
-    spareBuf = flushBuf;
+    const nextBuf = freeBufs.length > 0 ? freeBufs.pop() : Buffer.allocUnsafe(writeBufferSize);
+    if (remainder > 0) {
+      flushBuf.copy(nextBuf, 0, toWrite, bufPos);
+    }
+    activeBuf = nextBuf;
     bufPos = remainder;
     lastFlushAt = Date.now();
 
     const slice = flushBuf.subarray(0, toWrite);
-    pendingWriteCallbacks += 1;
+    inFlightWrites += 1;
     const ok = stream.write(slice, (err) => {
-      pendingWriteCallbacks = Math.max(0, pendingWriteCallbacks - 1);
+      inFlightWrites = Math.max(0, inFlightWrites - 1);
+      if (freeBufs.length < 4) {
+        freeBufs.push(flushBuf);
+      }
       if (err && !session.closed) {
         failStream(err.message || String(err), err.code, false);
         return;
       }
-      if (pendingWriteCallbacks === 0 && session.pausedByDisk && stream.writableLength < streamHighWaterMark) {
-        leaveDiskBackpressure();
-      }
+      maybeLeaveDiskBackpressure();
     });
-    if (!ok && !final) {
+    if (!ok) {
+      streamNeedsDrain = true;
+    }
+    if (!final && (!ok || inFlightWrites >= MAX_IN_FLIGHT_WRITES)) {
       enterDiskBackpressure();
     }
     return ok;
@@ -414,8 +456,10 @@ async function startStream(msg) {
       try { res.destroy(); } catch {}
     }
     flushBuffer(true);
-    stream.once("finish", () => {
-      if (session.closed) return;
+    let emittedDone = false;
+    const emitDone = () => {
+      if (emittedDone || session.closed) return;
+      emittedDone = true;
       const finalDelta = unreportedDeltaBytes;
       unreportedDeltaBytes = 0;
       cleanupSession(id);
@@ -425,13 +469,25 @@ async function startStream(msg) {
         written,
         finalDeltaBytes: finalDelta
       });
+    };
+    stream.once("finish", () => {
+      streamFinished = true;
+      if (stream.closed) {
+        emitDone();
+      }
+    });
+    stream.once("close", () => {
+      if (streamFinished) {
+        emitDone();
+      }
     });
     stream.end();
   }
 
   stream.on("drain", () => {
     if (session.closed || finishing) return;
-    leaveDiskBackpressure();
+    streamNeedsDrain = false;
+    maybeLeaveDiskBackpressure();
   });
 
   stream.once("error", (err) => {
@@ -448,6 +504,13 @@ async function startStream(msg) {
     failStream("Verbindung vorzeitig getrennt", "ECONNRESET", false);
   });
 
+  res.once("close", () => {
+    if (finishing || session.closed) return;
+    if (!res.complete) {
+      failStream("Verbindung vorzeitig getrennt", "ECONNRESET", false);
+    }
+  });
+
   res.once("end", () => {
     if (finishing || session.closed) return;
     completeDownload();
@@ -455,7 +518,7 @@ async function startStream(msg) {
 
   res.on("data", (chunk) => {
     if (session.closed || finishing) return;
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    let buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
     if (!checkedHtml) {
       checkedHtml = true;
       const prefix = buf.subarray(0, Math.min(buf.length, 512)).toString("utf8");
@@ -466,6 +529,15 @@ async function startStream(msg) {
         });
         return;
       }
+    }
+
+    if (canFinishEarly && expectedTotal > 0 && written + buf.length > expectedTotal) {
+      const allowed = Math.max(0, expectedTotal - written);
+      if (allowed === 0) {
+        completeDownload();
+        return;
+      }
+      buf = buf.subarray(0, allowed);
     }
 
     const now = Date.now();
