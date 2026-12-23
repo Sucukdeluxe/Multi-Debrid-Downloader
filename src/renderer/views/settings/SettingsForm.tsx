@@ -1,4 +1,4 @@
-import { cloneElement, useEffect, useRef, useState, type ChangeEvent, type FocusEvent, type KeyboardEvent, type ReactElement } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type ChangeEvent, type FocusEvent, type KeyboardEvent, type ReactElement } from "react";
 import { getSettingsSelectNavigationIndex } from "./settings-model";
 import type {
   SettingsFieldViewModel,
@@ -315,7 +315,57 @@ function SettingsField({ field, actions, highlighted }: { field: SettingsFieldVi
   );
 }
 
-export function SettingsForm({ model, actions, highlightFieldId = null }: SettingsFormProps): ReactElement {
+function areSettingsOptionsEqual(
+  left: readonly { value: string; label: string }[],
+  right: readonly { value: string; label: string }[]
+): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i].value !== right[i].value || left[i].label !== right[i].label) return false;
+  }
+  return true;
+}
+
+function areSettingsFieldsEqual(left: SettingsFieldViewModel, right: SettingsFieldViewModel): boolean {
+  if (left === right) return true;
+  if (left.kind !== right.kind || left.id !== right.id || left.label !== right.label || left.help !== right.help || left.disabled !== right.disabled || left.dependsOn !== right.dependsOn) {
+    return false;
+  }
+  if (left.kind === "action" && right.kind === "action") {
+    return left.actionLabel === right.actionLabel;
+  }
+  if (left.kind === "switch" && right.kind === "switch") {
+    return left.value === right.value;
+  }
+  if (left.kind === "text" || left.kind === "path" || left.kind === "number" || left.kind === "textarea") {
+    const r = right as SettingsTextFieldViewModel;
+    return left.value === r.value && left.placeholder === r.placeholder && left.actionLabel === r.actionLabel && left.min === r.min && left.max === r.max && left.step === r.step && left.commitOnBlur === r.commitOnBlur;
+  }
+  if (left.kind === "select" && right.kind === "select") {
+    return left.value === right.value && areSettingsOptionsEqual(left.options, right.options);
+  }
+  if (left.kind === "theme" && right.kind === "theme") {
+    return left.value === right.value && areSettingsOptionsEqual(left.options, right.options);
+  }
+  return false;
+}
+
+const MemoSettingsField = memo(SettingsField, (prev, next) => (
+  prev.highlighted === next.highlighted
+  && prev.actions === next.actions
+  && areSettingsFieldsEqual(prev.field, next.field)
+));
+
+const MemoSettingsFormBody = memo(function MemoSettingsFormBody({
+  model,
+  actions,
+  highlightFieldId
+}: {
+  model: SettingsFormViewModel;
+  actions: SettingsFormActions;
+  highlightFieldId: string | null;
+}): ReactElement {
   return (
     <div className="settings-form-column">
       <header className="settings-form-heading">
@@ -330,10 +380,28 @@ export function SettingsForm({ model, actions, highlightFieldId = null }: Settin
             {group.status ? <p className="settings-group-status" data-tone={group.status.tone} role="status">{group.status.text}</p> : null}
           </header>
           <div className="settings-form-fields">
-            {group.fields.map((field) => cloneElement(SettingsField({ actions, field, highlighted: field.id === highlightFieldId }), { key: field.id }))}
+            {group.fields.map((field) => (
+              <MemoSettingsField
+                actions={actions}
+                field={field}
+                highlighted={field.id === highlightFieldId}
+                key={field.id}
+              />
+            ))}
           </div>
         </section>
       ))}
     </div>
   );
+}, (prev, next) => prev.model === next.model && prev.highlightFieldId === next.highlightFieldId && prev.actions === next.actions);
+
+export function SettingsForm({ model, actions, highlightFieldId = null }: SettingsFormProps): ReactElement {
+  const actionsRef = useRef(actions);
+  actionsRef.current = actions;
+  const stableActions = useMemo<SettingsFormActions>(() => ({
+    onChange: (fieldId, value) => actionsRef.current.onChange(fieldId, value),
+    onAction: (fieldId) => actionsRef.current.onAction(fieldId),
+    onCommit: (fieldId, value) => actionsRef.current.onCommit?.(fieldId, value)
+  }), []);
+  return <MemoSettingsFormBody actions={stableActions} highlightFieldId={highlightFieldId} model={model} />;
 }

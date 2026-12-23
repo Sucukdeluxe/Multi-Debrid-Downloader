@@ -831,34 +831,116 @@ function normalizeSearchText(value: string): string {
   return value.toLocaleLowerCase("de-DE").replace(/ß/g, "ss").normalize("NFD").replace(/[̀-ͯ]/g, "");
 }
 
+interface NormalizedSettingsSearchEntry {
+  section: SettingsSection;
+  sectionLabel: string;
+  groupTitle: string;
+  fieldId: string;
+  label: string;
+  rank0Text?: string;
+  rank1Text?: string;
+  rank2Text: string;
+  rank3Text?: string;
+}
+
+const settingsSearchIndexCache = new WeakMap<Record<SettingsSection, SettingsFormViewModel>, {
+  plain?: NormalizedSettingsSearchEntry[];
+  translated?: NormalizedSettingsSearchEntry[];
+}>();
+
+function buildNormalizedSearchIndex(
+  forms: Record<SettingsSection, SettingsFormViewModel>,
+  translate?: (text: string) => string
+): NormalizedSettingsSearchEntry[] {
+  const norm = (parts: Array<string | undefined>): string => {
+    const collected: string[] = [];
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      if (!part) continue;
+      collected.push(part);
+      if (translate) collected.push(translate(part));
+    }
+    return normalizeSearchText(collected.join(" "));
+  };
+  const entries: NormalizedSettingsSearchEntry[] = [];
+  for (let s = 0; s < SETTINGS_SECTIONS.length; s += 1) {
+    const section = SETTINGS_SECTIONS[s];
+    const form = forms[section.id];
+    entries.push({
+      section: section.id,
+      sectionLabel: section.label,
+      groupTitle: "",
+      fieldId: "",
+      label: section.label,
+      rank0Text: norm([section.label]),
+      rank2Text: norm([section.label, section.hint])
+    });
+    for (let g = 0; g < form.groups.length; g += 1) {
+      const group = form.groups[g];
+      for (let f = 0; f < group.fields.length; f += 1) {
+        const field = group.fields[f];
+        entries.push({
+          section: section.id,
+          sectionLabel: section.label,
+          groupTitle: group.title,
+          fieldId: field.id,
+          label: field.label,
+          rank1Text: norm([field.label]),
+          rank2Text: norm([field.label, field.keywords, group.title]),
+          rank3Text: norm([field.label, field.keywords, group.title, field.help])
+        });
+      }
+    }
+  }
+  return entries;
+}
+
 export function searchSettings(
   forms: Record<SettingsSection, SettingsFormViewModel>,
   query: string,
-  translate: (text: string) => string = (text) => text
+  translate?: (text: string) => string
 ): SettingsSearchResult[] {
   const tokens = normalizeSearchText(query).split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return [];
-  const matches = (parts: Array<string | undefined>): boolean => {
-    const haystack = normalizeSearchText(parts.filter(Boolean).flatMap((part) => [part as string, translate(part as string)]).join(" "));
-    return tokens.every((token) => haystack.includes(token));
+  let cacheBucket = settingsSearchIndexCache.get(forms);
+  if (!cacheBucket) {
+    cacheBucket = {};
+    settingsSearchIndexCache.set(forms, cacheBucket);
+  }
+  const index = translate
+    ? (cacheBucket.translated ??= buildNormalizedSearchIndex(forms, translate))
+    : (cacheBucket.plain ??= buildNormalizedSearchIndex(forms));
+  const hasAll = (haystack: string): boolean => {
+    for (let i = 0; i < tokens.length; i += 1) {
+      if (!haystack.includes(tokens[i])) return false;
+    }
+    return true;
   };
   const ranked: Array<{ rank: number; result: SettingsSearchResult }> = [];
-  for (const section of SETTINGS_SECTIONS) {
-    const form = forms[section.id];
-    const sectionRank = matches([section.label]) ? 0 : matches([section.label, section.hint]) ? 2 : -1;
-    if (sectionRank >= 0) {
-      ranked.push({ rank: sectionRank, result: { section: section.id, sectionLabel: section.label, groupTitle: "", fieldId: "", label: section.label } });
+  for (let i = 0; i < index.length; i += 1) {
+    const entry = index[i];
+    let rank = -1;
+    if (entry.fieldId === "") {
+      if (entry.rank0Text && hasAll(entry.rank0Text)) rank = 0;
+      else if (hasAll(entry.rank2Text)) rank = 2;
+    } else if (entry.rank1Text && hasAll(entry.rank1Text)) {
+      rank = 1;
+    } else if (hasAll(entry.rank2Text)) {
+      rank = 2;
+    } else if (entry.rank3Text && hasAll(entry.rank3Text)) {
+      rank = 3;
     }
-    for (const group of form.groups) {
-      for (const field of group.fields) {
-        const rank = matches([field.label]) ? 1
-          : matches([field.label, field.keywords, group.title]) ? 2
-            : matches([field.label, field.keywords, group.title, field.help]) ? 3
-              : -1;
-        if (rank < 0) continue;
-        ranked.push({ rank, result: { section: section.id, sectionLabel: section.label, groupTitle: group.title, fieldId: field.id, label: field.label } });
+    if (rank < 0) continue;
+    ranked.push({
+      rank,
+      result: {
+        section: entry.section,
+        sectionLabel: entry.sectionLabel,
+        groupTitle: entry.groupTitle,
+        fieldId: entry.fieldId,
+        label: entry.label
       }
-    }
+    });
   }
   return ranked.sort((a, b) => a.rank - b.rank).slice(0, 40).map((entry) => entry.result);
 }
@@ -867,6 +949,11 @@ export function buildAccountRowId(service: AccountService, mode: string, identit
   return [service, mode, identityId].map((part) => encodeURIComponent(part)).join("::");
 }
 
+const byteFormatter0 = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 0 });
+const byteFormatter1 = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 1 });
+const byteFormatter2 = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 2 });
+const expiryDateFormatter = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit", year: "numeric" });
+
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) {
     return "0 B";
@@ -874,7 +961,8 @@ function formatBytes(bytes: number): string {
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   const unitIndex = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
   const value = bytes / (1024 ** unitIndex);
-  return `${new Intl.NumberFormat("de-DE", { maximumFractionDigits: value >= 100 ? 0 : value >= 10 ? 1 : 2 }).format(value)} ${units[unitIndex]}`;
+  const formatter = value >= 100 ? byteFormatter0 : value >= 10 ? byteFormatter1 : byteFormatter2;
+  return `${formatter.format(value)} ${units[unitIndex]}`;
 }
 
 function formatTraffic(limitBytes?: number, usageBytes?: number): string {
@@ -887,9 +975,9 @@ function formatTraffic(limitBytes?: number, usageBytes?: number): string {
 
 function formatExpiry(premiumUntilMs: number | null): string {
   if (!premiumUntilMs || !Number.isFinite(premiumUntilMs) || premiumUntilMs <= 0) {
-    return "—";
+    return "\u2014";
   }
-  return new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit", year: "numeric" }).format(new Date(premiumUntilMs));
+  return expiryDateFormatter.format(new Date(premiumUntilMs));
 }
 
 function formatCheckedAgo(checkedAt: number | undefined, nowMs: number): string {
@@ -953,7 +1041,7 @@ export function projectAccountRows(
   selectedIds: readonly string[],
   nowMs: number = Date.now()
 ): AccountRowViewModel[] {
-  const selected = new Set(selectedIds);
+  const selected = selectedIds.length > 0 ? new Set(selectedIds) : null;
   return sources.map((source) => {
     const id = buildAccountRowId(source.service, source.mode, source.identityId);
     const status = projectStatus(source);
@@ -968,7 +1056,7 @@ export function projectAccountRows(
       mode: source.mode,
       icon: ACCOUNT_SERVICE_ICONS[source.service],
       enabled: source.enabled,
-      selected: selected.has(id),
+      selected: selected !== null && selected.has(id),
       status: { ...status, checkedAgo: formatCheckedAgo(source.status.checkedAt, nowMs) },
       traffic: formatTraffic(source.dailyLimitBytes, source.dailyUsageBytes),
       traffic24h: formatBytes(source.last24HoursBytes ?? 0),

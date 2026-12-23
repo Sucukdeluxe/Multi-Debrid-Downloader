@@ -197,6 +197,19 @@ export function applyAuthoritativeAccountUpdate(
   };
 }
 
+function hasOwnKeys(record: Record<string, unknown> | undefined | null): boolean {
+  if (!record) return false;
+  for (const _ in record) return true;
+  return false;
+}
+
+function countOwnKeys(record: Record<string, unknown> | undefined | null): number {
+  if (!record) return 0;
+  let count = 0;
+  for (const _ in record) count += 1;
+  return count;
+}
+
 export function mergeSnapshotWireState(master: UiSnapshot, wireState: UiSnapshot): UiSnapshot {
   const preserveMasterSettings = typeof master.settingsVersion === "number"
     && typeof wireState.settingsVersion === "number"
@@ -212,15 +225,50 @@ export function mergeSnapshotWireState(master: UiSnapshot, wireState: UiSnapshot
   if (wireState.payloadKind !== "delta") {
     return preserveMasterSettings ? { ...wireState, ...settingsOverride } : wireState;
   }
-  const items: Record<string, DownloadItem> = { ...master.session.items, ...wireState.session.items };
-  for (const id of wireState.removedItemIds ?? []) delete items[id];
-  const packages: Record<string, PackageEntry> = { ...master.session.packages, ...wireState.session.packages };
-  for (const id of wireState.removedPackageIds ?? []) delete packages[id];
+  const hasChangedItems = hasOwnKeys(wireState.session.items);
+  const removedItemIds = wireState.removedItemIds ?? [];
+  const items = !hasChangedItems && removedItemIds.length === 0
+    ? master.session.items
+    : (() => {
+      const next: Record<string, DownloadItem> = { ...master.session.items, ...wireState.session.items };
+      for (const id of removedItemIds) delete next[id];
+      return next;
+    })();
+  const hasChangedPackages = hasOwnKeys(wireState.session.packages);
+  const removedPackageIds = wireState.removedPackageIds ?? [];
+  const packages = !hasChangedPackages && removedPackageIds.length === 0
+    ? master.session.packages
+    : (() => {
+      const next: Record<string, PackageEntry> = { ...master.session.packages, ...wireState.session.packages };
+      for (const id of removedPackageIds) delete next[id];
+      return next;
+    })();
+  const samePackageOrder = wireState.session.packageOrder.length === master.session.packageOrder.length
+    && wireState.session.packageOrder.every((id, index) => id === master.session.packageOrder[index]);
+  const needPreserveStats = (wireState.stats.statistics === undefined && master.stats.statistics !== undefined)
+    || (wireState.stats.rolling24Hours === undefined && master.stats.rolling24Hours !== undefined);
+  const stats = needPreserveStats
+    ? {
+      ...wireState.stats,
+      ...(wireState.stats.statistics === undefined && master.stats.statistics !== undefined ? { statistics: master.stats.statistics } : {}),
+      ...(wireState.stats.rolling24Hours === undefined && master.stats.rolling24Hours !== undefined ? { rolling24Hours: master.stats.rolling24Hours } : {})
+    }
+    : wireState.stats;
+  const rotationEvents = wireState.rotationEvents === undefined && master.rotationEvents !== undefined
+    ? master.rotationEvents
+    : wireState.rotationEvents;
+  const accountRuntime = preserveMasterSettings
+    ? master.accountRuntime
+    : (wireState.accountRuntime === undefined && master.accountRuntime !== undefined ? master.accountRuntime : wireState.accountRuntime);
   return {
     ...wireState,
     ...settingsOverride,
+    stats,
+    ...(rotationEvents !== undefined ? { rotationEvents } : {}),
+    ...(accountRuntime !== undefined ? { accountRuntime } : {}),
     session: {
       ...wireState.session,
+      packageOrder: samePackageOrder ? master.session.packageOrder : wireState.session.packageOrder,
       items,
       packages
     }
@@ -373,21 +421,21 @@ export function reconcileDownloadCollapsedPackages(
     return prev as Record<string, boolean>;
   }
   const defaultCollapsed = Boolean(collapseNewPackages) || packageOrder.length >= 24;
-  let changed = false;
-  const next: Record<string, boolean> = { ...prev };
-  for (const packageId of packageOrder) {
+  let next: Record<string, boolean> | null = null;
+  for (let i = 0; i < packageOrder.length; i += 1) {
+    const packageId = packageOrder[i];
     if (!(packageId in prev)) {
+      if (!next) next = { ...prev };
       next[packageId] = defaultCollapsed;
-      changed = true;
     }
   }
-  for (const packageId of Object.keys(next)) {
+  for (const packageId in prev) {
     if (!packages[packageId]) {
+      if (!next) next = { ...prev };
       delete next[packageId];
-      changed = true;
     }
   }
-  return changed ? next : (prev as Record<string, boolean>);
+  return next ?? (prev as Record<string, boolean>);
 }
 
 export function removeSelectionFromSnapshot(snapshot: UiSnapshot, ids: Iterable<string>): {
@@ -1533,6 +1581,11 @@ const BandwidthChart = memo(function BandwidthChart({ running, paused, speedHist
   const containerRef = useRef<HTMLDivElement>(null);
 
   const animationFrameRef = useRef<number>(0);
+  const canvasDimsRef = useRef({ width: 0, height: 0, dpr: 0 });
+  const paletteCacheRef = useRef<{ key: string; palette: ReturnType<typeof readBandwidthChartPalette> }>({
+    key: "",
+    palette: { grid: "", text: "", accent: "", fontFamily: "" }
+  });
 
   const drawChart = useCallback(() => {
     const canvas = canvasRef.current;
@@ -1547,18 +1600,33 @@ const BandwidthChart = memo(function BandwidthChart({ running, paused, speedHist
     const height = container.clientHeight;
     if (width <= 0 || height <= 0) return;
 
-    canvas.width = width * dpr;
-    canvas.height = height * dpr;
-    ctx.scale(dpr, dpr);
+    const dims = canvasDimsRef.current;
+    if (dims.width !== width || dims.height !== height || dims.dpr !== dpr) {
+      dims.width = width;
+      dims.height = height;
+      dims.dpr = dpr;
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+    }
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     ctx.clearRect(0, 0, width, height);
 
-    const rootStyle = getComputedStyle(document.documentElement);
-    const bodyStyle = getComputedStyle(document.body);
-    const palette = readBandwidthChartPalette(
-      (property) => rootStyle.getPropertyValue(property),
-      bodyStyle.fontFamily || rootStyle.fontFamily
-    );
+    const rootEl = document.documentElement;
+    const themeKey = `${rootEl.dataset.theme ?? ""}|${rootEl.className}`;
+    if (paletteCacheRef.current.key !== themeKey) {
+      const rootStyle = getComputedStyle(rootEl);
+      const bodyStyle = getComputedStyle(document.body);
+      paletteCacheRef.current = {
+        key: themeKey,
+        palette: readBandwidthChartPalette(
+          (property) => rootStyle.getPropertyValue(property),
+          bodyStyle.fontFamily || rootStyle.fontFamily
+        )
+      };
+    }
+    const palette = paletteCacheRef.current.palette;
 
     const history = speedHistoryRef.current;
     const now = Date.now();
@@ -1717,8 +1785,9 @@ const DownloadSpeedSparkline = memo(function DownloadSpeedSparkline({ speedBps, 
     let lastDpr = 0;
     let cachedThemeKey = "";
     let cachedPalette = readDownloadSpeedSparklinePalette(() => "");
+    let lastIdleDrawn = false;
 
-    const draw = (): void => {
+    const draw = (force = false): void => {
       if (hiddenRef.current || (typeof document !== "undefined" && document.visibilityState === "hidden")) return;
       const canvas = canvasRef.current;
       if (!canvas) return;
@@ -1728,31 +1797,38 @@ const DownloadSpeedSparkline = memo(function DownloadSpeedSparkline({ speedBps, 
       const cssW = canvas.clientWidth;
       const cssH = canvas.clientHeight;
       if (cssW <= 0 || cssH <= 0) return;
-      if (cssW !== lastCssW || cssH !== lastCssH || dpr !== lastDpr) {
+      const resized = cssW !== lastCssW || cssH !== lastCssH || dpr !== lastDpr;
+      const rootEl = document.documentElement;
+      const themeKey = `${rootEl.dataset.theme ?? ""}|${rootEl.className}`;
+      const themeChanged = themeKey !== cachedThemeKey;
+
+      const hist = speedStateRef.current.history;
+      if (hist.length < 2) return;
+
+      let maxV = 0;
+      for (let i = 0; i < hist.length; i += 1) {
+        if (hist[i] > maxV) maxV = hist[i];
+      }
+      const idle = maxV <= 0;
+      if (!force && !resized && !themeChanged && idle && lastIdleDrawn) return;
+
+      if (resized) {
         lastCssW = cssW;
         lastCssH = cssH;
         lastDpr = dpr;
         canvas.width = Math.round(cssW * dpr);
         canvas.height = Math.round(cssH * dpr);
       }
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, cssW, cssH);
-
-      const hist = speedStateRef.current.history;
-      if (hist.length < 2) return;
-
-      const rootEl = document.documentElement;
-      const themeKey = `${rootEl.dataset.theme ?? ""}|${rootEl.className}`;
-      if (themeKey !== cachedThemeKey) {
+      if (themeChanged) {
         cachedThemeKey = themeKey;
         const rootStyle = getComputedStyle(rootEl);
         cachedPalette = readDownloadSpeedSparklinePalette((property) => rootStyle.getPropertyValue(property));
       }
       const palette = cachedPalette;
 
-      let maxV = 0;
-      for (const v of hist) if (v > maxV) maxV = v;
-      const idle = maxV <= 0;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, cssW, cssH);
+
       maxV = Math.max(maxV, 1024 * 1024);
 
       const pad = 2;
@@ -1763,6 +1839,7 @@ const DownloadSpeedSparkline = memo(function DownloadSpeedSparkline({ speedBps, 
       const py = (v: number): number => pad + h - (v / maxV) * h;
 
       if (idle) {
+        lastIdleDrawn = true;
         const stroke = getIdleSparklineStroke(cssH, dpr);
         ctx.beginPath();
         ctx.moveTo(px(0), stroke.y);
@@ -1773,6 +1850,7 @@ const DownloadSpeedSparkline = memo(function DownloadSpeedSparkline({ speedBps, 
         ctx.stroke();
         return;
       }
+      lastIdleDrawn = false;
 
       ctx.beginPath();
       ctx.moveTo(px(0), py(hist[0]));
@@ -1794,12 +1872,15 @@ const DownloadSpeedSparkline = memo(function DownloadSpeedSparkline({ speedBps, 
       ctx.lineJoin = "round";
       ctx.stroke();
     };
-    drawRef.current = draw;
+    drawRef.current = () => draw(true);
 
     const tick = (): void => {
       const target = speedRef.current;
-      speedStateRef.current = updateDownloadSpeedHistory(speedStateRef.current, target);
-      draw();
+      const prevState = speedStateRef.current;
+      const nextState = updateDownloadSpeedHistory(prevState, target);
+      speedStateRef.current = nextState;
+      if (nextState === prevState && lastIdleDrawn) return;
+      draw(false);
     };
 
     const id = window.setInterval(tick, 750);
@@ -2081,6 +2162,375 @@ export function resolveHistoryContextSelection(current: ReadonlySet<string>, ent
   return current.has(entryId) ? new Set(current) : new Set([entryId]);
 }
 
+const EMPTY_PACKAGE_SPEEDS: Record<string, number> = {};
+
+const MemoizedHistoryContent = memo(HistoryContent);
+
+function areProviderOptionsEqual(
+  left: readonly { id: string; label: string }[],
+  right: readonly { id: string; label: string }[]
+): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i].id !== right[i].id || left[i].label !== right[i].label) return false;
+  }
+  return true;
+}
+
+const MemoizedDownloadsSidebar = memo(DownloadsSidebar, (prev, next) => (
+  prev.actions === next.actions
+  && prev.model.query === next.model.query
+  && prev.model.providerFilter === next.model.providerFilter
+  && prev.model.filter === next.model.filter
+  && prev.model.clipboardWatcher === next.model.clipboardWatcher
+  && prev.model.empty === next.model.empty
+  && prev.model.counts.all === next.model.counts.all
+  && prev.model.counts.active === next.model.counts.active
+  && prev.model.counts.queued === next.model.counts.queued
+  && prev.model.counts.paused === next.model.counts.paused
+  && prev.model.counts.completed === next.model.counts.completed
+  && prev.model.counts.failed === next.model.counts.failed
+  && areProviderOptionsEqual(prev.model.providerOptions, next.model.providerOptions)
+));
+
+const MemoizedDownloadsToolbar = memo(DownloadsToolbar, (prev, next) => (
+  prev.actions === next.actions
+  && prev.model.actionableSelectedIds.length === next.model.actionableSelectedIds.length
+  && prev.model.actionableSelectedPackageIds.length === next.model.actionableSelectedPackageIds.length
+  && prev.model.scheduleActive === next.model.scheduleActive
+  && prev.model.scheduleOpen === next.model.scheduleOpen
+  && prev.model.animationsEnabled === next.model.animationsEnabled
+  && prev.model.scheduleLabel === next.model.scheduleLabel
+  && prev.model.scheduleTime === next.model.scheduleTime
+  && prev.model.scheduleStartDay === next.model.scheduleStartDay
+  && prev.model.scheduleTimeValid === next.model.scheduleTimeValid
+  && prev.model.actionBusy === next.model.actionBusy
+  && prev.model.canStart === next.model.canStart
+  && prev.model.canPause === next.model.canPause
+  && prev.model.paused === next.model.paused
+  && prev.model.canStop === next.model.canStop
+  && prev.model.presentationEmpty === next.model.presentationEmpty
+));
+
+const MemoizedDownloadsFooter = memo(DownloadsFooter, (prev, next) => (
+  prev.actions === next.actions
+  && prev.model.paginationLabel === next.model.paginationLabel
+  && prev.model.limited === next.model.limited
+  && prev.model.running === next.model.running
+  && prev.model.paused === next.model.paused
+));
+
+const MemoizedDownloadsSidebarStatus = memo(DownloadsSidebarStatus, (prev, next) => {
+  const a = prev.model.status;
+  const b = next.model.status;
+  return a.packages === b.packages
+    && a.links === b.links
+    && a.session === b.session
+    && a.sessionBytes === b.sessionBytes
+    && a.total === b.total
+    && a.totalBytes === b.totalBytes
+    && a.remaining === b.remaining
+    && a.remainingBytes === b.remainingBytes
+    && a.remainingTooltip === b.remainingTooltip
+    && a.hosters === b.hosters
+    && a.speed === b.speed
+    && a.eta === b.eta;
+});
+
+interface AppAvatarMenuProps {
+  open: boolean;
+  appVersion: string;
+  onToggle: () => void;
+  onClose: () => void;
+  onOpenSettings: () => void;
+  onQuit: () => void;
+}
+
+const AppAvatarMenu = memo(function AppAvatarMenu({
+  open,
+  appVersion,
+  onToggle,
+  onClose,
+  onOpenSettings,
+  onQuit
+}: AppAvatarMenuProps): ReactElement {
+  const actions = useMemo(() => [
+    { id: "settings", label: "Einstellungen", onSelect: onOpenSettings },
+    { id: "quit", label: "Beenden", danger: true, onSelect: onQuit }
+  ], [onOpenSettings, onQuit]);
+  return (
+    <div className="md-avatar-anchor">
+      <button
+        aria-expanded={open}
+        aria-haspopup="menu"
+        aria-label="Kontomenü"
+        className="md-avatar-trigger"
+        onClick={onToggle}
+        title="Kontomenü"
+        type="button"
+      >
+        <Icon name="account" size={18} />
+      </button>
+      <AvatarMenu
+        accountLabel={appVersion ? `Version ${appVersion}` : "Lokale Anwendung"}
+        actions={actions}
+        onClose={onClose}
+        open={open}
+      />
+    </div>
+  );
+});
+
+interface AppMenuBarProps {
+  openMenu: string | null;
+  openSubmenu: string | null;
+  maxParallel: number;
+  speedLimitEnabled: boolean;
+  speedLimitInput: string;
+  supportTraceEnabled: boolean;
+  onSetOpenMenu: (menu: string | null) => void;
+  onSetOpenSubmenu: (submenu: string | null) => void;
+  onCloseMenus: () => void;
+  onSelectTab: (tab: Tab) => void;
+  onImportQueue: () => void;
+  onImportDlc: () => void;
+  onExportBackup: () => void;
+  onImportBackup: () => void;
+  onCreateOnlineBackup: () => void;
+  onOpenOnlineBackupImport: () => void;
+  onMenuRestart: () => void;
+  onMenuQuit: () => void;
+  onChangeMaxParallel: (value: number) => void;
+  onStepMaxParallel: (delta: number) => void;
+  onToggleSpeedLimit: (enabled: boolean) => void;
+  onChangeSpeedLimitInput: (value: string) => void;
+  onBlurSpeedLimitInput: () => void;
+  onStepSpeedLimit: (delta: number) => void;
+  onOpenMcp: () => void;
+  onExportSupportBundle: () => void;
+  onToggleSupportTrace: () => void;
+  onShowRecentErrors: () => void;
+  onRunDebugSetupCheck: () => void;
+  onCheckUpdates: () => void;
+}
+
+const AppMenuBar = memo(function AppMenuBar({
+  openMenu,
+  openSubmenu,
+  maxParallel,
+  speedLimitEnabled,
+  speedLimitInput,
+  supportTraceEnabled,
+  onSetOpenMenu,
+  onSetOpenSubmenu,
+  onCloseMenus,
+  onSelectTab,
+  onImportQueue,
+  onImportDlc,
+  onExportBackup,
+  onImportBackup,
+  onCreateOnlineBackup,
+  onOpenOnlineBackupImport,
+  onMenuRestart,
+  onMenuQuit,
+  onChangeMaxParallel,
+  onStepMaxParallel,
+  onToggleSpeedLimit,
+  onChangeSpeedLimitInput,
+  onBlurSpeedLimitInput,
+  onStepSpeedLimit,
+  onOpenMcp,
+  onExportSupportBundle,
+  onToggleSupportTrace,
+  onShowRecentErrors,
+  onRunDebugSetupCheck,
+  onCheckUpdates
+}: AppMenuBarProps): ReactElement {
+  return (
+    <nav aria-label="Anwendungsmenü" className="md-application-menu-tree">
+      <div className="menu-bar-item">
+        <button
+          aria-expanded={openMenu === "datei"}
+          aria-haspopup="menu"
+          className={`menu-bar-trigger${openMenu === "datei" ? " open" : ""}`}
+          onClick={() => onSetOpenMenu(openMenu === "datei" ? null : "datei")}
+          onMouseEnter={() => { if (openMenu && openMenu !== "datei") { onSetOpenMenu("datei"); onSetOpenSubmenu(null); } }}
+        >
+          Datei
+        </button>
+        <div aria-hidden={openMenu !== "datei"} className={`menu-dropdown${openMenu === "datei" ? " is-open" : ""}`}>
+          <button className="menu-dropdown-item" onClick={() => { onCloseMenus(); onSelectTab("collector"); }}>
+            <span>Text mit Links analysieren</span>
+            <span className="shortcut">Strg+L</span>
+          </button>
+          <button className="menu-dropdown-item" onClick={() => { onCloseMenus(); onImportQueue(); }}>
+            <span>Datei importieren</span>
+          </button>
+          <button className="menu-dropdown-item" onClick={() => { onCloseMenus(); onImportDlc(); }}>
+            <span>Linkcontainer laden</span>
+            <span className="shortcut">Strg+O</span>
+          </button>
+          <div className="menu-separator" />
+          <div
+            className="menu-submenu"
+            onMouseEnter={() => onSetOpenSubmenu("sicherung")}
+            onMouseLeave={() => onSetOpenSubmenu(null)}
+          >
+            <button className="menu-submenu-trigger">Sicherung</button>
+            <div
+              aria-hidden={openSubmenu !== "sicherung"}
+              {...(openSubmenu !== "sicherung" ? { inert: "" } : {})}
+              className={`menu-submenu-dropdown${openSubmenu === "sicherung" ? " is-open" : ""}`}
+            >
+              <button className="menu-dropdown-item" onClick={onExportBackup}>Exportieren</button>
+              <button className="menu-dropdown-item" onClick={onImportBackup}>Importieren</button>
+              <div className="menu-separator" />
+              <button className="menu-dropdown-item" onClick={onCreateOnlineBackup}>Online-Schlüssel exportieren</button>
+              <button className="menu-dropdown-item" onClick={onOpenOnlineBackupImport}>Online-Schlüssel importieren</button>
+            </div>
+          </div>
+          <div className="menu-separator" />
+          <button className="menu-dropdown-item" onClick={onMenuRestart}>
+            <span>Neustart</span>
+            <span className="shortcut">Strg+Umschalt+R</span>
+          </button>
+          <button className="menu-dropdown-item" onClick={onMenuQuit}>
+            <span>Beenden</span>
+            <span className="shortcut">Strg+Q</span>
+          </button>
+        </div>
+      </div>
+      <div className="menu-bar-item">
+        <button
+          aria-expanded={openMenu === "einstellungen"}
+          aria-haspopup="menu"
+          className={`menu-bar-trigger${openMenu === "einstellungen" ? " open" : ""}`}
+          onClick={() => onSetOpenMenu(openMenu === "einstellungen" ? null : "einstellungen")}
+          onMouseEnter={() => { if (openMenu && openMenu !== "einstellungen") { onSetOpenMenu("einstellungen"); onSetOpenSubmenu(null); } }}
+        >
+          Einstellungen
+        </button>
+        <div aria-hidden={openMenu !== "einstellungen"} className={`menu-dropdown${openMenu === "einstellungen" ? " is-open" : ""}`}>
+          <button className="menu-dropdown-item" onClick={() => { onCloseMenus(); onSelectTab("settings"); }}>
+            <span>Einstellungen</span>
+            <span className="shortcut">Strg+P</span>
+          </button>
+          <div className="menu-separator" />
+          <div className="menu-settings-grid" onClick={(e) => e.stopPropagation()}>
+            <span>Max. gleichzeitige Downloads</span>
+            <span />
+            <div className="menu-spinner">
+              <input
+                type="text"
+                inputMode="numeric"
+                value={maxParallel}
+                onChange={(e) => onChangeMaxParallel(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
+              />
+              <div className="menu-spinner-arrows">
+                <button onClick={() => onStepMaxParallel(1)}>&#9650;</button>
+                <button onClick={() => onStepMaxParallel(-1)}>&#9660;</button>
+              </div>
+            </div>
+            <span />
+
+            <span>Geschwindigkeitslimit</span>
+            <input
+              type="checkbox"
+              checked={speedLimitEnabled}
+              onChange={(e) => onToggleSpeedLimit(e.target.checked)}
+            />
+            <div className={`menu-spinner${!speedLimitEnabled ? " disabled" : ""}`}>
+              <input
+                type="text"
+                inputMode="decimal"
+                value={speedLimitInput}
+                onChange={(e) => onChangeSpeedLimitInput(e.target.value)}
+                onBlur={onBlurSpeedLimitInput}
+              />
+              <div className="menu-spinner-arrows">
+                <button onClick={() => onStepSpeedLimit(1)}>&#9650;</button>
+                <button onClick={() => onStepSpeedLimit(-1)}>&#9660;</button>
+              </div>
+            </div>
+            <span className="menu-speed-unit">MB/s</span>
+          </div>
+        </div>
+      </div>
+      <div className="menu-bar-item">
+        <button
+          aria-expanded={openMenu === "hilfe"}
+          aria-haspopup="menu"
+          className={`menu-bar-trigger${openMenu === "hilfe" ? " open" : ""}`}
+          onClick={() => onSetOpenMenu(openMenu === "hilfe" ? null : "hilfe")}
+          onMouseEnter={() => { if (openMenu && openMenu !== "hilfe") { onSetOpenMenu("hilfe"); onSetOpenSubmenu(null); } }}
+        >
+          Hilfe
+        </button>
+        <div aria-hidden={openMenu !== "hilfe"} className={`menu-dropdown${openMenu === "hilfe" ? " is-open" : ""}`}>
+          <div
+            className="menu-submenu"
+            onMouseEnter={() => onSetOpenSubmenu("hilfe-log")}
+            onMouseLeave={() => onSetOpenSubmenu(null)}
+          >
+            <button className="menu-submenu-trigger">Logs öffnen</button>
+            <div
+              aria-hidden={openSubmenu !== "hilfe-log"}
+              {...(openSubmenu !== "hilfe-log" ? { inert: "" } : {})}
+              className={`menu-submenu-dropdown${openSubmenu === "hilfe-log" ? " is-open" : ""}`}
+            >
+              <button className="menu-dropdown-item" onClick={() => { onCloseMenus(); void window.rd.openLog().catch(() => {}); }}><span>Haupt-Log</span></button>
+              <button className="menu-dropdown-item" onClick={() => { onCloseMenus(); void window.rd.openLogDirectory().catch(() => {}); }}><span>Log-Ordner öffnen</span></button>
+              <button className="menu-dropdown-item" onClick={() => { onCloseMenus(); void window.rd.openAuditLog().catch(() => {}); }}><span>Audit-Log</span></button>
+              <button className="menu-dropdown-item" onClick={() => { onCloseMenus(); void window.rd.openRenameLog().catch(() => {}); }}><span>Rename-Log</span></button>
+              <button className="menu-dropdown-item" onClick={() => { onCloseMenus(); void window.rd.openSessionLog().catch(() => {}); }}><span>Session-Log</span></button>
+              <button className="menu-dropdown-item" onClick={() => { onCloseMenus(); void window.rd.openTraceLog().catch(() => {}); }}><span>Trace-Log</span></button>
+            </div>
+          </div>
+          <div
+            className="menu-submenu"
+            onMouseEnter={() => onSetOpenSubmenu("hilfe-remote")}
+            onMouseLeave={() => onSetOpenSubmenu(null)}
+          >
+            <button className="menu-submenu-trigger">Remote-Support</button>
+            <div
+              aria-hidden={openSubmenu !== "hilfe-remote"}
+              {...(openSubmenu !== "hilfe-remote" ? { inert: "" } : {})}
+              className={`menu-submenu-dropdown${openSubmenu === "hilfe-remote" ? " is-open" : ""}`}
+            >
+              <button className="menu-dropdown-item" onClick={() => { onCloseMenus(); onOpenMcp(); }}><span>MCP-Fernzugriff …</span></button>
+              <button className="menu-dropdown-item" onClick={onExportSupportBundle}><span>Support-Bundle exportieren</span></button>
+              <button className="menu-dropdown-item" onClick={onToggleSupportTrace}><span>{supportTraceEnabled ? "Support-Trace deaktivieren" : "Support-Trace aktivieren"}</span></button>
+            </div>
+          </div>
+          <div className="menu-separator" />
+          <button className="menu-dropdown-item" onClick={onShowRecentErrors}>
+            <span>Letzte Fehler anzeigen</span>
+          </button>
+          <div
+            className="menu-submenu"
+            onMouseEnter={() => onSetOpenSubmenu("hilfe-diagnose")}
+            onMouseLeave={() => onSetOpenSubmenu(null)}
+          >
+            <button className="menu-submenu-trigger">Diagnose</button>
+            <div
+              aria-hidden={openSubmenu !== "hilfe-diagnose"}
+              {...(openSubmenu !== "hilfe-diagnose" ? { inert: "" } : {})}
+              className={`menu-submenu-dropdown${openSubmenu === "hilfe-diagnose" ? " is-open" : ""}`}
+            >
+              <button className="menu-dropdown-item" onClick={onRunDebugSetupCheck}><span>Debug-Setup prüfen</span></button>
+            </div>
+          </div>
+          <div className="menu-separator" />
+          <button className="menu-dropdown-item" onClick={() => { onCloseMenus(); onCheckUpdates(); }}>
+            <span>Suche Aktualisierungen</span>
+          </button>
+        </div>
+      </div>
+    </nav>
+  );
+});
+
 export function App(): ReactElement {
   const [snapshot, setSnapshot] = useState<UiSnapshot>(emptySnapshot);
   const [snapshotBootstrapStatus, setSnapshotBootstrapStatus] = useState<SnapshotBootstrapStatus>({ phase: "loading", message: "" });
@@ -2110,9 +2560,17 @@ export function App(): ReactElement {
   const archivePasswordLoadGenerationRef = useRef(0);
   const settingsDraftRevisionRef = useRef(0);
 
+  const localizerRef = useRef<ReturnType<typeof createUiLocalizer> | null>(null);
   useEffect(() => {
-    const localizer = createUiLocalizer(document, normalizeLanguage(settingsDraft.language));
-    return () => localizer.disconnect();
+    const localizer = createUiLocalizer(document, normalizeLanguage(settingsDraftRef.current.language));
+    localizerRef.current = localizer;
+    return () => {
+      localizerRef.current = null;
+      localizer.disconnect();
+    };
+  }, []);
+  useEffect(() => {
+    localizerRef.current?.setLanguage(normalizeLanguage(settingsDraft.language));
   }, [settingsDraft.language]);
   const panelDirtyRevisionRef = useRef(0);
   const latestStateRef = useRef<UiSnapshot | null>(null);
@@ -2142,6 +2600,11 @@ export function App(): ReactElement {
   const tabRef = useRef(tab);
   tabRef.current = tab;
   const stateFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stateFlushRafRef = useRef<number | null>(null);
+  const lastUserWheelAtRef = useRef(0);
+  const lastStreamCommitAtRef = useRef(0);
+  const masterItemCountRef = useRef(0);
+  const lastPrunedRemovedRevisionRef = useRef(0);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onImportDlcRef = useRef<() => Promise<void>>(() => Promise.resolve());
   const [dragOver, setDragOver] = useState(false);
@@ -2591,29 +3054,56 @@ export function App(): ReactElement {
     let unsubUpdateInstallProgress: (() => void) | null = null;
     let snapshotRequestGeneration = 0;
     let authoritativeSnapshotApplied = false;
+    let lastCheckedSettingsVersion: number | undefined;
+    let lastCheckedSettingsObj: RendererSettings | null = null;
     const snapshotCoordinator = createSnapshotBootstrapCoordinator();
     snapshotCoordinatorRef.current = snapshotCoordinator;
-    const applyStreamSnapshot = (rawMerged: UiSnapshot): void => {
+    const onUserWheel = (): void => {
+      if (activeTabRef.current === "downloads") {
+        lastUserWheelAtRef.current = typeof performance !== "undefined" ? performance.now() : Date.now();
+      }
+    };
+    window.addEventListener("wheel", onUserWheel, { passive: true, capture: true });
+    const flushLatestSnapshot = (): void => {
+      stateFlushTimerRef.current = null;
+      stateFlushRafRef.current = null;
+      if (!latestStateRef.current) return;
+      const next = latestStateRef.current;
+      latestStateRef.current = null;
+      lastStreamCommitAtRef.current = typeof performance !== "undefined" ? performance.now() : Date.now();
+      const packageOrder = packageOrderStateRef.current.accept(next.session.packageOrder);
+      setSnapshot(packageOrder === next.session.packageOrder ? next : { ...next, session: { ...next.session, packageOrder } });
+      const settingsObjChanged = next.settings !== lastCheckedSettingsObj;
+      const settingsVersionChanged = next.settingsVersion === undefined || next.settingsVersion !== lastCheckedSettingsVersion;
+      if (!settingsDirtyRef.current && settingsObjChanged && settingsVersionChanged && haveEditableSettingsChanged(settingsDraftRef.current, next.settings)) {
+        setSettingsDraft((current) => createSettingsDraft(next.settings, current));
+      }
+      lastCheckedSettingsObj = next.settings;
+      lastCheckedSettingsVersion = next.settingsVersion;
+    };
+    const applyStreamSnapshot = (rawMerged: UiSnapshot, structuralChange = false): void => {
       const merged = pendingDeleteCountsRef.current.size > 0
         ? removeSelectionFromSnapshot(rawMerged, pendingDeleteCountsRef.current.keys()).snapshot
         : rawMerged;
       masterSnapshotRef.current = merged;
       persistedSettingsRef.current = merged.settings;
       latestStateRef.current = merged;
-      if (stateFlushTimerRef.current) return;
-      const itemCount = Object.keys(merged.session.items).length;
-      const flushDelay = getSnapshotRenderDelay(itemCount, merged.session.running, activeTabRef.current);
-      stateFlushTimerRef.current = setTimeout(() => {
-        stateFlushTimerRef.current = null;
-        if (!latestStateRef.current) return;
-        const next = latestStateRef.current;
-        const packageOrder = packageOrderStateRef.current.accept(next.session.packageOrder);
-        setSnapshot(packageOrder === next.session.packageOrder ? next : { ...next, session: { ...next.session, packageOrder } });
-        if (!settingsDirtyRef.current && (activeTabRef.current === "settings" || haveEditableSettingsChanged(settingsDraftRef.current, next.settings))) {
-          setSettingsDraft((current) => createSettingsDraft(next.settings, current));
+      if (stateFlushTimerRef.current || stateFlushRafRef.current !== null) return;
+      const itemCount = masterItemCountRef.current;
+      let flushDelay = getSnapshotRenderDelay(itemCount, merged.session.running, activeTabRef.current);
+      if (flushDelay === 0 && !structuralChange && merged.session.running && activeTabRef.current === "downloads") {
+        const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+        const sinceWheel = now - lastUserWheelAtRef.current;
+        const sinceCommit = now - lastStreamCommitAtRef.current;
+        if (sinceWheel < 140 && sinceCommit < 220) {
+          flushDelay = Math.min(140 - sinceWheel, 220 - sinceCommit);
         }
-        latestStateRef.current = null;
-      }, flushDelay);
+      }
+      if (flushDelay <= 0 && typeof requestAnimationFrame === "function" && (typeof document === "undefined" || document.visibilityState !== "hidden")) {
+        stateFlushRafRef.current = requestAnimationFrame(flushLatestSnapshot);
+      } else {
+        stateFlushTimerRef.current = setTimeout(flushLatestSnapshot, Math.max(0, flushDelay));
+      }
     };
     const applyAuthoritativeSnapshot = (
       rawState: UiSnapshot,
@@ -2623,9 +3113,12 @@ export function App(): ReactElement {
         return;
       }
       authoritativeSnapshotApplied = true;
+      lastCheckedSettingsVersion = rawState.settingsVersion;
+      lastCheckedSettingsObj = rawState.settings;
       const state = pendingDeleteCountsRef.current.size > 0
         ? removeSelectionFromSnapshot(rawState, pendingDeleteCountsRef.current.keys()).snapshot
         : rawState;
+      masterItemCountRef.current = countOwnKeys(state.session.items);
       packageOrderStateRef.current.accept(state.session.packageOrder);
       masterSnapshotRef.current = state;
       persistedSettingsRef.current = state.settings;
@@ -2677,6 +3170,22 @@ export function App(): ReactElement {
         applyAuthoritativeSnapshot(merged);
         return;
       }
+      if (wireState.payloadKind === "delta" && previousMaster) {
+        const prevItems = previousMaster.session.items;
+        let deltaCount = 0;
+        for (const id in wireState.session.items) {
+          if (!(id in prevItems)) deltaCount += 1;
+        }
+        const removedItems = wireState.removedItemIds;
+        if (removedItems) {
+          for (let i = 0; i < removedItems.length; i += 1) {
+            if (removedItems[i] in prevItems) deltaCount -= 1;
+          }
+        }
+        masterItemCountRef.current = Math.max(0, masterItemCountRef.current + deltaCount);
+      } else {
+        masterItemCountRef.current = countOwnKeys(merged.session.items);
+      }
       const hasRemoved = wireState.payloadKind === "delta"
         ? ((wireState.removedItemIds?.length ?? 0) > 0 || (wireState.removedPackageIds?.length ?? 0) > 0)
         : Boolean(previousMaster && (
@@ -2686,7 +3195,12 @@ export function App(): ReactElement {
       if (hasRemoved) {
         removedRevisionRef.current += 1;
       }
-      applyStreamSnapshot(merged);
+      const structuralChange = hasRemoved
+        || !previousMaster
+        || previousMaster.session.running !== merged.session.running
+        || previousMaster.session.paused !== merged.session.paused
+        || previousMaster.session.packageOrder !== merged.session.packageOrder;
+      applyStreamSnapshot(merged, structuralChange);
     });
     void window.rd.getVersion().then((v) => { if (mountedRef.current) { setAppVersion(v); } }).catch(() => undefined);
     void window.rd.getTraceConfig().then((config) => {
@@ -2731,7 +3245,9 @@ export function App(): ReactElement {
     });
     return () => {
       mountedRef.current = false;
+      window.removeEventListener("wheel", onUserWheel, true);
       if (stateFlushTimerRef.current) { clearTimeout(stateFlushTimerRef.current); }
+      if (stateFlushRafRef.current !== null && typeof cancelAnimationFrame === "function") { cancelAnimationFrame(stateFlushRafRef.current); }
       if (toastTimerRef.current) { clearTimeout(toastTimerRef.current); }
       if (actionUnlockTimerRef.current) { clearTimeout(actionUnlockTimerRef.current); }
       clearImportQueueFocusListener();
@@ -2782,17 +3298,6 @@ export function App(): ReactElement {
       .filter((pkg): pkg is PackageEntry => Boolean(pkg));
   }, [downloadsTabActive, packageOrderKey, snapshot.session.packageOrder, snapshot.session.packages]);
 
-  const packagePosition = useMemo(() => {
-    if (!downloadsTabActive) {
-      return new Map<string, number>();
-    }
-    const map = new Map<string, number>();
-    snapshot.session.packageOrder.forEach((id, index) => {
-      map.set(id, index);
-    });
-    return map;
-  }, [downloadsTabActive, snapshot.session.packageOrder]);
-
   useEffect(() => {
     if (!downloadsTabActive) {
       return;
@@ -2800,11 +3305,12 @@ export function App(): ReactElement {
     if (snapshotBootstrapStatus.phase !== "ready") {
       return;
     }
+    const currentSession = snapshotRef.current.session;
     setCollapsedPackages((prev) => {
       const next = reconcileDownloadCollapsedPackages(
         prev,
-        snapshot.session.packageOrder,
-        snapshot.session.packages,
+        currentSession.packageOrder,
+        currentSession.packages,
         snapshot.settings.collapseNewPackages,
         true
       );
@@ -2813,18 +3319,33 @@ export function App(): ReactElement {
       }
       return next;
     });
-  }, [downloadsTabActive, packageOrderKey, snapshot.session.packageOrder, snapshot.session.packages, snapshot.settings.collapseNewPackages, snapshotBootstrapStatus.phase, totalPackageCount]);
+  }, [downloadsTabActive, packageOrderKey, snapshot.settings.collapseNewPackages, snapshotBootstrapStatus.phase, totalPackageCount]);
 
-  // Prune selection when its packages/items disappear (e.g. via delta-removal or
-  // a backup-driven session swap). selectedIds holds BOTH package and item ids;
-  // a stale id would otherwise inflate the selection count and the "(N)" labels.
+  const selectedIdsRef = useRef(selectedIds);
+  selectedIdsRef.current = selectedIds;
   useEffect(() => {
+    if (selectedIdsRef.current.size === 0) {
+      lastPrunedRemovedRevisionRef.current = removedRevisionRef.current;
+      return;
+    }
+    if (lastPrunedRemovedRevisionRef.current === removedRevisionRef.current) {
+      return;
+    }
+    lastPrunedRemovedRevisionRef.current = removedRevisionRef.current;
     setSelectedIds((prev) => pruneSelection(prev, snapshot.session));
   }, [snapshot.session.packages, snapshot.session.items]);
 
   const visiblePackages = useMemo(() => {
     return preservePackageOrderForDisplay(packages);
   }, [packages]);
+
+  const collapsedPackageIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const id in collapsedPackages) {
+      if (collapsedPackages[id]) ids.push(id);
+    }
+    return ids;
+  }, [collapsedPackages]);
 
   const downloadsViewCore = useMemo(() => buildDownloadsViewModel({
     packageOrder: visiblePackages.map((entry) => entry.id),
@@ -2834,12 +3355,12 @@ export function App(): ReactElement {
     filter: downloadFilter,
     providerFilter: downloadProviderFilter,
     query: deferredDownloadSearch,
-    collapsedPackageIds: Object.entries(collapsedPackages).filter(([, value]) => value).map(([id]) => id),
+    collapsedPackageIds,
     selectedIds,
     hideExtractedItems: snapshot.settings.hideExtractedItems,
     showAllPackages: showAllPackages || !snapshot.session.running,
     renderLimit: AUTO_RENDER_PACKAGE_LIMIT
-  }), [collapsedPackages, deferredDownloadSearch, downloadDisplayMode, downloadFilter, downloadProviderFilter, selectedIds, showAllPackages, snapshot.session.items, snapshot.session.packages, snapshot.session.running, snapshot.settings.hideExtractedItems, visiblePackages]);
+  }), [collapsedPackageIds, deferredDownloadSearch, downloadDisplayMode, downloadFilter, downloadProviderFilter, selectedIds, showAllPackages, snapshot.session.items, snapshot.session.packages, snapshot.session.running, snapshot.settings.hideExtractedItems, visiblePackages]);
 
   useEffect(() => {
     if (downloadsTabActive && downloadProviderFilter !== downloadsViewCore.providerFilter) {
@@ -5334,39 +5855,44 @@ export function App(): ReactElement {
     setDeleteConfirm({ ids: new Set(selectedIds), dontAsk: false });
   }, [selectedIds, settingsDraft.confirmDeleteSelection, executeDeleteSelection]);
 
+  const selectedAccountRowKeysRef = useRef(selectedAccountRowKeys);
+  selectedAccountRowKeysRef.current = selectedAccountRowKeys;
+  const requestDeleteSelectionRef = useRef(requestDeleteSelection);
+  requestDeleteSelectionRef.current = requestDeleteSelection;
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent): void => {
       if (e.key === "Escape") {
         const target = e.target as HTMLElement;
         const inputType = target.tagName === "INPUT" ? (target as HTMLInputElement).type : "";
-        const selectionScope = resolveEscapeSelectionScope(tabRef.current, settingsSubTab, target.tagName, inputType);
+        const selectionScope = resolveEscapeSelectionScope(tabRef.current, settingsSubTabRef.current, target.tagName, inputType);
         if (selectionScope) {
           if (document.querySelector(".ctx-menu") || document.querySelector(".modal-backdrop")) return;
           if (selectionScope === "downloads") setSelectedIds(new Set());
           else if (selectionScope === "collector") setSelectedCollectorLinkIds(new Set());
           else if (selectionScope === "history") setSelectedHistoryIds(new Set());
-          else if (selectedAccountRowKeys.size > 0) {
+          else if (selectedAccountRowKeysRef.current.size > 0) {
             setSelectedAccountRowKeys(new Set());
             releaseAccountSelectionFocus(document.activeElement instanceof HTMLElement ? document.activeElement : null);
           }
         }
       }
-      if (e.key === "Delete" && tabRef.current === "downloads" && selectedIds.size > 0) {
+      if (e.key === "Delete" && tabRef.current === "downloads" && selectedIdsRef.current.size > 0) {
         const target = e.target as HTMLElement;
         if (target.tagName === "INPUT" || target.tagName === "TEXTAREA") return;
         e.preventDefault();
-        requestDeleteSelection();
+        requestDeleteSelectionRef.current();
       }
     };
     const onDown = (e: MouseEvent): void => {
       const target = e.target as HTMLElement;
       if (!shouldClearDownloadSelection(target)) return;
+      if (selectedIdsRef.current.size === 0) return;
       setSelectedIds(new Set());
     };
     window.addEventListener("keydown", onKey);
     window.addEventListener("mousedown", onDown);
     return () => { window.removeEventListener("keydown", onKey); window.removeEventListener("mousedown", onDown); };
-  }, [requestDeleteSelection, selectedAccountRowKeys, selectedIds, settingsSubTab]);
+  }, []);
 
   const onExportBackup = async (): Promise<void> => {
     closeMenus();
@@ -5607,12 +6133,17 @@ export function App(): ReactElement {
     return () => document.removeEventListener("mousedown", handler);
   }, [openMenu]);
 
-  const packageSpeedMap = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const [pid, bps] of Object.entries(snapshot.packageSpeedBps)) {
-      if (bps > 0) map.set(pid, bps);
+  const downloadPackageSpeeds = useMemo(() => {
+    let result: Record<string, number> | null = null;
+    const source = snapshot.packageSpeedBps;
+    for (const pid in source) {
+      const bps = source[pid];
+      if (bps > 0) {
+        if (!result) result = {};
+        result[pid] = bps;
+      }
     }
-    return map;
+    return result ?? EMPTY_PACKAGE_SPEEDS;
   }, [snapshot.packageSpeedBps]);
 
   const sortDownloadsByColumn = useCallback((column: DownloadSortColumn): void => {
@@ -5737,7 +6268,6 @@ export function App(): ReactElement {
     }
   }, [downloadsViewCore.actionableSelectedIds, executeDeleteSelection, settingsDraft.confirmDeleteSelection]);
 
-  const downloadPackageSpeeds = useMemo(() => Object.fromEntries(packageSpeedMap), [packageSpeedMap]);
   const liveDownloadSpeedBps = useMemo(() => getDownloadSpeedBps(snapshot.packageSpeedBps), [snapshot.packageSpeedBps]);
   useEffect(() => {
     if (!snapshot.session.running || snapshot.session.paused) return;
@@ -6033,7 +6563,7 @@ export function App(): ReactElement {
     onColumnContextMenu: (column, x, y) => downloadsActionsImplRef.current.onColumnContextMenu(column, x, y)
   }), []);
 
-  const statisticsActions: StatisticsViewActions = {
+  const statisticsActions = useMemo<StatisticsViewActions>(() => ({
     onRangeChange: setStatisticsRange,
     onResetSession: () => {
       void askConfirmPrompt({
@@ -6071,7 +6601,7 @@ export function App(): ReactElement {
       });
     },
     onResetErrors: () => {
-      const failedIds = Object.values(snapshot.session.items)
+      const failedIds = Object.values(snapshotRef.current.session.items)
         .filter(isDownloadItemError)
         .map((item) => item.id);
       if (failedIds.length === 0) {
@@ -6079,8 +6609,9 @@ export function App(): ReactElement {
       }
       void window.rd.resetItems(failedIds).catch(() => {});
     }
-  };
-  const collectorActions: CollectorViewActions = {
+  }), [askConfirmPrompt, showToast]);
+  const collectorActionsImplRef = useRef<CollectorViewActions>(null as unknown as CollectorViewActions);
+  collectorActionsImplRef.current = {
     onFilterChange: setCollectorFilter,
     onOpenInput: openCollectorInput,
     onImportDlc: () => { void onImportDlc(); },
@@ -6101,6 +6632,21 @@ export function App(): ReactElement {
     onToggleAllPackages: toggleAllCollectorPackages,
     onRemoveSelected: removeSelectedCollectorLinks
   };
+  const collectorActions = useMemo<CollectorViewActions>(() => ({
+    onFilterChange: (filter) => collectorActionsImplRef.current.onFilterChange(filter),
+    onOpenInput: () => collectorActionsImplRef.current.onOpenInput(),
+    onImportDlc: () => collectorActionsImplRef.current.onImportDlc(),
+    onImportFile: () => collectorActionsImplRef.current.onImportFile(),
+    onSubmitSelected: () => collectorActionsImplRef.current.onSubmitSelected(),
+    onSubmitAll: () => collectorActionsImplRef.current.onSubmitAll(),
+    onQueryChange: (query) => collectorActionsImplRef.current.onQueryChange(query),
+    onLinkSelectionChange: (linkId, selected) => collectorActionsImplRef.current.onLinkSelectionChange(linkId, selected),
+    onPackageSelectionChange: (packageId, selected) => collectorActionsImplRef.current.onPackageSelectionChange(packageId, selected),
+    onSetVisibleSelection: (ids, selected) => collectorActionsImplRef.current.onSetVisibleSelection(ids, selected),
+    onPackageCollapseChange: (packageId) => collectorActionsImplRef.current.onPackageCollapseChange(packageId),
+    onToggleAllPackages: () => collectorActionsImplRef.current.onToggleAllPackages(),
+    onRemoveSelected: () => collectorActionsImplRef.current.onRemoveSelected()
+  }), []);
 
   const settingsForms = useMemo(() => (tab === "settings" ? buildSettingsForms({
     settings: settingsDraft,
@@ -6298,48 +6844,69 @@ export function App(): ReactElement {
     value: provider,
     label: providerLabelWithMode(provider, settingsDraft)
   })), [configuredProviders, settingsDraft]);
-  const accountWorkspaceModel: AccountWorkspaceViewModel = {
-    activePanel: accountManagementTab,
-    rows: visibleAccountRows,
-    selectedIds: selectedAccountViewIds,
-    busy: actionBusy || accountCheckBusy,
-    statusSort: accountStatusSort,
-    runtime: accountRuntimeModel,
-    rules: {
-      providerOrder: activeProviderOrder.map((provider) => {
-        const entry = buildProviderOrderEntry(provider, settingsDraft);
-        if (!isAccountRuleProvider(provider)) return entry;
-        const rows = accountRows.filter((row) => row.entry.service === provider && row.accountId);
-        const rule = settingsDraft.accountUsageRules?.[provider];
-        const ids = reconcileAccountOrder(rule?.accountIds ?? [], rows.map((row) => row.accountId!));
-        return { ...entry, accountSelection: {
-          mode: rule?.mode ?? "automatic",
-          accounts: ids.map((id) => {
-            const row = rows.find((candidate) => candidate.accountId === id)!;
-            const runtime = accountRuntimeModel.accounts.find((account) => account.id === accountRowViewId(row));
-            return { id, label: row.username || row.dlKey?.label || row.entry.summary || id, mode: row.modeLabel, status: runtime?.stateLabel ?? (row.disabled ? "Deaktiviert" : "Bereit") };
-          })
-        } };
-      }),
-      routing: routingEntries.map(([hosterId, provider]) => `${KNOWN_HOSTERS.find((hoster) => hoster.id === hosterId)?.label || hosterId} → ${providerLabelWithMode(provider, settingsDraft)}`),
-      autoFallback: settingsDraft.autoProviderFallback,
-      rememberCredentials: settingsDraft.rememberToken,
-      rotationEvents: (snapshot.rotationEvents || []).map((event) => ({
-        id: event.id,
-        title: `${event.provider} · ${event.accountLabel}`,
-        detail: `${new Date(event.at).toLocaleTimeString()} · ${rotationEventText(event)}${event.reason ? ` (${event.reason})` : ""}`
-      })),
-      routingEntries: routingEntries.map(([hosterId, provider]) => ({
-        hosterId,
-        hosterLabel: KNOWN_HOSTERS.find((hoster) => hoster.id === hosterId)?.label || hosterId,
-        provider,
-        providers: routingProviderOptions
-      })),
-      availableRoutingHosters: KNOWN_HOSTERS
-        .filter((hoster) => !usedRoutingHosters.has(hoster.id))
-        .map((hoster) => ({ value: hoster.id, label: hoster.label }))
+  const accountWorkspaceModel = useMemo<AccountWorkspaceViewModel>(() => {
+    if (!accountViewsActive) {
+      return {
+        activePanel: accountManagementTab,
+        rows: [],
+        selectedIds: [],
+        busy: false,
+        statusSort: accountStatusSort,
+        runtime: { providers: [], accounts: [] },
+        rules: {
+          providerOrder: [],
+          routing: [],
+          autoFallback: settingsDraft.autoProviderFallback,
+          rememberCredentials: settingsDraft.rememberToken,
+          rotationEvents: [],
+          routingEntries: [],
+          availableRoutingHosters: []
+        }
+      };
     }
-  };
+    return {
+      activePanel: accountManagementTab,
+      rows: visibleAccountRows,
+      selectedIds: selectedAccountViewIds,
+      busy: actionBusy || accountCheckBusy,
+      statusSort: accountStatusSort,
+      runtime: accountRuntimeModel,
+      rules: {
+        providerOrder: activeProviderOrder.map((provider) => {
+          const entry = buildProviderOrderEntry(provider, settingsDraft);
+          if (!isAccountRuleProvider(provider)) return entry;
+          const rows = accountRows.filter((row) => row.entry.service === provider && row.accountId);
+          const rule = settingsDraft.accountUsageRules?.[provider];
+          const ids = reconcileAccountOrder(rule?.accountIds ?? [], rows.map((row) => row.accountId!));
+          return { ...entry, accountSelection: {
+            mode: rule?.mode ?? "automatic",
+            accounts: ids.map((id) => {
+              const row = rows.find((candidate) => candidate.accountId === id)!;
+              const runtime = accountRuntimeModel.accounts.find((account) => account.id === accountRowViewId(row));
+              return { id, label: row.username || row.dlKey?.label || row.entry.summary || id, mode: row.modeLabel, status: runtime?.stateLabel ?? (row.disabled ? "Deaktiviert" : "Bereit") };
+            })
+          } };
+        }),
+        routing: routingEntries.map(([hosterId, provider]) => `${KNOWN_HOSTERS.find((hoster) => hoster.id === hosterId)?.label || hosterId} → ${providerLabelWithMode(provider, settingsDraft)}`),
+        autoFallback: settingsDraft.autoProviderFallback,
+        rememberCredentials: settingsDraft.rememberToken,
+        rotationEvents: (snapshot.rotationEvents || []).map((event) => ({
+          id: event.id,
+          title: `${event.provider} · ${event.accountLabel}`,
+          detail: `${new Date(event.at).toLocaleTimeString()} · ${rotationEventText(event)}${event.reason ? ` (${event.reason})` : ""}`
+        })),
+        routingEntries: routingEntries.map(([hosterId, provider]) => ({
+          hosterId,
+          hosterLabel: KNOWN_HOSTERS.find((hoster) => hoster.id === hosterId)?.label || hosterId,
+          provider,
+          providers: routingProviderOptions
+        })),
+        availableRoutingHosters: KNOWN_HOSTERS
+          .filter((hoster) => !usedRoutingHosters.has(hoster.id))
+          .map((hoster) => ({ value: hoster.id, label: hoster.label }))
+      }
+    };
+  }, [accountCheckBusy, accountManagementTab, accountRows, accountRuntimeModel, accountStatusSort, accountViewsActive, actionBusy, activeProviderOrder, routingEntries, routingProviderOptions, selectedAccountViewIds, settingsDraft, snapshot.rotationEvents, usedRoutingHosters, visibleAccountRows]);
 
   const setHosterRouting = (hosterRouting: Record<string, DebridProvider>): void => {
     settingsDraftRevisionRef.current += 1;
@@ -6603,44 +7170,46 @@ export function App(): ReactElement {
     accounts: accountWorkspaceActions
   };
 
-  const accountAddOptions: AccountAddOption[] = filteredAccountDialogOptions.map((option) => ({
-    id: option.kind,
-    service: option.service,
-    title: option.serviceLabel,
-    mode: option.modeLabel,
-    description: option.pickerDescription,
-    functionLabel: getAccountPickerFunctionLabel(option),
-    filter: option.modeLabel === "API" ? "api" : "web",
-    multi: option.kind === "realdebrid-api" || option.kind === "realdebrid-web" || option.kind === "megadebrid-api" || option.kind === "megadebrid-web" || option.kind === "debridlink-api",
-    icon: ACCOUNT_SERVICE_ICONS[option.service]
-  }));
-  const accountAddFields = buildAccountAddFields(accountDialog);
-  const accountAddDialog = (
-    <AccountAddDialog
-      actions={{
-        onQueryChange: (query) => applyAccountDialogFilter(query, accountDialogServiceFilter),
-        onServiceFilterChange: (serviceFilter) => applyAccountDialogFilter(accountDialogSearch, serviceFilter),
-        onOptionSelect: (optionId) => updateAccountDialogKind(optionId as AccountKind),
-        onFieldChange: (fieldId, value) => setAccountDialog((current) => current ? { ...current, [fieldId]: value } : current),
-        onClose: closeAccountDialog,
-        onSubmit: () => {
-          const quickAction = accountDialog?.kind ? getAccountQuickActionMeta(accountDialog.kind)?.action : undefined;
-          void onSaveAccountDialog(quickAction);
-        }
-      }}
-      model={{
-        open: Boolean(accountDialog),
-        query: accountDialogSearch,
-        serviceFilter: accountDialogServiceFilter,
-        serviceFilters: accountDialogServiceFilters,
-        options: accountAddOptions,
-        selectedOptionId: accountDialog?.kind ?? null,
-        fields: accountAddFields,
-        error: "",
-        busy: actionBusy
-      }}
-    />
-  );
+  const accountAddDialog = accountDialog ? (() => {
+    const accountAddOptions: AccountAddOption[] = filteredAccountDialogOptions.map((option) => ({
+      id: option.kind,
+      service: option.service,
+      title: option.serviceLabel,
+      mode: option.modeLabel,
+      description: option.pickerDescription,
+      functionLabel: getAccountPickerFunctionLabel(option),
+      filter: option.modeLabel === "API" ? "api" : "web",
+      multi: option.kind === "realdebrid-api" || option.kind === "realdebrid-web" || option.kind === "megadebrid-api" || option.kind === "megadebrid-web" || option.kind === "debridlink-api",
+      icon: ACCOUNT_SERVICE_ICONS[option.service]
+    }));
+    const accountAddFields = buildAccountAddFields(accountDialog);
+    return (
+      <AccountAddDialog
+        actions={{
+          onQueryChange: (query) => applyAccountDialogFilter(query, accountDialogServiceFilter),
+          onServiceFilterChange: (serviceFilter) => applyAccountDialogFilter(accountDialogSearch, serviceFilter),
+          onOptionSelect: (optionId) => updateAccountDialogKind(optionId as AccountKind),
+          onFieldChange: (fieldId, value) => setAccountDialog((current) => current ? { ...current, [fieldId]: value } : current),
+          onClose: closeAccountDialog,
+          onSubmit: () => {
+            const quickAction = accountDialog?.kind ? getAccountQuickActionMeta(accountDialog.kind)?.action : undefined;
+            void onSaveAccountDialog(quickAction);
+          }
+        }}
+        model={{
+          open: true,
+          query: accountDialogSearch,
+          serviceFilter: accountDialogServiceFilter,
+          serviceFilters: accountDialogServiceFilters,
+          options: accountAddOptions,
+          selectedOptionId: accountDialog?.kind ?? null,
+          fields: accountAddFields,
+          error: "",
+          busy: actionBusy
+        }}
+      />
+    );
+  })() : null;
   const accountEditSecretRequest = accountEditDialog ? buildAccountSecretRequest(accountEditDialog.target) : null;
   const accountEditHasStoredSecret = accountEditSecretRequest
     ? snapshot.accounts.some((account) => account.kind === accountEditSecretRequest.kind
@@ -6791,6 +7360,145 @@ export function App(): ReactElement {
     />
   ) : null;
 
+  const contextInfoNode = useMemo(() => {
+    if (tab === "downloads") {
+      return (
+        <div>
+          Paket- und Linkstatus werden laufend aktualisiert. Auswahl, Reihenfolge und aktive Filter bleiben beim Ansichtswechsel erhalten.
+        </div>
+      );
+    }
+    if (tab === "collector") {
+      return (
+        <div>
+          Rohzeilen bleiben lokal in der gewählten Sammlung, bis sie über „An Downloads übergeben“ an die Queue gesendet werden. Strg+L öffnet den Linksammler, Strg+O lädt DLC-Dateien.
+        </div>
+      );
+    }
+    if (tab === "history") {
+      return (
+        <div>
+          Abgeschlossene und gelöschte Pakete bleiben hier durchsuchbar. Details zeigen Zielordner, Provider und gespeicherte Linkadressen.
+        </div>
+      );
+    }
+    if (tab === "statistics" && statisticsViewModel) {
+      return <div>{statisticsViewModel.message}</div>;
+    }
+    return null;
+  }, [statisticsViewModel?.message, tab]);
+
+  const updateExperienceProgress = useMemo(() => (
+    updateInstallProgress
+      ? { percent: updateInstallProgress.percent, text: formatUpdateInstallProgress(updateInstallProgress) }
+      : 0
+  ), [updateInstallProgress]);
+  const updateExperienceActionsRef = useRef({
+    dismiss: dismissUpdatePrompt,
+    install: () => { void installUpdate(); },
+    open: () => setUpdateDialogOpen(true)
+  });
+  updateExperienceActionsRef.current.dismiss = dismissUpdatePrompt;
+  updateExperienceActionsRef.current.install = () => { void installUpdate(); };
+  updateExperienceActionsRef.current.open = () => setUpdateDialogOpen(true);
+  const handleDismissUpdate = useCallback(() => updateExperienceActionsRef.current.dismiss(), []);
+  const handleInstallUpdate = useCallback(() => updateExperienceActionsRef.current.install(), []);
+  const handleOpenUpdateDialog = useCallback(() => updateExperienceActionsRef.current.open(), []);
+
+  const menuBarHandlersRef = useRef({
+    closeMenus,
+    onImportQueue: () => { void onImportQueue(); },
+    onImportDlc: () => { void onImportDlc(); },
+    onExportBackup: () => { void onExportBackup(); },
+    onImportBackup: () => { void onImportBackup(); },
+    onCreateOnlineBackup: () => { void onCreateOnlineBackup(); },
+    onOpenOnlineBackupImport,
+    onMenuRestart,
+    onMenuQuit,
+    onExportSupportBundle: () => { void onExportSupportBundle(); },
+    onToggleSupportTrace: () => { void onToggleSupportTrace(); },
+    onShowRecentErrors: () => { void onShowRecentErrors(); },
+    onRunDebugSetupCheck: () => { void onRunDebugSetupCheck(); },
+    onCheckUpdates: () => { void onCheckUpdates(); },
+    speedLimitInput
+  });
+  menuBarHandlersRef.current = {
+    closeMenus,
+    onImportQueue: () => { void onImportQueue(); },
+    onImportDlc: () => { void onImportDlc(); },
+    onExportBackup: () => { void onExportBackup(); },
+    onImportBackup: () => { void onImportBackup(); },
+    onCreateOnlineBackup: () => { void onCreateOnlineBackup(); },
+    onOpenOnlineBackupImport,
+    onMenuRestart,
+    onMenuQuit,
+    onExportSupportBundle: () => { void onExportSupportBundle(); },
+    onToggleSupportTrace: () => { void onToggleSupportTrace(); },
+    onShowRecentErrors: () => { void onShowRecentErrors(); },
+    onRunDebugSetupCheck: () => { void onRunDebugSetupCheck(); },
+    onCheckUpdates: () => { void onCheckUpdates(); },
+    speedLimitInput
+  };
+  const handleCloseMenus = useCallback(() => menuBarHandlersRef.current.closeMenus(), []);
+  const handleMenuImportQueue = useCallback(() => menuBarHandlersRef.current.onImportQueue(), []);
+  const handleMenuImportDlc = useCallback(() => menuBarHandlersRef.current.onImportDlc(), []);
+  const handleMenuExportBackup = useCallback(() => menuBarHandlersRef.current.onExportBackup(), []);
+  const handleMenuImportBackup = useCallback(() => menuBarHandlersRef.current.onImportBackup(), []);
+  const handleMenuCreateOnlineBackup = useCallback(() => menuBarHandlersRef.current.onCreateOnlineBackup(), []);
+  const handleMenuOpenOnlineBackupImport = useCallback(() => menuBarHandlersRef.current.onOpenOnlineBackupImport(), []);
+  const handleMenuRestart = useCallback(() => menuBarHandlersRef.current.onMenuRestart(), []);
+  const handleMenuQuit = useCallback(() => menuBarHandlersRef.current.onMenuQuit(), []);
+  const handleMenuOpenMcp = useCallback(() => setMcpOpen(true), []);
+  const handleMenuExportSupportBundle = useCallback(() => menuBarHandlersRef.current.onExportSupportBundle(), []);
+  const handleMenuToggleSupportTrace = useCallback(() => menuBarHandlersRef.current.onToggleSupportTrace(), []);
+  const handleMenuShowRecentErrors = useCallback(() => menuBarHandlersRef.current.onShowRecentErrors(), []);
+  const handleMenuRunDebugSetupCheck = useCallback(() => menuBarHandlersRef.current.onRunDebugSetupCheck(), []);
+  const handleMenuCheckUpdates = useCallback(() => menuBarHandlersRef.current.onCheckUpdates(), []);
+  const handleMenuChangeMaxParallel = useCallback((val: number) => {
+    settingsDirtyRef.current = true;
+    const rev = ++settingsDraftRevisionRef.current;
+    setSettingsDraft((prev) => ({ ...prev, maxParallel: val }));
+    void window.rd.updateSettings({ maxParallel: val }).finally(() => { if (settingsDraftRevisionRef.current === rev && panelDirtyRevisionRef.current === 0) settingsDirtyRef.current = false; });
+  }, []);
+  const handleMenuStepMaxParallel = useCallback((delta: number) => {
+    const val = Math.max(1, Math.min(50, settingsDraftRef.current.maxParallel + delta));
+    settingsDirtyRef.current = true;
+    const rev = ++settingsDraftRevisionRef.current;
+    setSettingsDraft((prev) => ({ ...prev, maxParallel: val }));
+    void window.rd.updateSettings({ maxParallel: val }).finally(() => { if (settingsDraftRevisionRef.current === rev && panelDirtyRevisionRef.current === 0) settingsDirtyRef.current = false; });
+  }, []);
+  const handleMenuToggleSpeedLimit = useCallback((next: boolean) => {
+    settingsDirtyRef.current = true;
+    const rev = ++settingsDraftRevisionRef.current;
+    setSettingsDraft((prev) => ({ ...prev, speedLimitEnabled: next }));
+    void window.rd.updateSettings({ speedLimitEnabled: next }).finally(() => { if (settingsDraftRevisionRef.current === rev && panelDirtyRevisionRef.current === 0) settingsDirtyRef.current = false; });
+  }, []);
+  const handleMenuBlurSpeedLimitInput = useCallback(() => {
+    const parsed = parseMbpsInput(menuBarHandlersRef.current.speedLimitInput);
+    if (parsed === null) {
+      setSpeedLimitInput(formatMbpsInputFromKbps(settingsDraftRef.current.speedLimitKbps));
+      return;
+    }
+    const kbps = Math.round(parsed * 1000);
+    settingsDirtyRef.current = true;
+    const rev = ++settingsDraftRevisionRef.current;
+    setSettingsDraft((prev) => ({ ...prev, speedLimitKbps: kbps }));
+    void window.rd.updateSettings({ speedLimitKbps: kbps }).finally(() => { if (settingsDraftRevisionRef.current === rev && panelDirtyRevisionRef.current === 0) settingsDirtyRef.current = false; });
+    setSpeedLimitInput(formatMbpsInputFromKbps(kbps));
+  }, []);
+  const handleMenuStepSpeedLimit = useCallback((delta: number) => {
+    const cur = (settingsDraftRef.current.speedLimitKbps || 0) / 1024;
+    const next = Math.max(0, Math.floor((cur + delta) * 1024));
+    settingsDirtyRef.current = true;
+    const rev = ++settingsDraftRevisionRef.current;
+    setSettingsDraft((prev) => ({ ...prev, speedLimitKbps: next }));
+    void window.rd.updateSettings({ speedLimitKbps: next }).finally(() => { if (settingsDraftRevisionRef.current === rev && panelDirtyRevisionRef.current === 0) settingsDirtyRef.current = false; });
+    setSpeedLimitInput(formatMbpsInputFromKbps(next));
+  }, []);
+  const handleToggleAvatarMenu = useCallback(() => setAvatarMenuOpen((open) => !open), []);
+  const handleCloseAvatarMenu = useCallback(() => setAvatarMenuOpen(false), []);
+  const handleOpenSettingsTab = useCallback(() => setTab("settings"), []);
+
   if (snapshotBootstrapStatus.phase !== "ready") {
     const snapshotBootstrapFailed = snapshotBootstrapStatus.phase === "error";
     return (
@@ -6851,24 +7559,8 @@ export function App(): ReactElement {
     >
       <AppShell
         activeView={tab}
-        contextInfo={tab === "downloads" ? (
-          <div>
-            Paket- und Linkstatus werden laufend aktualisiert. Auswahl, Reihenfolge und aktive Filter bleiben beim Ansichtswechsel erhalten.
-          </div>
-        ) : tab === "collector" ? (
-          <div>
-            Rohzeilen bleiben lokal in der gewählten Sammlung, bis sie über „An Downloads übergeben“ an die Queue gesendet werden. Strg+L öffnet den Linksammler, Strg+O lädt DLC-Dateien.
-          </div>
-        ) : tab === "history" ? (
-          <div>
-            Abgeschlossene und gelöschte Pakete bleiben hier durchsuchbar. Details zeigen Zielordner, Provider und gespeicherte Linkadressen.
-          </div>
-        ) : tab === "statistics" && statisticsViewModel ? (
-          <div>
-            {statisticsViewModel.message}
-          </div>
-        ) : null}
-        footer={tab === "downloads" ? <DownloadsFooter actions={downloadsActions} model={downloadsViewModel} /> : tab === "history" ? <HistoryFooter model={historyViewModel} /> : null}
+        contextInfo={contextInfoNode}
+        footer={tab === "downloads" ? <MemoizedDownloadsFooter actions={downloadsActions} model={downloadsViewModel} /> : tab === "history" ? <HistoryFooter model={historyViewModel} /> : null}
         headerActions={(
           <>
             <DownloadSpeedSparkline
@@ -6880,281 +7572,62 @@ export function App(): ReactElement {
               available={Boolean(availableUpdate)}
               currentVersion={availableUpdate?.currentVersion ?? appVersion}
               latestTag={availableUpdate?.latestTag ?? ""}
-              onClose={dismissUpdatePrompt}
-              onInstall={() => { void installUpdate(); }}
-              onLater={dismissUpdatePrompt}
-              onOpen={() => setUpdateDialogOpen(true)}
+              onClose={handleDismissUpdate}
+              onInstall={handleInstallUpdate}
+              onLater={handleDismissUpdate}
+              onOpen={handleOpenUpdateDialog}
               open={updateDialogOpen || updateInstallProgress !== null}
-              progress={updateInstallProgress ? {
-                percent: updateInstallProgress.percent,
-                text: formatUpdateInstallProgress(updateInstallProgress)
-              } : 0}
+              progress={updateExperienceProgress}
               releaseNotes={availableUpdate?.releaseNotes ?? ""}
               renderDialog={false}
               state={updateInstallProgress?.stage ?? "prompt"}
             />
-      <nav aria-label="Anwendungsmenü" className="md-application-menu-tree">
-        <div className="menu-bar-item">
-          <button
-            aria-expanded={openMenu === "datei"}
-            aria-haspopup="menu"
-            className={`menu-bar-trigger${openMenu === "datei" ? " open" : ""}`}
-            onClick={() => setOpenMenu(openMenu === "datei" ? null : "datei")}
-            onMouseEnter={() => { if (openMenu && openMenu !== "datei") { setOpenMenu("datei"); setOpenSubmenu(null); } }}
-          >
-            Datei
-          </button>
-          <div aria-hidden={openMenu !== "datei"} className={`menu-dropdown${openMenu === "datei" ? " is-open" : ""}`}>
-              <button className="menu-dropdown-item" onClick={() => { closeMenus(); setTab("collector"); }}>
-                <span>Text mit Links analysieren</span>
-                <span className="shortcut">Strg+L</span>
-              </button>
-              <button className="menu-dropdown-item" onClick={() => { closeMenus(); void onImportQueue(); }}>
-                <span>Datei importieren</span>
-              </button>
-              <button className="menu-dropdown-item" onClick={() => { closeMenus(); void onImportDlc(); }}>
-                <span>Linkcontainer laden</span>
-                <span className="shortcut">Strg+O</span>
-              </button>
-              <div className="menu-separator" />
-              <div
-                className="menu-submenu"
-                onMouseEnter={() => setOpenSubmenu("sicherung")}
-                onMouseLeave={() => setOpenSubmenu(null)}
-              >
-                <button className="menu-submenu-trigger">Sicherung</button>
-                <div
-                  aria-hidden={openSubmenu !== "sicherung"}
-                  {...(openSubmenu !== "sicherung" ? { inert: "" } : {})}
-                  className={`menu-submenu-dropdown${openSubmenu === "sicherung" ? " is-open" : ""}`}
-                >
-                    <button className="menu-dropdown-item" onClick={() => { void onExportBackup(); }}>Exportieren</button>
-                    <button className="menu-dropdown-item" onClick={() => { void onImportBackup(); }}>Importieren</button>
-                    <div className="menu-separator" />
-                    <button className="menu-dropdown-item" onClick={() => { void onCreateOnlineBackup(); }}>Online-Schlüssel exportieren</button>
-                    <button className="menu-dropdown-item" onClick={onOpenOnlineBackupImport}>Online-Schlüssel importieren</button>
-                </div>
-              </div>
-              <div className="menu-separator" />
-              <button className="menu-dropdown-item" onClick={onMenuRestart}>
-                <span>Neustart</span>
-                <span className="shortcut">Strg+Umschalt+R</span>
-              </button>
-              <button className="menu-dropdown-item" onClick={onMenuQuit}>
-                <span>Beenden</span>
-                <span className="shortcut">Strg+Q</span>
-              </button>
-          </div>
-        </div>
-        <div className="menu-bar-item">
-          <button
-            aria-expanded={openMenu === "einstellungen"}
-            aria-haspopup="menu"
-            className={`menu-bar-trigger${openMenu === "einstellungen" ? " open" : ""}`}
-            onClick={() => setOpenMenu(openMenu === "einstellungen" ? null : "einstellungen")}
-            onMouseEnter={() => { if (openMenu && openMenu !== "einstellungen") { setOpenMenu("einstellungen"); setOpenSubmenu(null); } }}
-          >
-            Einstellungen
-          </button>
-          <div aria-hidden={openMenu !== "einstellungen"} className={`menu-dropdown${openMenu === "einstellungen" ? " is-open" : ""}`}>
-              <button className="menu-dropdown-item" onClick={() => { closeMenus(); setTab("settings"); }}>
-                <span>Einstellungen</span>
-                <span className="shortcut">Strg+P</span>
-              </button>
-              <div className="menu-separator" />
-              <div className="menu-settings-grid" onClick={(e) => e.stopPropagation()}>
-                <span>Max. gleichzeitige Downloads</span>
-                <span />
-                <div className="menu-spinner">
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    value={settingsDraft.maxParallel}
-                    onChange={(e) => {
-                      const val = Math.max(1, Math.min(50, Number(e.target.value) || 1));
-                      settingsDirtyRef.current = true;
-                      const rev = ++settingsDraftRevisionRef.current;
-                      setSettingsDraft((prev) => ({ ...prev, maxParallel: val }));
-                      void window.rd.updateSettings({ maxParallel: val }).finally(() => { if (settingsDraftRevisionRef.current === rev && panelDirtyRevisionRef.current === 0) settingsDirtyRef.current = false; });
-                    }}
-                  />
-                  <div className="menu-spinner-arrows">
-                    <button onClick={() => {
-                      const val = Math.min(50, settingsDraft.maxParallel + 1);
-                      settingsDirtyRef.current = true;
-                      const rev = ++settingsDraftRevisionRef.current;
-                      setSettingsDraft((prev) => ({ ...prev, maxParallel: val }));
-                      void window.rd.updateSettings({ maxParallel: val }).finally(() => { if (settingsDraftRevisionRef.current === rev && panelDirtyRevisionRef.current === 0) settingsDirtyRef.current = false; });
-                    }}>&#9650;</button>
-                    <button onClick={() => {
-                      const val = Math.max(1, settingsDraft.maxParallel - 1);
-                      settingsDirtyRef.current = true;
-                      const rev = ++settingsDraftRevisionRef.current;
-                      setSettingsDraft((prev) => ({ ...prev, maxParallel: val }));
-                      void window.rd.updateSettings({ maxParallel: val }).finally(() => { if (settingsDraftRevisionRef.current === rev && panelDirtyRevisionRef.current === 0) settingsDirtyRef.current = false; });
-                    }}>&#9660;</button>
-                  </div>
-                </div>
-                <span />
-
-                <span>Geschwindigkeitslimit</span>
-                <input
-                  type="checkbox"
-                  checked={settingsDraft.speedLimitEnabled}
-                  onChange={(e) => {
-                    const next = e.target.checked;
-                    settingsDirtyRef.current = true;
-                    const rev = ++settingsDraftRevisionRef.current;
-                    setSettingsDraft((prev) => ({ ...prev, speedLimitEnabled: next }));
-                    void window.rd.updateSettings({ speedLimitEnabled: next }).finally(() => { if (settingsDraftRevisionRef.current === rev && panelDirtyRevisionRef.current === 0) settingsDirtyRef.current = false; });
-                  }}
-                />
-                <div className={`menu-spinner${!settingsDraft.speedLimitEnabled ? " disabled" : ""}`}>
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    value={speedLimitInput}
-                    onChange={(e) => {
-                      setSpeedLimitInput(e.target.value);
-                    }}
-                    onBlur={() => {
-                      const parsed = parseMbpsInput(speedLimitInput);
-                      if (parsed === null) {
-                        setSpeedLimitInput(formatMbpsInputFromKbps(settingsDraft.speedLimitKbps));
-                        return;
-                      }
-                      const kbps = Math.round(parsed * 1000);
-                      settingsDirtyRef.current = true;
-                      const rev = ++settingsDraftRevisionRef.current;
-                      setSettingsDraft((prev) => ({ ...prev, speedLimitKbps: kbps }));
-                      void window.rd.updateSettings({ speedLimitKbps: kbps }).finally(() => { if (settingsDraftRevisionRef.current === rev && panelDirtyRevisionRef.current === 0) settingsDirtyRef.current = false; });
-                      setSpeedLimitInput(formatMbpsInputFromKbps(kbps));
-                    }}
-                  />
-                  <div className="menu-spinner-arrows">
-                    <button onClick={() => {
-                      const cur = (settingsDraft.speedLimitKbps || 0) / 1024;
-                      const next = Math.floor((cur + 1) * 1024);
-                      settingsDirtyRef.current = true;
-                      const rev = ++settingsDraftRevisionRef.current;
-                      setSettingsDraft((prev) => ({ ...prev, speedLimitKbps: next }));
-                      void window.rd.updateSettings({ speedLimitKbps: next }).finally(() => { if (settingsDraftRevisionRef.current === rev && panelDirtyRevisionRef.current === 0) settingsDirtyRef.current = false; });
-                      setSpeedLimitInput(formatMbpsInputFromKbps(next));
-                    }}>&#9650;</button>
-                    <button onClick={() => {
-                      const cur = (settingsDraft.speedLimitKbps || 0) / 1024;
-                      const next = Math.max(0, Math.floor((cur - 1) * 1024));
-                      settingsDirtyRef.current = true;
-                      const rev = ++settingsDraftRevisionRef.current;
-                      setSettingsDraft((prev) => ({ ...prev, speedLimitKbps: next }));
-                      void window.rd.updateSettings({ speedLimitKbps: next }).finally(() => { if (settingsDraftRevisionRef.current === rev && panelDirtyRevisionRef.current === 0) settingsDirtyRef.current = false; });
-                      setSpeedLimitInput(formatMbpsInputFromKbps(next));
-                    }}>&#9660;</button>
-                  </div>
-                </div>
-                <span className="menu-speed-unit">MB/s</span>
-              </div>
-          </div>
-        </div>
-        <div className="menu-bar-item">
-          <button
-            aria-expanded={openMenu === "hilfe"}
-            aria-haspopup="menu"
-            className={`menu-bar-trigger${openMenu === "hilfe" ? " open" : ""}`}
-            onClick={() => setOpenMenu(openMenu === "hilfe" ? null : "hilfe")}
-            onMouseEnter={() => { if (openMenu && openMenu !== "hilfe") { setOpenMenu("hilfe"); setOpenSubmenu(null); } }}
-          >
-            Hilfe
-          </button>
-          <div aria-hidden={openMenu !== "hilfe"} className={`menu-dropdown${openMenu === "hilfe" ? " is-open" : ""}`}>
-              <div
-                className="menu-submenu"
-                onMouseEnter={() => setOpenSubmenu("hilfe-log")}
-                onMouseLeave={() => setOpenSubmenu(null)}
-              >
-                <button className="menu-submenu-trigger">Logs öffnen</button>
-                <div
-                  aria-hidden={openSubmenu !== "hilfe-log"}
-                  {...(openSubmenu !== "hilfe-log" ? { inert: "" } : {})}
-                  className={`menu-submenu-dropdown${openSubmenu === "hilfe-log" ? " is-open" : ""}`}
-                >
-                    <button className="menu-dropdown-item" onClick={() => { closeMenus(); void window.rd.openLog().catch(() => {}); }}><span>Haupt-Log</span></button>
-                    <button className="menu-dropdown-item" onClick={() => { closeMenus(); void window.rd.openLogDirectory().catch(() => {}); }}><span>Log-Ordner öffnen</span></button>
-                    <button className="menu-dropdown-item" onClick={() => { closeMenus(); void window.rd.openAuditLog().catch(() => {}); }}><span>Audit-Log</span></button>
-                    <button className="menu-dropdown-item" onClick={() => { closeMenus(); void window.rd.openRenameLog().catch(() => {}); }}><span>Rename-Log</span></button>
-                    <button className="menu-dropdown-item" onClick={() => { closeMenus(); void window.rd.openSessionLog().catch(() => {}); }}><span>Session-Log</span></button>
-                    <button className="menu-dropdown-item" onClick={() => { closeMenus(); void window.rd.openTraceLog().catch(() => {}); }}><span>Trace-Log</span></button>
-                </div>
-              </div>
-              <div
-                className="menu-submenu"
-                onMouseEnter={() => setOpenSubmenu("hilfe-remote")}
-                onMouseLeave={() => setOpenSubmenu(null)}
-              >
-                <button className="menu-submenu-trigger">Remote-Support</button>
-                <div
-                  aria-hidden={openSubmenu !== "hilfe-remote"}
-                  {...(openSubmenu !== "hilfe-remote" ? { inert: "" } : {})}
-                  className={`menu-submenu-dropdown${openSubmenu === "hilfe-remote" ? " is-open" : ""}`}
-                >
-                    <button className="menu-dropdown-item" onClick={() => { closeMenus(); setMcpOpen(true); }}><span>MCP-Fernzugriff …</span></button>
-                    <button className="menu-dropdown-item" onClick={() => { void onExportSupportBundle(); }}><span>Support-Bundle exportieren</span></button>
-                    <button className="menu-dropdown-item" onClick={() => { void onToggleSupportTrace(); }}><span>{supportTraceEnabled ? "Support-Trace deaktivieren" : "Support-Trace aktivieren"}</span></button>
-                </div>
-              </div>
-              <div className="menu-separator" />
-              <button className="menu-dropdown-item" onClick={() => { void onShowRecentErrors(); }}>
-                <span>Letzte Fehler anzeigen</span>
-              </button>
-              <div
-                className="menu-submenu"
-                onMouseEnter={() => setOpenSubmenu("hilfe-diagnose")}
-                onMouseLeave={() => setOpenSubmenu(null)}
-              >
-                <button className="menu-submenu-trigger">Diagnose</button>
-                <div
-                  aria-hidden={openSubmenu !== "hilfe-diagnose"}
-                  {...(openSubmenu !== "hilfe-diagnose" ? { inert: "" } : {})}
-                  className={`menu-submenu-dropdown${openSubmenu === "hilfe-diagnose" ? " is-open" : ""}`}
-                >
-                    <button className="menu-dropdown-item" onClick={() => { void onRunDebugSetupCheck(); }}><span>Debug-Setup prüfen</span></button>
-                </div>
-              </div>
-              <div className="menu-separator" />
-              <button className="menu-dropdown-item" onClick={() => { closeMenus(); void onCheckUpdates(); }}>
-                <span>Suche Aktualisierungen</span>
-              </button>
-          </div>
-        </div>
-      </nav>
-            <div className="md-avatar-anchor">
-              <button
-                aria-expanded={avatarMenuOpen}
-                aria-haspopup="menu"
-                aria-label="Kontomenü"
-                className="md-avatar-trigger"
-                onClick={() => setAvatarMenuOpen((open) => !open)}
-                title="Kontomenü"
-                type="button"
-              >
-                <Icon name="account" size={18} />
-              </button>
-              <AvatarMenu
-                accountLabel={appVersion ? `Version ${appVersion}` : "Lokale Anwendung"}
-                actions={[
-                  { id: "settings", label: "Einstellungen", onSelect: () => setTab("settings") },
-                  { id: "quit", label: "Beenden", danger: true, onSelect: onMenuQuit }
-                ]}
-                onClose={() => setAvatarMenuOpen(false)}
-                open={avatarMenuOpen}
-              />
-            </div>
+            <AppMenuBar
+              maxParallel={settingsDraft.maxParallel}
+              onBlurSpeedLimitInput={handleMenuBlurSpeedLimitInput}
+              onChangeMaxParallel={handleMenuChangeMaxParallel}
+              onChangeSpeedLimitInput={setSpeedLimitInput}
+              onCheckUpdates={handleMenuCheckUpdates}
+              onCloseMenus={handleCloseMenus}
+              onCreateOnlineBackup={handleMenuCreateOnlineBackup}
+              onExportBackup={handleMenuExportBackup}
+              onExportSupportBundle={handleMenuExportSupportBundle}
+              onImportBackup={handleMenuImportBackup}
+              onImportDlc={handleMenuImportDlc}
+              onImportQueue={handleMenuImportQueue}
+              onMenuQuit={handleMenuQuit}
+              onMenuRestart={handleMenuRestart}
+              onOpenMcp={handleMenuOpenMcp}
+              onOpenOnlineBackupImport={handleMenuOpenOnlineBackupImport}
+              onRunDebugSetupCheck={handleMenuRunDebugSetupCheck}
+              onSelectTab={setTab}
+              onSetOpenMenu={setOpenMenu}
+              onSetOpenSubmenu={setOpenSubmenu}
+              onShowRecentErrors={handleMenuShowRecentErrors}
+              onStepMaxParallel={handleMenuStepMaxParallel}
+              onStepSpeedLimit={handleMenuStepSpeedLimit}
+              onToggleSpeedLimit={handleMenuToggleSpeedLimit}
+              onToggleSupportTrace={handleMenuToggleSupportTrace}
+              openMenu={openMenu}
+              openSubmenu={openSubmenu}
+              speedLimitEnabled={settingsDraft.speedLimitEnabled}
+              speedLimitInput={speedLimitInput}
+              supportTraceEnabled={supportTraceEnabled}
+            />
+            <AppAvatarMenu
+              appVersion={appVersion}
+              onClose={handleCloseAvatarMenu}
+              onOpenSettings={handleOpenSettingsTab}
+              onQuit={handleMenuQuit}
+              onToggle={handleToggleAvatarMenu}
+              open={avatarMenuOpen}
+            />
           </>
         )}
         onSidebarCollapsedChange={setSidebarCollapsed}
         onViewChange={setTab}
         sidebar={tab === "downloads" ? (
-          <DownloadsSidebar actions={downloadsActions} model={downloadsViewModel} />
+          <MemoizedDownloadsSidebar actions={downloadsActions} model={downloadsViewModel} />
         ) : tab === "collector" ? (
           <CollectorSidebar actions={collectorActions} model={collectorViewModel} />
         ) : tab === "history" ? (
@@ -7166,7 +7639,7 @@ export function App(): ReactElement {
         ) : null}
         sidebarCollapsed={sidebarCollapsed}
         sidebarStatus={tab === "downloads" ? (
-          <DownloadsSidebarStatus model={downloadsViewModel} />
+          <MemoizedDownloadsSidebarStatus model={downloadsViewModel} />
         ) : tab === "collector" ? (
           <CollectorSidebarStatus model={collectorViewModel} />
         ) : tab === "history" ? (
@@ -7179,7 +7652,7 @@ export function App(): ReactElement {
           <StatisticsSidebarStatus model={statisticsViewModel} />
         ) : null}
         toolbar={tab === "downloads" ? (
-          <DownloadsToolbar actions={downloadsActions} model={downloadsViewModel} />
+          <MemoizedDownloadsToolbar actions={downloadsActions} model={downloadsViewModel} />
         ) : tab === "collector" ? (
           <CollectorToolbar actions={collectorActions} model={collectorViewModel} />
         ) : tab === "history" ? (
@@ -7194,7 +7667,7 @@ export function App(): ReactElement {
         {tab === "downloads" && <DownloadsContent actions={downloadsActions} model={downloadsViewModel} />}
 
         <div className="history-persistent-panel" hidden={tab !== "history"}>
-          <HistoryContent actions={historyActions} model={historyViewModel} />
+          <MemoizedHistoryContent actions={historyActions} model={historyViewModel} />
         </div>
 
         {tab === "statistics" && statisticsViewModel && (
@@ -7778,15 +8251,12 @@ export function App(): ReactElement {
             available={Boolean(availableUpdate)}
             currentVersion={availableUpdate?.currentVersion ?? appVersion}
             latestTag={availableUpdate?.latestTag ?? ""}
-            onClose={dismissUpdatePrompt}
-            onInstall={() => { void installUpdate(); }}
-            onLater={dismissUpdatePrompt}
-            onOpen={() => setUpdateDialogOpen(true)}
+            onClose={handleDismissUpdate}
+            onInstall={handleInstallUpdate}
+            onLater={handleDismissUpdate}
+            onOpen={handleOpenUpdateDialog}
             open={updateDialogOpen || updateInstallProgress !== null}
-            progress={updateInstallProgress ? {
-              percent: updateInstallProgress.percent,
-              text: formatUpdateInstallProgress(updateInstallProgress)
-            } : 0}
+            progress={updateExperienceProgress}
             releaseNotes={availableUpdate?.releaseNotes ?? ""}
             renderTrigger={false}
             state={updateInstallProgress?.stage ?? "prompt"}

@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type ReactElement } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type ReactElement } from "react";
 import { formatDateTime, formatHosterLabel, humanSize } from "../../download-format";
 import { DataTable, DataTableBody, DataTableEmpty, DataTableHeader } from "../../ui/DataTable";
 import { Dialog } from "../../ui/Dialog";
@@ -7,6 +7,7 @@ import { Toolbar, ToolbarGroup, ToolbarSearch } from "../../ui/Toolbar";
 import { calculateDownloadVirtualWindow, DOWNLOAD_VIRTUAL_DEFAULT_VIEWPORT_HEIGHT } from "../downloads/download-virtualizer";
 import { getCollectorDisclosurePinnedIds, getCollectorDisclosureViewportIds, getCollectorFocusPackageId, mergeCollectorPinnedIds, resolveCollectorTransitionPins } from "./collector-disclosure";
 import type {
+  CollectorLink,
   CollectorWorkspaceFilter,
   CollectorWorkspacePackageRow,
   CollectorWorkspaceViewModel
@@ -15,6 +16,9 @@ import "./collector.css";
 
 const useRendererLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
 const integerFormatter = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 0 });
+const COLLECTOR_PACKAGE_HEADER_HEIGHT = 46;
+const COLLECTOR_FILE_ROW_HEIGHT = 40;
+const COLLECTOR_LINK_OVERSCAN_ROWS = 4;
 
 export interface CollectorViewActions {
   onFilterChange: (filter: CollectorWorkspaceFilter) => void;
@@ -172,7 +176,7 @@ export function toggleAllCollectorPackageIds(
     : new Set();
 }
 
-function CollectorHosterLabel({ hoster }: { hoster: ReturnType<typeof formatHosterLabel> }): ReactElement {
+const CollectorHosterLabel = memo(function CollectorHosterLabel({ hoster }: { hoster: ReturnType<typeof formatHosterLabel> }): ReactElement {
   return (
     <span className="collector-hoster-label" title={hoster.title}>
       {hoster.iconSrc ? (
@@ -192,7 +196,7 @@ function CollectorHosterLabel({ hoster }: { hoster: ReturnType<typeof formatHost
       ) : hoster.compact}
     </span>
   );
-}
+});
 
 export function CollectorSidebar({ model, actions }: CollectorViewProps): ReactElement {
   return (
@@ -277,17 +281,76 @@ export function CollectorTableHeader({ model, actions, scrollLeft }: Pick<Collec
   );
 }
 
-function CollectorPackageGroup({ row, model, actions, selected, focusIndexStart, rowIndexStart }: {
+const MemoCollectorTableHeader = memo(CollectorTableHeader, (prev, next) => (
+  prev.scrollLeft === next.scrollLeft
+  && prev.model.visibleIds === next.model.visibleIds
+  && prev.model.selectedCount === next.model.selectedCount
+));
+
+const CollectorFileRow = memo(function CollectorFileRow({
+  link,
+  isSelected,
+  rowIndex,
+  focusIndex,
+  tabIndex,
+  onLinkSelectionChange
+}: {
+  link: CollectorLink;
+  isSelected: boolean;
+  rowIndex: number | undefined;
+  focusIndex: number | undefined;
+  tabIndex: number | undefined;
+  onLinkSelectionChange: (linkId: string, selected: boolean) => void;
+}): ReactElement {
+  const hoster = formatHosterLabel(link.hoster);
+  return (
+    <div aria-rowindex={rowIndex} className={`collector-file-row${isSelected ? " is-selected" : ""}`} role="row">
+      <span className="collector-column-select" role="cell">
+        <input
+          aria-label={`${link.fileName} auswählen`}
+          checked={isSelected}
+          data-collector-focus-index={focusIndex}
+          onChange={(event) => onLinkSelectionChange(link.id, event.target.checked)}
+          tabIndex={tabIndex}
+          type="checkbox"
+        />
+      </span>
+      <span className="collector-name-cell is-file" role="cell" title={link.url}><span className={`collector-link-state is-${link.availability}`} />{link.fileName}</span>
+      <span className="collector-size-cell" role="cell">{link.fileSizeBytes === null ? "Unbekannt" : humanSize(link.fileSizeBytes)}</span>
+      <span className="collector-hoster-cell" role="cell"><CollectorHosterLabel hoster={hoster} /></span>
+      <span className={`collector-status-cell is-${link.availability}`} role="cell">{linkAvailability(link.availability)}</span>
+      <span className={`collector-availability-cell is-${link.availability}`} role="cell">{linkAvailability(link.availability)}</span>
+      <span className="collector-added-cell" role="cell">{formatDateTime(link.addedAt)}</span>
+    </div>
+  );
+});
+
+const CollectorPackageGroup = memo(function CollectorPackageGroup({
+  row,
+  animationsEnabled,
+  onPackageSelectionChange,
+  onPackageCollapseChange,
+  onLinkSelectionChange,
+  selected,
+  focusIndexStart,
+  rowIndexStart,
+  visibleLinkStart,
+  visibleLinkEnd
+}: {
   focusIndexStart: number;
   row: CollectorWorkspacePackageRow;
-  model: CollectorWorkspaceViewModel;
-  actions: CollectorViewActions;
+  animationsEnabled: boolean;
+  onPackageSelectionChange: (packageId: string, selected: boolean) => void;
+  onPackageCollapseChange: (packageId: string) => void;
+  onLinkSelectionChange: (linkId: string, selected: boolean) => void;
   selected: ReadonlySet<string>;
   rowIndexStart: number;
+  visibleLinkStart: number;
+  visibleLinkEnd: number;
 }): ReactElement {
   const allSelected = row.links.length > 0 && row.selectedCount === row.links.length;
   const partiallySelected = row.selectedCount > 0 && !allSelected;
-  const animateItems = model.animationsEnabled && row.allLinks.length <= 64;
+  const animateItems = animationsEnabled && row.allLinks.length <= 64;
   const [renderItems, setRenderItems] = useState(!row.collapsed);
   const [expanding, setExpanding] = useState(false);
   const previousCollapsedRef = useRef(row.collapsed);
@@ -318,8 +381,15 @@ function CollectorPackageGroup({ row, model, actions, selected, focusIndexStart,
     return () => window.clearTimeout(timer);
   }, [animateItems, row.collapsed]);
   const animateDisclosure = animateItems && (row.collapsed || expanding);
+  const effectiveStart = animateDisclosure ? 0 : Math.max(0, Math.min(visibleLinkStart, row.links.length));
+  const effectiveEnd = animateDisclosure ? row.links.length : Math.max(effectiveStart, Math.min(visibleLinkEnd, row.links.length));
+  const topSpacerHeight = effectiveStart * COLLECTOR_FILE_ROW_HEIGHT;
+  const bottomSpacerHeight = Math.max(0, row.links.length - effectiveEnd) * COLLECTOR_FILE_ROW_HEIGHT;
+  const visibleSlice = effectiveStart === 0 && effectiveEnd === row.links.length
+    ? row.links
+    : row.links.slice(effectiveStart, effectiveEnd);
   return (
-    <div className={`collector-package-group${row.collapsed ? " is-collapsed" : ""}${model.animationsEnabled ? " is-motion-enabled" : ""}`} role="rowgroup" style={packageStyle}>
+    <div className={`collector-package-group${row.collapsed ? " is-collapsed" : ""}${animationsEnabled ? " is-motion-enabled" : ""}`} role="rowgroup" style={packageStyle}>
       <div aria-rowindex={rowIndexStart} className={`collector-package-row${row.selectedCount > 0 ? " is-selected" : ""}`} role="row">
         <span className="collector-column-select" role="cell">
           <input
@@ -327,7 +397,7 @@ function CollectorPackageGroup({ row, model, actions, selected, focusIndexStart,
             aria-label={`Paket ${row.name} auswählen`}
             checked={allSelected}
             data-collector-focus-index={focusIndexStart}
-            onChange={(event) => actions.onPackageSelectionChange(row.id, event.target.checked)}
+            onChange={(event) => onPackageSelectionChange(row.id, event.target.checked)}
             ref={(node) => { if (node) node.indeterminate = partiallySelected; }}
             type="checkbox"
           />
@@ -338,7 +408,7 @@ function CollectorPackageGroup({ row, model, actions, selected, focusIndexStart,
             aria-label={row.collapsed ? `${row.name} ausklappen` : `${row.name} einklappen`}
             className="collector-collapse-button"
             data-collector-focus-index={focusIndexStart + 1}
-            onClick={() => actions.onPackageCollapseChange(row.id)}
+            onClick={() => onPackageCollapseChange(row.id)}
             type="button"
           >{row.collapsed ? "+" : "−"}</button>
           <strong title={row.name}>{row.name}</strong>
@@ -346,7 +416,10 @@ function CollectorPackageGroup({ row, model, actions, selected, focusIndexStart,
         </span>
         <span className="collector-size-cell" role="cell">{packageSize(row)}</span>
         <span className="collector-hoster-cell" role="cell">
-          {row.hosters.map(formatHosterLabel).map((hoster) => <CollectorHosterLabel hoster={hoster} key={hoster.title} />)}
+          {row.hosters.map((rawHoster) => {
+            const hoster = formatHosterLabel(rawHoster);
+            return <CollectorHosterLabel hoster={hoster} key={hoster.title} />;
+          })}
         </span>
         <span className={`collector-status-cell is-${availabilityTone(row.onlineCount, row.offlineCount, row.totalCount)}`} role="cell">{packageStatus(row)}</span>
         <span className={`collector-availability-cell is-${availabilityClass(row)}`} role="cell">{packageAvailability(row)}</span>
@@ -355,76 +428,102 @@ function CollectorPackageGroup({ row, model, actions, selected, focusIndexStart,
       {renderItems ? (
         <div aria-hidden={row.collapsed ? true : undefined} className={`collector-package-items-frame${row.collapsed ? " is-collapsed" : ""}${animateDisclosure ? " is-animated" : ""}${expanding ? " is-expanding" : ""}`}>
           <div className="collector-package-items">
-            {row.links.map((link, linkIndex) => {
-              const hoster = formatHosterLabel(link.hoster);
+            {topSpacerHeight > 0 ? <div aria-hidden="true" style={{ height: topSpacerHeight }} /> : null}
+            {visibleSlice.map((link, sliceIndex) => {
+              const linkIndex = effectiveStart + sliceIndex;
               const interaction = collectorFileInteractionAttributes(rowIndexStart, focusIndexStart, linkIndex, row.collapsed);
               return (
-                <div aria-rowindex={interaction.rowIndex} className={`collector-file-row${selected.has(link.id) ? " is-selected" : ""}`} key={link.id} role="row">
-                  <span className="collector-column-select" role="cell">
-                    <input aria-label={`${link.fileName} auswählen`} checked={selected.has(link.id)} data-collector-focus-index={interaction.focusIndex} onChange={(event) => actions.onLinkSelectionChange(link.id, event.target.checked)} tabIndex={interaction.tabIndex} type="checkbox" />
-                  </span>
-                  <span className="collector-name-cell is-file" role="cell" title={link.url}><span className={`collector-link-state is-${link.availability}`} />{link.fileName}</span>
-                  <span className="collector-size-cell" role="cell">{link.fileSizeBytes === null ? "Unbekannt" : humanSize(link.fileSizeBytes)}</span>
-                  <span className="collector-hoster-cell" role="cell"><CollectorHosterLabel hoster={hoster} /></span>
-                  <span className={`collector-status-cell is-${link.availability}`} role="cell">{linkAvailability(link.availability)}</span>
-                  <span className={`collector-availability-cell is-${link.availability}`} role="cell">{linkAvailability(link.availability)}</span>
-                  <span className="collector-added-cell" role="cell">{formatDateTime(link.addedAt)}</span>
-                </div>
+                <CollectorFileRow
+                  focusIndex={interaction.focusIndex}
+                  isSelected={selected.has(link.id)}
+                  key={link.id}
+                  link={link}
+                  onLinkSelectionChange={onLinkSelectionChange}
+                  rowIndex={interaction.rowIndex}
+                  tabIndex={interaction.tabIndex}
+                />
               );
             })}
+            {bottomSpacerHeight > 0 ? <div aria-hidden="true" style={{ height: bottomSpacerHeight }} /> : null}
           </div>
         </div>
       ) : null}
     </div>
   );
-}
+});
 
 export function CollectorContent({ model, actions }: CollectorViewProps): ReactElement {
-  const selected = new Set(model.selectedIds);
+  const actionsRef = useRef(actions);
+  actionsRef.current = actions;
+  const onPackageSelectionChange = useCallback((packageId: string, isSelected: boolean) => {
+    actionsRef.current.onPackageSelectionChange(packageId, isSelected);
+  }, []);
+  const onPackageCollapseChange = useCallback((packageId: string) => {
+    actionsRef.current.onPackageCollapseChange(packageId);
+  }, []);
+  const onLinkSelectionChange = useCallback((linkId: string, isSelected: boolean) => {
+    actionsRef.current.onLinkSelectionChange(linkId, isSelected);
+  }, []);
+  const selected = useMemo(() => new Set(model.selectedIds), [model.selectedIds]);
   const bodyRef = useRef<HTMLDivElement>(null);
   const viewport = useCollectorViewport(bodyRef);
-  const virtualPackages = useMemo<CollectorVirtualPackage[]>(() => {
+  const { virtualPackages, logicalRowCount, logicalFocusCount, collapsedById } = useMemo(() => {
     let focusIndex = 0;
     let rowIndex = 2;
-    return model.packages.map((row) => {
-      const focusCount = 2 + (row.collapsed ? 0 : row.links.length);
-      const entry = {
+    const collapsedMap = new Map<string, boolean>();
+    const list: CollectorVirtualPackage[] = [];
+    for (let i = 0; i < model.packages.length; i += 1) {
+      const row = model.packages[i];
+      collapsedMap.set(row.id, row.collapsed);
+      const visibleLinksCount = row.collapsed ? 0 : row.links.length;
+      const focusCount = 2 + visibleLinksCount;
+      list.push({
         focusCount,
         focusIndexStart: focusIndex,
         id: row.id,
         height: collectorPackageIntrinsicBlockSize(row),
         rowIndex,
         row
-      };
+      });
       focusIndex += focusCount;
-      rowIndex += 1 + (row.collapsed ? 0 : row.links.length);
-      return entry;
-    });
+      rowIndex += 1 + visibleLinksCount;
+    }
+    return {
+      virtualPackages: list,
+      logicalRowCount: rowIndex - 1,
+      logicalFocusCount: focusIndex,
+      collapsedById: collapsedMap
+    };
   }, [model.packages]);
-  const logicalRowCount = 1 + virtualPackages.reduce((count, entry) => count + 1 + (entry.row.collapsed ? 0 : entry.row.links.length), 0);
-  const logicalFocusCount = virtualPackages.reduce((count, entry) => count + entry.focusCount, 0);
-  const previousCollapsedRef = useRef(new Map(model.packages.map((row) => [row.id, row.collapsed])));
+  const previousCollapsedRef = useRef(collapsedById);
   const previousVisibleIdsRef = useRef<string[]>([]);
   const transitionTimerRef = useRef(0);
   const [transitionPinnedIds, setTransitionPinnedIds] = useState<string[]>([]);
   const [focusedPackageId, setFocusedPackageId] = useState<string | null>(null);
   const [pendingFocusIndex, setPendingFocusIndex] = useState<number | null>(null);
-  const freshPinnedIds = getCollectorDisclosurePinnedIds(
+  const freshPinnedIds = useMemo(() => getCollectorDisclosurePinnedIds(
     previousVisibleIdsRef.current,
     previousCollapsedRef.current,
     model.packages,
-    model.animationsEnabled
+    model.animationsEnabled,
+    collapsedById
+  ), [collapsedById, model.animationsEnabled, model.packages]);
+  const effectivePinnedIds = useMemo(
+    () => mergeCollectorPinnedIds(resolveCollectorTransitionPins(transitionPinnedIds, freshPinnedIds), focusedPackageId),
+    [focusedPackageId, freshPinnedIds, transitionPinnedIds]
   );
-  const effectivePinnedIds = mergeCollectorPinnedIds(resolveCollectorTransitionPins(transitionPinnedIds, freshPinnedIds), focusedPackageId);
   const stateOffset = model.error ? 38 : 0;
+  const effectiveScrollTop = Math.max(0, viewport.scrollTop - stateOffset);
   const virtualWindow = useMemo(() => calculateDownloadVirtualWindow(virtualPackages, {
-    scrollTop: Math.max(0, viewport.scrollTop - stateOffset),
+    scrollTop: effectiveScrollTop,
     viewportHeight: viewport.viewportHeight,
     overscan: 2,
     pinnedIds: effectivePinnedIds
-  }), [effectivePinnedIds.join("\u0000"), stateOffset, viewport.scrollTop, viewport.viewportHeight, virtualPackages]);
-  const collapsedById = new Map(model.packages.map((row) => [row.id, row.collapsed]));
-  const freshPinnedKey = freshPinnedIds.map((id) => `${id}:${collapsedById.get(id) ? 1 : 0}`).join("\u0000");
+  }), [effectivePinnedIds, effectiveScrollTop, viewport.viewportHeight, virtualPackages]);
+  const freshPinnedKey = useMemo(
+    () => freshPinnedIds.map((id) => `${id}:${collapsedById.get(id) ? 1 : 0}`).join("\u0000"),
+    [collapsedById, freshPinnedIds]
+  );
   useRendererLayoutEffect(() => {
     if (freshPinnedIds.length === 0) return;
     setTransitionPinnedIds((current) => resolveCollectorTransitionPins(current, freshPinnedIds));
@@ -435,9 +534,9 @@ export function CollectorContent({ model, actions }: CollectorViewProps): ReactE
     }, 320);
   }, [freshPinnedKey]);
   useRendererLayoutEffect(() => {
-    previousCollapsedRef.current = new Map(model.packages.map((row) => [row.id, row.collapsed]));
+    previousCollapsedRef.current = collapsedById;
     previousVisibleIdsRef.current = getCollectorDisclosureViewportIds(virtualWindow.rows, virtualWindow.startIndex, virtualWindow.endIndex);
-  }, [model.packages, virtualWindow.rows]);
+  }, [collapsedById, virtualWindow.rows]);
   useRendererLayoutEffect(() => {
     if (pendingFocusIndex === null) return;
     const target = bodyRef.current?.querySelector<HTMLElement>(`[data-collector-focus-index="${pendingFocusIndex}"]`);
@@ -454,7 +553,7 @@ export function CollectorContent({ model, actions }: CollectorViewProps): ReactE
     <section className="collector-content" aria-label="Gesammelte Downloadpakete">
       <DataTable aria-rowcount={logicalRowCount} className="collector-table" label="Gesammelte Downloadpakete">
         <DataTableHeader className="collector-table-header">
-          <CollectorTableHeader actions={actions} model={model} scrollLeft={viewport.scrollLeft} />
+          <MemoCollectorTableHeader actions={actions} model={model} scrollLeft={viewport.scrollLeft} />
         </DataTableHeader>
         <DataTableBody
           className="collector-table-body"
@@ -482,22 +581,52 @@ export function CollectorContent({ model, actions }: CollectorViewProps): ReactE
             />
           ) : (
             <div className={`collector-virtual-spacer${model.animationsEnabled ? " is-motion-enabled" : ""}`} style={spacerStyle}>
-              {virtualWindow.rows.map((entry) => (
-                <div
-                  className="collector-virtual-package"
-                  data-collector-package-id={entry.id}
-                  key={entry.id}
-                  onBlurCapture={(event) => {
-                    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-                      setFocusedPackageId((current) => current === entry.id ? null : current);
+              {virtualWindow.rows.map((entry) => {
+                const row = entry.source.row;
+                let visibleLinkStart = 0;
+                let visibleLinkEnd = row.links.length;
+                if (!row.collapsed && row.links.length > 0) {
+                  const itemsTop = entry.top + COLLECTOR_PACKAGE_HEADER_HEIGHT;
+                  const relTop = effectiveScrollTop - itemsTop;
+                  const relBottom = relTop + viewport.viewportHeight;
+                  visibleLinkStart = Math.max(0, Math.floor(relTop / COLLECTOR_FILE_ROW_HEIGHT) - COLLECTOR_LINK_OVERSCAN_ROWS);
+                  visibleLinkEnd = Math.min(row.links.length, Math.ceil(relBottom / COLLECTOR_FILE_ROW_HEIGHT) + COLLECTOR_LINK_OVERSCAN_ROWS);
+                  if (pendingFocusIndex !== null) {
+                    const pendingLinkIndex = pendingFocusIndex - (entry.source.focusIndexStart + 2);
+                    if (pendingLinkIndex >= 0 && pendingLinkIndex < row.links.length) {
+                      if (pendingLinkIndex < visibleLinkStart) visibleLinkStart = pendingLinkIndex;
+                      if (pendingLinkIndex >= visibleLinkEnd) visibleLinkEnd = pendingLinkIndex + 1;
                     }
-                  }}
-                  onFocusCapture={() => setFocusedPackageId(entry.id)}
-                  style={collectorVirtualPackageStyle(entry.top, entry.height)}
-                >
-                  <CollectorPackageGroup actions={actions} focusIndexStart={entry.source.focusIndexStart} model={model} row={entry.source.row} rowIndexStart={entry.source.rowIndex} selected={selected} />
-                </div>
-              ))}
+                  }
+                }
+                return (
+                  <div
+                    className="collector-virtual-package"
+                    data-collector-package-id={entry.id}
+                    key={entry.id}
+                    onBlurCapture={(event) => {
+                      if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                        setFocusedPackageId((current) => current === entry.id ? null : current);
+                      }
+                    }}
+                    onFocusCapture={() => setFocusedPackageId(entry.id)}
+                    style={collectorVirtualPackageStyle(entry.top, entry.height)}
+                  >
+                    <CollectorPackageGroup
+                      animationsEnabled={model.animationsEnabled}
+                      focusIndexStart={entry.source.focusIndexStart}
+                      onLinkSelectionChange={onLinkSelectionChange}
+                      onPackageCollapseChange={onPackageCollapseChange}
+                      onPackageSelectionChange={onPackageSelectionChange}
+                      row={row}
+                      rowIndexStart={entry.source.rowIndex}
+                      selected={selected}
+                      visibleLinkEnd={visibleLinkEnd}
+                      visibleLinkStart={visibleLinkStart}
+                    />
+                  </div>
+                );
+              })}
             </div>
           )}
         </DataTableBody>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactElement } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactElement } from "react";
 import type { AppLanguage } from "../../../shared/types";
 import { translateUiText } from "../../i18n";
 import {
@@ -45,33 +45,48 @@ export interface SettingsViewProps {
   region?: SettingsViewRegion;
 }
 
-export function SettingsSidebar({ model, actions }: SettingsViewProps): ReactElement {
+const SettingsSidebarInner = memo(function SettingsSidebarInner({
+  section,
+  onSectionChange
+}: {
+  section: SettingsSection;
+  onSectionChange: (section: SettingsSection) => void;
+}): ReactElement {
   return (
     <nav aria-label="Einstellungen" className="settings-sidebar" data-visual-region="settings-sidebar">
       <div className="settings-sidebar-heading">
         <strong>Einstellungen</strong>
       </div>
-      <SlidingSelection activeKey={model.section} axis="vertical" className="settings-sidebar-list">
-        {SETTINGS_SECTIONS.map((section) => (
+      <SlidingSelection activeKey={section} axis="vertical" className="settings-sidebar-list">
+        {SETTINGS_SECTIONS.map((item) => (
           <button
-            aria-current={model.section === section.id ? "page" : undefined}
-            className={`settings-sidebar-item${model.section === section.id ? " is-active" : ""}`}
-            data-sliding-selection-active={model.section === section.id}
+            aria-current={section === item.id ? "page" : undefined}
+            className={`settings-sidebar-item${section === item.id ? " is-active" : ""}`}
+            data-sliding-selection-active={section === item.id}
             data-sliding-selection-item="true"
-            key={section.id}
-            onClick={() => actions.onSectionChange(section.id)}
+            key={item.id}
+            onClick={() => onSectionChange(item.id)}
             type="button"
           >
-            <span className="settings-sidebar-item-label">{section.label}</span>
-            <span className="settings-sidebar-item-hint">{section.hint}</span>
+            <span className="settings-sidebar-item-label">{item.label}</span>
+            <span className="settings-sidebar-item-hint">{item.hint}</span>
           </button>
         ))}
       </SlidingSelection>
     </nav>
   );
+});
+
+export function SettingsSidebar({ model, actions }: SettingsViewProps): ReactElement {
+  const onSectionChangeRef = useRef(actions.onSectionChange);
+  onSectionChangeRef.current = actions.onSectionChange;
+  const onSectionChange = useCallback((section: SettingsSection) => {
+    onSectionChangeRef.current(section);
+  }, []);
+  return <SettingsSidebarInner onSectionChange={onSectionChange} section={model.section} />;
 }
 
-function SettingsSearchResults({ results, onOpen }: { results: readonly SettingsSearchResult[]; onOpen: (result: SettingsSearchResult) => void }): ReactElement {
+const SettingsSearchResults = memo(function SettingsSearchResults({ results, onOpen }: { results: readonly SettingsSearchResult[]; onOpen: (result: SettingsSearchResult) => void }): ReactElement {
   return (
     <div className="settings-form-column settings-search-results">
       <header className="settings-form-heading">
@@ -100,7 +115,7 @@ function SettingsSearchResults({ results, onOpen }: { results: readonly Settings
       )}
     </div>
   );
-}
+});
 
 export function SettingsContent({ model, actions }: SettingsViewProps): ReactElement {
   const [query, setQuery] = useState("");
@@ -115,11 +130,13 @@ export function SettingsContent({ model, actions }: SettingsViewProps): ReactEle
     [model.forms, model.language, query]
   );
 
-  const openResult = (result: SettingsSearchResult): void => {
-    actions.onSectionChange(result.section);
+  const actionsRef = useRef(actions);
+  actionsRef.current = actions;
+  const openResult = useCallback((result: SettingsSearchResult): void => {
+    actionsRef.current.onSectionChange(result.section);
     setQuery("");
     setHighlightFieldId(result.fieldId || null);
-  };
+  }, []);
 
   const onSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
     if (event.key === "Escape" && query !== "") {

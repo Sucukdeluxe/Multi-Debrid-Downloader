@@ -72,10 +72,13 @@ function releaseTlsSkip(): void {
 import { cleanupCancelledPackageArtifactsAsync, removeDownloadLinkArtifacts, removeSampleArtifacts } from "./cleanup";
 import { planDownloadCompletion, reconcileFinalizedSize, validateDownloadedFileCompletion } from "./download-completion";
 import { downloadWithProxySegments, type ProxyFallbackReason } from "./proxy-segmented-download";
+import { downloadWorkerEnabled, openWorkerDownload, shutdownDownloadWorkers, type WorkerDownloadHandle } from "./download-worker-host";
+import { getNetworkProxyState } from "./network-proxy";
 import { DIRECT_HTTP_USER_AGENT } from "./direct-http-fallback";
 import { formatSpeed, speedLimitBytesPerSecond } from "../shared/speed-format";
 import { AllDebridWebUnrestrictor, BestDebridWebUnrestrictor, DebridService, MegaWebUnrestrictor, RealDebridWebUnrestrictor, checkDdownloadOnline, checkOneFichierLinks, checkRapidgatorOnline, fetchAllDebridHostInfo, filenameFromDdownloadUrlPath, getAvailableDebridLinkApiKeys, getAvailableMegaDebridAccounts, getAvailableRealDebridAccounts, getMegaDebridAccountCooldownState, getMegaDebridInFlightCountForMode, getRealDebridAccountAttemptTimeoutMs, getRealDebridParisDayKey, getRealDebridPoolLimitStatus, isDdownloadLink, isOneFichierLink, isRealDebridAccountBlockedForStart, isRealDebridFairUseProbing, isRealDebridSustainedFairUse, msUntilNextRealDebridDailyReset, pruneExpiredDebridLinkRuntimeState, pruneExpiredMegaDebridRuntimeState, pruneExpiredRealDebridRuntimeState, releaseRealDebridAccountCooldown, resetRealDebridFairUseRuntimeState, REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS, REAL_DEBRID_FAIR_USAGE_PACING_MAX_WAIT_MS, REAL_DEBRID_FAIR_USAGE_RETRY_MS, type DdownloadCheckResult, type OneFichierCheckResult } from "./debrid";
 import { cleanupArchives, clearExtractResumeState, collectArchiveCleanupTargets, detectArchiveSignature, extractionActivityLabel, extractPackageArchives, findArchiveCandidates, findNestedArchiveCandidates, hasAnyFilesRecursive, isAuxiliaryArchivePath, removeEmptyDirectoryTree, resetExtractorCachesForPasswordChange, type ExtractArchiveFailureInfo, type ExtractProgressUpdate } from "./extractor";
+import { ExtractionStatusTracker, reconcileStaleExtractionItemsAsync, reconcileStaleExtractionItemsSync } from "./extraction-status-tracker";
 import { canonicalizeArchiveStem, isMultipartSeparatorDriftOnly, planRarVolumeAliases } from "./archive-volume-names";
 import { filesHaveEqualContent, validateFileAgainstManifest } from "./integrity";
 import { forgetVerifiedExtractionOutput, forgetVerifiedExtractionOutputs, isExtractionStagingDirectoryName, isVerifiedExtractionOutput, moveVerifiedExtractionOutput, pruneVerifiedExtractionOutputs, recordVerifiedExtractionOutput } from "./extraction-output";
@@ -1135,6 +1138,40 @@ function isFinishedStatus(status: DownloadStatus): boolean {
   return status === "completed" || status === "failed" || status === "cancelled";
 }
 
+export function resolveNestedParentItemsBySubdir(
+  archivePath: string | undefined,
+  extractDir: string | undefined,
+  candidateItems: readonly DownloadItem[]
+): { key: string; items: DownloadItem[] } | null {
+  if (!archivePath || !extractDir || candidateItems.length === 0) {
+    return null;
+  }
+  const rel = path.relative(extractDir, archivePath);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    return null;
+  }
+  const parts = rel.split(/[\\/]/).filter(Boolean);
+  if (parts.length < 2) {
+    return null;
+  }
+  const topSegment = parts[0];
+  const topKey = canonicalizeArchiveStem(topSegment) || topSegment.toLowerCase();
+  if (!topKey) {
+    return null;
+  }
+  const matched: DownloadItem[] = [];
+  for (const item of candidateItems) {
+    const base = path.basename(item.targetPath || item.fileName || "");
+    if (!base) continue;
+    const stripped = base.replace(/\.(?:part\d+\.rar|r(?:\d{2,3}|ar)|z(?:\d{2,3}|ip)|(?:zip|7z)\.\d{3}|7z|\d{3})$/i, "");
+    const itemKey = canonicalizeArchiveStem(stripped) || stripped.toLowerCase();
+    if (itemKey === topKey) {
+      matched.push(item);
+    }
+  }
+  return matched.length > 0 ? { key: `nested-dir:${topKey}`, items: matched } : null;
+}
+
 function isExtractedLabel(statusText: string): boolean {
   return /^entpackt\b/i.test(String(statusText || "").trim());
 }
@@ -1149,6 +1186,63 @@ function isListCleanupDoneLabel(statusText: string): boolean {
 
 const REAL_DEBRID_LOCKED_FILES_PER_PACKAGE = 3;
 const REAL_DEBRID_LOCKED_PACKAGE_LABEL = /^Real-Debrid: Datei derzeit nicht freigegeben \(Fair Use\), Tagesreset um /;
+
+const DISK_SPACE_EXTRACT_WAIT_LABEL = "Warte auf Speicherplatz";
+const HYBRID_DISK_RETRY_DELAY_MS = 15_000;
+const LOW_DISK_EXTRACTION_GUARD_FLOOR_BYTES = 10 * 1024 * 1024 * 1024;
+const LOW_DISK_EXTRACTION_GUARD_MIN_VOLUME_BYTES = 40 * 1024 * 1024 * 1024;
+const ARCHIVE_SETTLE_OPEN_CHECK_MAX_AGE_MS = 15_000;
+const ARCHIVE_SETTLE_CONCURRENCY = 12;
+const EXTRACT_DISK_MAX_OVERHEAD_BYTES = 4 * 1024 * 1024 * 1024;
+
+function isDiskSpaceExtractError(categoryOrError: unknown, errorText?: unknown): boolean {
+  const cat = String(categoryOrError || "").trim().toLowerCase();
+  if (cat === "disk_full" || cat === "disk_space") {
+    return true;
+  }
+  const text = `${cat} ${String(errorText || "")}`.toLowerCase();
+  return text.includes("nicht genug speicherplatz")
+    || text.includes("zu wenig speicherplatz")
+    || text.includes("disk full")
+    || text.includes("no space left")
+    || text.includes("not enough space")
+    || text.includes("enospc");
+}
+
+function isDiskSpaceWaitLabel(statusText: string): boolean {
+  const text = String(statusText || "").trim();
+  return text === DISK_SPACE_EXTRACT_WAIT_LABEL || text === "Warte auf Festplatte";
+}
+
+function parseRequiredDiskBytesFromExtractError(errorText: string): number {
+  const match = String(errorText || "").match(/(\d+(?:[.,]\d+)?)\s*(TB|GB|MB)\s+benötigt/i);
+  if (!match) {
+    return 0;
+  }
+  const value = Number(match[1].replace(",", "."));
+  if (!Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  const unit = match[2].toUpperCase();
+  const multiplier = unit === "TB" ? 1024 ** 4 : unit === "GB" ? 1024 ** 3 : 1024 ** 2;
+  return Math.ceil(value * multiplier);
+}
+
+function isRecoverableBareExtractError(item: DownloadItem): boolean {
+  const status = String(item.fullStatus || "").trim();
+  if (!status) {
+    return false;
+  }
+  return isDiskSpaceExtractError(item.lastError, status);
+}
+
+function computeOuterExtractRequiredBytes(archiveBytes: number): number {
+  if (!Number.isFinite(archiveBytes) || archiveBytes <= 0) {
+    return 0;
+  }
+  const overhead = Math.min(Math.ceil(archiveBytes * 0.1), EXTRACT_DISK_MAX_OVERHEAD_BYTES);
+  return Math.ceil(archiveBytes + overhead);
+}
 
 function isExtractErrorLabel(statusText: string): boolean {
   const text = String(statusText || "").trim();
@@ -2201,14 +2295,48 @@ export class DownloadManager extends EventEmitter {
     this.settingsSnapshotBuiltAt = 0;
     this.settingsUsageDirty = false;
     this.cachedRealDebridAccountKey = "";
+    this.usableAccountCache = null;
   }
 
   public getSettingsSnapshotVersion(): number {
     return this.settingsSnapshotVersion;
   }
 
-  private lastEmittedItemHashes = new Map<string, string>();
-  private lastEmittedPackageHashes = new Map<string, string>();
+  private statisticsLedgerRevision = 0;
+  private statisticsProjectionCache: {
+    ledgerRef: StatisticsLedger;
+    revision: number;
+    minuteBucket: number;
+    projected: StatisticsLedger;
+  } | null = null;
+  private usableAccountCache: {
+    version: number;
+    dayKey: string;
+    value: boolean;
+    checkedAt: number;
+  } | null = null;
+  private runTotalsCache: {
+    key: string;
+    capturedAt: number;
+    doneItems: number;
+    remainingBytes: number;
+    unknownItems: number;
+  } | null = null;
+  private healthFingerprintCache: {
+    key: string;
+    queueFingerprint: string;
+    runFingerprint: string;
+  } | null = null;
+  private lastRemainingNotificationEvalAt = 0;
+  private archiveOperationIdCache = new Map<string, string>();
+  private lastEmittedStatisticsLedgerObj: StatisticsLedger | null = null;
+  private lastEmittedStatisticsRev = -1;
+  private lastEmittedStatisticsAt = 0;
+  private lastEmittedRotationKey = "";
+  private lastEmittedAccountRuntimeKey = "";
+  private lastEmittedAccountRuntimeAt = 0;
+  private deltaCandidateBuffer = new Set<string>();
+  private deltaPkgCandidateBuffer = new Set<string>();
   private lastEmittedItemVersions = new Map<string, {
     updatedAt: number;
     status: string;
@@ -2390,6 +2518,8 @@ export class DownloadManager extends EventEmitter {
   private readonly backgroundAvailabilityChecksEnabled: boolean;
 
   private packageDiskRetryAfterByPackage = new Map<string, number>();
+
+  private extractionDiskNeededBytesByPackage = new Map<string, number>();
 
   private lastDiskWaitPackageCheckAt = 0;
 
@@ -3174,8 +3304,46 @@ export class DownloadManager extends EventEmitter {
   }
 
   public getDownloadHealthSnapshot(now = nowMs()): DownloadHealthSnapshot {
+    if (!this.session.running && this.runItemIds.size === 0 && this.runPackageIds.size === 0) {
+      const emptyQueueFp = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+      const emptyRunFp = "3f7c4f2057249b5a69b86c57a3c58e2a3b4f6743f0d97b9b0f8bb649f0360f6d";
+      const cachedEmpty = this.healthFingerprintCache?.key === "empty"
+        ? this.healthFingerprintCache
+        : (() => {
+          const runFingerprint = createHash("sha256").update(`|${emptyQueueFp}`).digest("hex");
+          const entry = { key: "empty", queueFingerprint: emptyQueueFp, runFingerprint };
+          this.healthFingerprintCache = entry;
+          return entry;
+        })();
+      void emptyRunFp;
+      return {
+        runActive: false,
+        runFingerprint: cachedEmpty.runFingerprint,
+        queueFingerprint: cachedEmpty.queueFingerprint,
+        openItems: 0,
+        openPackages: 0,
+        knownDownloadedBytes: 0,
+        activeTasks: 0,
+        startableItems: 0,
+        lastSchedulerTickAt: this.lastSchedulerTickAt,
+        downloadProgressSequence: this.downloadProgressSequence,
+        itemCompletionSequence: this.itemCompletionSequence,
+        lastPositiveByteAt: this.lastPositiveByteAt,
+        technicalRecoveryCount: this.technicalRecoveryCount,
+        paused: this.session.paused,
+        reconnectUntil: this.session.reconnectUntil,
+        nextRetryAt: 0,
+        providerCooldownUntil: 0,
+        blockedOnDisk: false,
+        blockedOnThrottleUntil: 0,
+        activePhaseDeadlineAt: 0,
+        terminalFailure: this.healthTerminalFailure,
+        manualStop: this.healthManualStop,
+        shuttingDown: this.healthShuttingDown,
+        currentSpeedBps: 0
+      };
+    }
     const openPackages = new Set<string>();
-    const queueParts: string[] = [];
     const activeTasks: ActiveTask[] = [];
     let openItems = 0;
     let knownDownloadedBytes = 0;
@@ -3185,7 +3353,6 @@ export class DownloadManager extends EventEmitter {
     let providerCooldownUntil = 0;
 
     for (const itemId of this.runItemIds) {
-      queueParts.push(itemId);
       const item = this.session.items[itemId];
       if (!item || isFinishedStatus(item.status)) {
         continue;
@@ -3225,24 +3392,51 @@ export class DownloadManager extends EventEmitter {
     }
 
     const blockedOnDisk = activeTasks.length > 0 && activeTasks.every((active) => Boolean(active.blockedOnDiskWrite));
-    const throttleDeadlines = activeTasks.map((active) => active.blockedOnThrottleUntil || 0);
-    const blockedOnThrottleUntil = throttleDeadlines.length > 0 && throttleDeadlines.every((deadline) => deadline > now)
-      ? Math.min(...throttleDeadlines)
-      : 0;
-    const phaseDeadlines = activeTasks.map((active) => active.phaseDeadlineAt || 0);
-    const activePhaseDeadlineAt = phaseDeadlines.length > 0 && phaseDeadlines.every((deadline) => deadline > now)
-      ? Math.min(...phaseDeadlines)
-      : 0;
-    const queueFingerprint = createHash("sha256")
-      .update([...queueParts].sort().join("\n"))
-      .digest("hex");
-    const runParts = [...this.runPackageIds].map((packageId) => {
+    let blockedOnThrottleUntil = 0;
+    let allThrottled = activeTasks.length > 0;
+    let activePhaseDeadlineAt = 0;
+    let allPhaseDeadlines = activeTasks.length > 0;
+    for (const active of activeTasks) {
+      const throttleDeadline = active.blockedOnThrottleUntil || 0;
+      if (throttleDeadline > now) {
+        blockedOnThrottleUntil = blockedOnThrottleUntil === 0 ? throttleDeadline : Math.min(blockedOnThrottleUntil, throttleDeadline);
+      } else {
+        allThrottled = false;
+      }
+      const phaseDeadline = active.phaseDeadlineAt || 0;
+      if (phaseDeadline > now) {
+        activePhaseDeadlineAt = activePhaseDeadlineAt === 0 ? phaseDeadline : Math.min(activePhaseDeadlineAt, phaseDeadline);
+      } else {
+        allPhaseDeadlines = false;
+      }
+    }
+    if (!allThrottled) blockedOnThrottleUntil = 0;
+    if (!allPhaseDeadlines) activePhaseDeadlineAt = 0;
+
+    let runGenSignature = `${this.runItemIds.size}|`;
+    for (const packageId of this.runPackageIds) {
       const generation = Math.max(1, Math.floor(Number(this.session.packages[packageId]?.resultGeneration) || 1));
-      return `${packageId}:${generation}`;
-    });
-    const runFingerprint = createHash("sha256")
-      .update(`${runParts.sort().join("\n")}|${queueFingerprint}`)
-      .digest("hex");
+      runGenSignature += `${packageId}:${generation},`;
+    }
+    let queueFingerprint: string;
+    let runFingerprint: string;
+    if (this.healthFingerprintCache && this.healthFingerprintCache.key === runGenSignature) {
+      queueFingerprint = this.healthFingerprintCache.queueFingerprint;
+      runFingerprint = this.healthFingerprintCache.runFingerprint;
+    } else {
+      const sortedQueue = [...this.runItemIds].sort();
+      queueFingerprint = createHash("sha256")
+        .update(sortedQueue.join("\n"))
+        .digest("hex");
+      const runParts = [...this.runPackageIds].map((packageId) => {
+        const generation = Math.max(1, Math.floor(Number(this.session.packages[packageId]?.resultGeneration) || 1));
+        return `${packageId}:${generation}`;
+      });
+      runFingerprint = createHash("sha256")
+        .update(`${runParts.sort().join("\n")}|${queueFingerprint}`)
+        .digest("hex");
+      this.healthFingerprintCache = { key: runGenSignature, queueFingerprint, runFingerprint };
+    }
 
     return {
       runActive: this.session.running && openItems > 0,
@@ -3297,14 +3491,29 @@ export class DownloadManager extends EventEmitter {
     if (this.session.running || !this.settings.autoExtract || !this.settings.autoExtractWhenStopped) {
       return;
     }
-    this.recoverPostProcessingOnStartup();
-    this.triggerPendingExtractions();
+    void this.triggerIdleExtractionsAsync().catch((err) => {
+      logger.warn(`triggerIdleExtractionsAsync Fehler: ${compactErrorText(err)}`);
+    });
+  }
+
+  private async triggerIdleExtractionsAsync(): Promise<void> {
+    if (this.session.running || !this.settings.autoExtract || !this.settings.autoExtractWhenStopped) {
+      return;
+    }
+    await this.recoverPostProcessingOnStartupAsync();
+    if (this.session.running || !this.settings.autoExtract || !this.settings.autoExtractWhenStopped) {
+      return;
+    }
+    await this.triggerPendingExtractionsAsync();
     this.persistSoon();
     this.emitState();
   }
 
   private markItemDirty(itemId: string, packageId?: string): void {
     this.dirtyItemIds.add(itemId);
+    if (!this.activeTasks.has(itemId)) {
+      this.runTotalsCache = null;
+    }
     if (packageId) {
       this.dirtyPackageIds.add(packageId);
     }
@@ -3492,7 +3701,47 @@ export class DownloadManager extends EventEmitter {
     let runRemainingUnknownItems = 0;
     if (this.session.running && this.runItemIds.size > 0) {
       totalItems = this.runItemIds.size;
-      for (const itemId of this.runItemIds) {
+      const activeIdsKey = this.activeTasks.size > 0
+        ? Array.from(this.activeTasks.keys()).join(",")
+        : "";
+      const cacheKey = `${totalItems}:${this.runOutcomes.size}:${this.itemCount}:${activeIdsKey}`;
+      let base = this.runTotalsCache;
+      if (!base || base.key !== cacheKey || now - base.capturedAt >= 2000) {
+        let inactiveDone = 0;
+        let inactiveRemainingBytes = 0;
+        let inactiveUnknown = 0;
+        for (const itemId of this.runItemIds) {
+          if (this.activeTasks.has(itemId)) continue;
+          if (this.runOutcomes.has(itemId)) {
+            inactiveDone += 1;
+            continue;
+          }
+          const item = this.session.items[itemId];
+          if (!item) continue;
+          if (isFinishedStatus(item.status)) {
+            inactiveDone += 1;
+            continue;
+          }
+          if (item.totalBytes && item.totalBytes > 0) {
+            inactiveRemainingBytes += Math.max(0, item.totalBytes - Math.max(0, item.downloadedBytes));
+          } else {
+            inactiveUnknown += 1;
+          }
+        }
+        base = {
+          key: cacheKey,
+          capturedAt: now,
+          doneItems: inactiveDone,
+          remainingBytes: inactiveRemainingBytes,
+          unknownItems: inactiveUnknown
+        };
+        this.runTotalsCache = base;
+      }
+      doneItems = base.doneItems;
+      runRemainingBytes = base.remainingBytes;
+      runRemainingUnknownItems = base.unknownItems;
+      for (const itemId of this.activeTasks.keys()) {
+        if (!this.runItemIds.has(itemId)) continue;
         if (this.runOutcomes.has(itemId)) {
           doneItems += 1;
           continue;
@@ -3507,13 +3756,6 @@ export class DownloadManager extends EventEmitter {
           runRemainingBytes += Math.max(0, item.totalBytes - Math.max(0, item.downloadedBytes));
         } else {
           runRemainingUnknownItems += 1;
-        }
-      }
-    } else {
-      for (const id in this.session.items) {
-        totalItems += 1;
-        if (isFinishedStatus(this.session.items[id].status)) {
-          doneItems += 1;
         }
       }
     }
@@ -3573,11 +3815,20 @@ export class DownloadManager extends EventEmitter {
       }
       this.dirtyItemIds.clear();
       this.dirtyPackageIds.clear();
+      this.itemCount = itemCount;
       this.lastEmittedItemCount = itemCount;
       this.lastEmittedPackageCount = packageCount;
       this.lastDeltaSweepAt = now;
       this.firstEmitDone = true;
       this.lastFullEmitAt = now;
+      this.lastEmittedStatisticsLedgerObj = this.statisticsLedger;
+      this.lastEmittedStatisticsRev = this.statisticsLedgerRevision;
+      this.lastEmittedStatisticsAt = now;
+      this.lastEmittedRotationKey = base.rotationEvents && base.rotationEvents.length > 0
+        ? `${base.rotationEvents.length}:${base.rotationEvents[0].id}`
+        : "0";
+      this.lastEmittedAccountRuntimeKey = "";
+      this.lastEmittedAccountRuntimeAt = now;
       return { ...base, payloadKind: "full" };
     }
 
@@ -3586,14 +3837,16 @@ export class DownloadManager extends EventEmitter {
     const removedItemIds: string[] = [];
     const changedPackages: Record<string, PackageEntry> = {};
     const removedPackageIds: string[] = [];
-    const currentItemKeysCount = Object.keys(this.session.items).length;
-    const currentPackageKeysCount = Object.keys(this.session.packages).length;
-    const needFullItemSweep = !this.session.running
-      || currentItemKeysCount !== this.lastEmittedItemCount
-      || (now - this.lastDeltaSweepAt >= 5000);
-    const needFullPackageSweep = !this.session.running
-      || currentPackageKeysCount !== this.lastEmittedPackageCount
-      || (now - this.lastDeltaSweepAt >= 5000);
+    const activeWork = this.session.running
+      || this.packagePostProcessTasks.size > 0
+      || this.hasAnyDeferredPostProcessPending();
+    const sweepDue = now - this.lastDeltaSweepAt >= 5000;
+    const needFullItemSweep = !activeWork
+      || this.itemCount !== this.lastEmittedItemCount
+      || sweepDue;
+    const needFullPackageSweep = !activeWork
+      || this.session.packageOrder.length !== this.lastEmittedPackageCount
+      || sweepDue;
 
     const nextActiveItemIds = new Set<string>();
     const inspectItem = (id: string): void => {
@@ -3618,10 +3871,13 @@ export class DownloadManager extends EventEmitter {
     };
 
     if (needFullItemSweep) {
+      let countedItems = 0;
       for (const id in this.session.items) {
+        countedItems += 1;
         inspectItem(id);
       }
-      if (this.lastEmittedItemVersions.size > currentItemKeysCount) {
+      this.itemCount = countedItems;
+      if (this.lastEmittedItemVersions.size > countedItems) {
         for (const id of this.lastEmittedItemVersions.keys()) {
           if (!this.session.items[id]) {
             removedItemIds.push(id);
@@ -3632,18 +3888,21 @@ export class DownloadManager extends EventEmitter {
         }
       }
       this.lastDeltaSweepAt = now;
+      this.lastEmittedItemCount = countedItems;
     } else {
-      const candidates = new Set<string>();
+      const candidates = this.deltaCandidateBuffer;
+      candidates.clear();
       for (const id of this.dirtyItemIds) candidates.add(id);
       for (const id of this.activeTasks.keys()) candidates.add(id);
       for (const id of this.lastEmittedActiveItemIds) candidates.add(id);
       for (const id of candidates) {
         inspectItem(id);
       }
+      candidates.clear();
+      this.lastEmittedItemCount = this.itemCount;
     }
     this.dirtyItemIds.clear();
     this.lastEmittedActiveItemIds = nextActiveItemIds;
-    this.lastEmittedItemCount = currentItemKeysCount;
 
     const inspectPackage = (id: string): void => {
       const pkg = this.session.packages[id];
@@ -3669,10 +3928,12 @@ export class DownloadManager extends EventEmitter {
     };
 
     if (needFullPackageSweep) {
+      let countedPackages = 0;
       for (const id in this.session.packages) {
+        countedPackages += 1;
         inspectPackage(id);
       }
-      if (this.lastEmittedPackageVersions.size > currentPackageKeysCount) {
+      if (this.lastEmittedPackageVersions.size > countedPackages) {
         for (const id of this.lastEmittedPackageVersions.keys()) {
           if (!this.session.packages[id]) {
             removedPackageIds.push(id);
@@ -3682,8 +3943,11 @@ export class DownloadManager extends EventEmitter {
           this.lastEmittedPackageVersions.delete(id);
         }
       }
+      this.lastEmittedPackageCount = countedPackages;
     } else {
-      const pkgCandidates = new Set<string>(this.dirtyPackageIds);
+      const pkgCandidates = this.deltaPkgCandidateBuffer;
+      pkgCandidates.clear();
+      for (const pkgId of this.dirtyPackageIds) pkgCandidates.add(pkgId);
       for (const active of this.activeTasks.values()) pkgCandidates.add(active.packageId);
       for (const pkgId of this.packagePostProcessTasks.keys()) pkgCandidates.add(pkgId);
       for (const pkgId of this.packageDeferredPostProcessTasks.keys()) pkgCandidates.add(pkgId);
@@ -3691,19 +3955,65 @@ export class DownloadManager extends EventEmitter {
       for (const id of pkgCandidates) {
         inspectPackage(id);
       }
+      pkgCandidates.clear();
+      this.lastEmittedPackageCount = this.session.packageOrder.length;
     }
     this.dirtyPackageIds.clear();
-    this.lastEmittedPackageCount = currentPackageKeysCount;
+
+    const recentRotations = getRecentRotationEvents(40);
+    const rotationKey = recentRotations.length > 0
+      ? `${recentRotations.length}:${recentRotations[0].id}`
+      : "0";
+    const includeRotations = rotationKey !== this.lastEmittedRotationKey;
+    if (includeRotations) {
+      this.lastEmittedRotationKey = rotationKey;
+    }
+
+    const activeRuntimeItems = this.collectActiveItemsForRuntime();
+    let runtimeKey = `${this.settingsSnapshotVersion}:${activeRuntimeItems.length}:`;
+    for (let i = 0; i < activeRuntimeItems.length; i += 1) {
+      const rtItem = activeRuntimeItems[i];
+      runtimeKey += `${rtItem.id}:${rtItem.status}:${rtItem.provider || ""}:${rtItem.providerAccountId || ""},`;
+    }
+    const includeAccountRuntime = runtimeKey !== this.lastEmittedAccountRuntimeKey
+      || now - this.lastEmittedAccountRuntimeAt >= 2000;
+    let accountRuntime: ReturnType<typeof createAccountRuntimeEntries> | undefined;
+    if (includeAccountRuntime) {
+      accountRuntime = createAccountRuntimeEntries(header.rendererState.accounts, activeRuntimeItems, now);
+      this.lastEmittedAccountRuntimeKey = runtimeKey;
+      this.lastEmittedAccountRuntimeAt = now;
+    }
+
+    const statsChanged = this.statisticsLedger !== this.lastEmittedStatisticsLedgerObj
+      || this.statisticsLedgerRevision !== this.lastEmittedStatisticsRev;
+    const includeHeavyStats = statsChanged && (!activeWork || now - this.lastEmittedStatisticsAt >= 3000);
+    let deltaStats: DownloadStats;
+    if (includeHeavyStats) {
+      deltaStats = this.getStats(now);
+      this.lastEmittedStatisticsLedgerObj = this.statisticsLedger;
+      this.lastEmittedStatisticsRev = this.statisticsLedgerRevision;
+      this.lastEmittedStatisticsAt = now;
+    } else {
+      deltaStats = {
+        totalDownloaded: this.sessionDownloadedBytes,
+        totalDownloadedAllTime: this.settings.totalDownloadedAllTime,
+        totalFiles: this.sessionCompletedFiles,
+        totalFilesSession: this.sessionCompletedFiles,
+        totalFilesAllTime: this.settings.totalCompletedFilesAllTime,
+        totalPackages: this.session.packageOrder.length,
+        sessionStartedAt: this.session.runStartedAt,
+        appSessionStartedAt: this.appSessionStartedAt,
+        sessionRuntimeMs: this.getAppSessionRuntimeMs(now),
+        totalRuntimeMs: this.getLiveTotalRuntimeMs(now),
+        runtimeMeasuredAt: now
+      };
+    }
 
     return {
       snapshotRevision: ++this.snapshotRevision,
       settingsVersion: this.settingsSnapshotVersion,
-      rotationEvents: getRecentRotationEvents(40),
-      accountRuntime: createAccountRuntimeEntries(
-        header.rendererState.accounts,
-        this.session.running ? this.collectActiveItemsForRuntime() : Object.values(this.session.items),
-        now
-      ),
+      ...(includeRotations ? { rotationEvents: recentRotations } : {}),
+      ...(includeAccountRuntime ? { accountRuntime } : {}),
       settings: header.rendererState.settings,
       accounts: header.rendererState.accounts,
       session: {
@@ -3713,7 +4023,7 @@ export class DownloadManager extends EventEmitter {
         packages: changedPackages
       },
       summary: header.snapshotSummary,
-      stats: this.getStats(now),
+      stats: deltaStats,
       speedText: `Geschwindigkeit: ${formatSpeed(header.speedBps)}`,
       etaText: header.paused || !this.session.running ? "ETA: --" : `ETA: ${formatEta(header.eta)}`,
       canStart: (!this.session.running || header.paused) && this.hasUsableDownloadAccount(),
@@ -3735,12 +4045,24 @@ export class DownloadManager extends EventEmitter {
     const now = nowMs();
     const header = this.buildSnapshotHeader(now);
     const snapshotSession = cloneSession(this.session);
-    for (const [itemId, item] of Object.entries(snapshotSession.items)) {
-      const speedBps = this.session.running && !header.paused && item.status === "downloading"
+    const runtimeItems: DownloadItem[] = [];
+    const runningNotPaused = this.session.running && !header.paused;
+    for (const itemId in snapshotSession.items) {
+      const item = snapshotSession.items[itemId];
+      const speedBps = runningNotPaused && item.status === "downloading"
         ? Math.floor((this.speedBytesPerItem.get(item.id) ?? 0) / SPEED_WINDOW_SECONDS)
         : 0;
-      if (item.speedBps !== speedBps) {
-        snapshotSession.items[itemId] = { ...item, speedBps };
+      const effectiveItem = item.speedBps !== speedBps ? { ...item, speedBps } : item;
+      if (effectiveItem !== item) {
+        snapshotSession.items[itemId] = effectiveItem;
+      }
+      if (
+        effectiveItem.status === "validating"
+        || effectiveItem.status === "downloading"
+        || effectiveItem.status === "paused"
+        || effectiveItem.status === "reconnect_wait"
+      ) {
+        runtimeItems.push(effectiveItem);
       }
     }
 
@@ -3748,7 +4070,7 @@ export class DownloadManager extends EventEmitter {
       snapshotRevision: ++this.snapshotRevision,
       settingsVersion: this.settingsSnapshotVersion,
       rotationEvents: getRecentRotationEvents(40),
-      accountRuntime: createAccountRuntimeEntries(header.rendererState.accounts, Object.values(snapshotSession.items), now),
+      accountRuntime: createAccountRuntimeEntries(header.rendererState.accounts, runtimeItems, now),
       settings: header.rendererState.settings,
       accounts: header.rendererState.accounts,
       session: snapshotSession,
@@ -3768,12 +4090,40 @@ export class DownloadManager extends EventEmitter {
     };
   }
 
+  private getProjectedStatisticsLedger(now: number): StatisticsLedger {
+    const minuteBucket = Math.floor(now / 60_000);
+    const cached = this.statisticsProjectionCache;
+    if (
+      cached
+      && cached.ledgerRef === this.statisticsLedger
+      && cached.revision === this.statisticsLedgerRevision
+      && cached.minuteBucket === minuteBucket
+    ) {
+      return cached.projected;
+    }
+    const projected = projectStatisticsLedger(this.statisticsLedger, now);
+    this.statisticsProjectionCache = {
+      ledgerRef: this.statisticsLedger,
+      revision: this.statisticsLedgerRevision,
+      minuteBucket,
+      projected
+    };
+    return projected;
+  }
+
   public getStats(now = nowMs()): DownloadStats {
-    const itemCount = this.itemCount;
-    if (this.statsCache && this.session.running && itemCount >= 500 && now - this.statsCacheAt < 1500) {
+    if (this.statsCache && now >= this.statsCacheAt && now - this.statsCacheAt < 1000) {
       return {
         ...this.statsCache,
-        totalDownloaded: this.sessionDownloadedBytes
+        totalDownloaded: this.sessionDownloadedBytes,
+        totalDownloadedAllTime: this.settings.totalDownloadedAllTime,
+        totalFiles: this.sessionCompletedFiles,
+        totalFilesSession: this.sessionCompletedFiles,
+        totalFilesAllTime: this.settings.totalCompletedFilesAllTime,
+        totalPackages: this.session.packageOrder.length,
+        sessionRuntimeMs: this.getAppSessionRuntimeMs(now),
+        totalRuntimeMs: this.getLiveTotalRuntimeMs(now),
+        runtimeMeasuredAt: now
       };
     }
 
@@ -3791,7 +4141,7 @@ export class DownloadManager extends EventEmitter {
       sessionRuntimeMs: this.getAppSessionRuntimeMs(now),
       totalRuntimeMs: this.getLiveTotalRuntimeMs(now),
       runtimeMeasuredAt: now,
-      statistics: projectStatisticsLedger(this.statisticsLedger, now),
+      statistics: this.getProjectedStatisticsLedger(now),
       rolling24Hours: this.rollingAccountStatistics.snapshot(now)
     };
     this.statsCache = stats;
@@ -4008,6 +4358,7 @@ export class DownloadManager extends EventEmitter {
     );
     saveStatisticsLedger(this.storagePaths.statisticsFile, rebased);
     this.statisticsLedger = rebased;
+    this.statisticsLedgerRevision += 1;
     this.rollingAccountStatistics.reset(rebased, rebasedAt);
     this.statisticsDirty = false;
     this.statisticsUrgent = false;
@@ -4059,6 +4410,7 @@ export class DownloadManager extends EventEmitter {
     }
     Object.assign(this.settings, nextSettings);
     this.statisticsLedger = nextLedger;
+    this.statisticsLedgerRevision += 1;
     this.statisticsActivityAt = resetAt;
     this.rollingAccountStatistics.reset(nextLedger, resetAt);
     this.statisticsDirty = false;
@@ -4109,6 +4461,7 @@ export class DownloadManager extends EventEmitter {
       for (const item of Object.values(this.session.items)) {
         const status = item.fullStatus || "";
         if (item.status !== "completed" || !/^Entpack-Fehler\b/.test(status) || status.startsWith(DELETED_EXTRACT_FAILURE_PREFIX)) continue;
+        if (isDiskSpaceExtractError(item.lastError, status)) continue;
         if (now - (item.updatedAt || 0) < minutes * 60_000) continue;
         const pkg = this.session.packages[item.packageId];
         const targetPath = String(item.targetPath || "");
@@ -4419,6 +4772,22 @@ export class DownloadManager extends EventEmitter {
     return { removed: uniqueIds.length, filesPreserved: true };
   }
 
+  private cleanupItemRuntimeMaps(itemId: string): void {
+    this.retryAfterByItem.delete(itemId);
+    this.sourceAvailabilityRecheckAt.delete(itemId);
+    this.sourcePageMissingByItem.delete(itemId);
+    this.retryStateByItem.delete(itemId);
+    this.cachedDirectLinkByItem.delete(itemId);
+    this.http416FreshRestartByItem.delete(itemId);
+    this.representationRelinksByItem.delete(itemId);
+    this.realDebridRecoveryAttemptsByItem.delete(itemId);
+    this.realDebridFairUseLocksByItem.delete(itemId);
+    this.pacedStartReservationByItem.delete(itemId);
+    this.autoRecoveredForRedownload.delete(itemId);
+    this.backgroundAvailabilityItemIds.delete(itemId);
+    this.lastEmittedItemVersions.delete(itemId);
+  }
+
   public removeItems(itemIds: readonly string[], preserveFiles = false): void {
     let changed = false;
     for (const itemId of new Set(itemIds)) {
@@ -4452,10 +4821,7 @@ export class DownloadManager extends EventEmitter {
         delete this.session.items[itemId];
         this.itemCount = Math.max(0, this.itemCount - 1);
       }
-      this.retryAfterByItem.delete(itemId);
-      this.sourceAvailabilityRecheckAt.delete(itemId);
-      this.sourcePageMissingByItem.delete(itemId);
-      this.retryStateByItem.delete(itemId);
+      this.cleanupItemRuntimeMaps(itemId);
       this.dropItemContribution(itemId);
       if (!hasActiveTask) {
         this.releaseTargetPath(itemId);
@@ -4464,6 +4830,7 @@ export class DownloadManager extends EventEmitter {
     if (!changed) {
       return;
     }
+    this.runTotalsCache = null;
     this.persistSoon();
     this.emitState(true);
   }
@@ -4498,14 +4865,12 @@ export class DownloadManager extends EventEmitter {
       delete this.session.items[itemId];
       this.itemCount = Math.max(0, this.itemCount - 1);
     }
-    this.retryAfterByItem.delete(itemId);
-    this.sourceAvailabilityRecheckAt.delete(itemId);
-    this.sourcePageMissingByItem.delete(itemId);
-    this.retryStateByItem.delete(itemId);
+    this.cleanupItemRuntimeMaps(itemId);
     this.dropItemContribution(itemId);
     if (!hasActiveTask) {
       this.releaseTargetPath(itemId);
     }
+    this.runTotalsCache = null;
     this.persistSoon();
     this.emitState(true);
   }
@@ -4679,6 +5044,19 @@ export class DownloadManager extends EventEmitter {
     this.providerStartReservations.clear();
     this.pacedStartReservationByItem.clear();
     this.retryStateByItem.clear();
+    this.cachedDirectLinkByItem.clear();
+    this.http416FreshRestartByItem.clear();
+    this.representationRelinksByItem.clear();
+    this.realDebridRecoveryAttemptsByItem.clear();
+    this.realDebridFairUseLocksByItem.clear();
+    this.autoRecoveredForRedownload.clear();
+    this.backgroundAvailabilityItemIds.clear();
+    this.lastEmittedItemVersions.clear();
+    this.lastEmittedPackageVersions.clear();
+    this.archiveOperationIdCache.clear();
+    this.packagePostProcessVersions.clear();
+    this.runTotalsCache = null;
+    this.healthFingerprintCache = null;
     this.reservedTargetPaths.clear();
     this.claimedTargetPathByItem.clear();
     this.itemContributedBytes.clear();
@@ -4697,6 +5075,9 @@ export class DownloadManager extends EventEmitter {
     this.hybridExtractRequeue.clear();
     this.hybridExtractedPaths.clear();
     this.hybridFailedArchives.clear();
+    this.extractionDiskNeededBytesByPackage.clear();
+    this.invalidateReadyOuterFloorCache();
+    this.packageDiskRetryAfterByPackage.clear();
     this.failedAudioStripPathsByPackage.clear();
     this.providerFailures.clear();
     this.packagePostProcessQueue = Promise.resolve();
@@ -4994,7 +5375,7 @@ export class DownloadManager extends EventEmitter {
         item.fullStatus = "Wartet";
         item.provider = null;
         item.updatedAt = nowMs();
-        this.assignItemTargetPath(item, path.join(pkg.outputDir, sanitizeFilename(item.fileName || filenameFromUrl(item.url))));
+        await this.assignItemTargetPathAsync(item, path.join(pkg.outputDir, sanitizeFilename(item.fileName || filenameFromUrl(item.url))));
         this.runOutcomes.delete(itemId);
         this.dropItemContribution(itemId);
         this.retryAfterByItem.delete(itemId);
@@ -5579,7 +5960,12 @@ export class DownloadManager extends EventEmitter {
       }
       if (!this.metadataChecksActive) return;
       const item = this.session.items[itemId];
-      if (item) this.applyDdownloadCheckResult(item, result);
+      if (item) {
+        this.applyDdownloadCheckResult(item, result, false);
+        if (item.status === "completed") {
+          await this.finalizeResolvedMetadataTargetPathAsync(item);
+        }
+      }
       this.persistSoon();
       const now = nowMs();
       if (now - lastEmitAt >= 120) {
@@ -5591,7 +5977,7 @@ export class DownloadManager extends EventEmitter {
     this.emitState();
   }
 
-  private applyDdownloadCheckResult(item: DownloadItem, result: DdownloadCheckResult | null): void {
+  private applyDdownloadCheckResult(item: DownloadItem, result: DdownloadCheckResult | null, finalizeTarget = true): void {
     if (!result) {
       if (item.onlineStatus === "checking") {
         item.onlineStatus = undefined;
@@ -5624,7 +6010,9 @@ export class DownloadManager extends EventEmitter {
     item.onlineStatus = "online";
     item.updatedAt = nowMs();
     this.markItemDirty(item.id, item.packageId);
-    if (item.status === "completed") this.finalizeResolvedMetadataTargetPath(item);
+    if (finalizeTarget && item.status === "completed") {
+      void this.finalizeResolvedMetadataTargetPathAsync(item);
+    }
   }
 
   private async checkOneFichierItems(itemIds: string[]): Promise<void> {
@@ -5655,14 +6043,19 @@ export class DownloadManager extends EventEmitter {
       const result = results.get(url) ?? null;
       for (const itemId of ids) {
         const item = this.session.items[itemId];
-        if (item) this.applyOneFichierCheckResult(item, result);
+        if (item) {
+          this.applyOneFichierCheckResult(item, result, false);
+          if (item.status === "completed") {
+            await this.finalizeResolvedMetadataTargetPathAsync(item);
+          }
+        }
       }
     }
     this.persistSoon();
     this.emitState();
   }
 
-  private applyOneFichierCheckResult(item: DownloadItem, result: OneFichierCheckResult | null): void {
+  private applyOneFichierCheckResult(item: DownloadItem, result: OneFichierCheckResult | null, finalizeTarget = true): void {
     if (!result) {
       if (item.onlineStatus === "checking") {
         item.onlineStatus = undefined;
@@ -5693,21 +6086,123 @@ export class DownloadManager extends EventEmitter {
     item.onlineStatus = "online";
     item.updatedAt = nowMs();
     this.markItemDirty(item.id, item.packageId);
-    if (item.status === "completed") this.finalizeResolvedMetadataTargetPath(item);
+    if (finalizeTarget && item.status === "completed") {
+      void this.finalizeResolvedMetadataTargetPathAsync(item);
+    }
   }
+
+  private pendingMetadataRenames = new Set<string>();
 
   private applyResolvedMetadataName(item: DownloadItem, resolvedFileName: string): void {
     const normalized = sanitizeFilename(resolvedFileName);
     if (!normalized || looksLikeOpaqueFilename(normalized)) return;
     item.fileName = normalized;
     const targetPath = String(item.targetPath || "").trim();
-    const hasExistingData = item.downloadedBytes > 0 || Boolean(targetPath && fs.existsSync(targetPath));
+    const hasExistingData = item.downloadedBytes > 0 || Boolean(targetPath);
     const active = this.activeTasks.has(item.id)
       || item.status === "validating"
       || item.status === "downloading"
       || item.status === "integrity_check";
     if (!hasExistingData && !active) {
       this.assignItemTargetPath(item, path.join(this.session.packages[item.packageId]?.outputDir || this.settings.outputDir, normalized));
+    }
+  }
+
+  private async finalizeResolvedMetadataTargetPathAsync(item: DownloadItem): Promise<void> {
+    if (this.pendingMetadataRenames.has(item.id)) return;
+    this.pendingMetadataRenames.add(item.id);
+    try {
+      const pkg = this.session.packages[item.packageId];
+      if (!pkg) return;
+      if (await this.recoverPendingMetadataRenameAsync(item, pkg)) return;
+      const currentPath = String(item.targetPath || "").trim();
+      const fileName = sanitizeFilename(item.fileName || "");
+      if (!currentPath || !fileName || looksLikeOpaqueFilename(fileName)) return;
+      const preferredPath = path.join(pkg.outputDir, fileName);
+      if (pathKey(currentPath) === pathKey(preferredPath)) return;
+      const currentExists = await fs.promises.access(currentPath).then(() => true, () => false);
+      if (!currentExists || this.session.items[item.id] !== item) return;
+      const nextPath = await this.claimTargetPathAsync(item.id, preferredPath);
+      item.metadataRenameTargetPath = nextPath;
+      try {
+        if (!this.blockAllPersistence && !this.guardBlocksSessionSave()) {
+          await saveSessionAsync(this.storagePaths, this.session, { durable: true });
+        }
+      } catch (error) {
+        delete item.metadataRenameTargetPath;
+        this.releaseTargetPath(item.id);
+        item.targetPath = await this.claimTargetPathAsync(item.id, currentPath, true);
+        logger.warn(`Metadaten-Umbenennung nicht vorgemerkt ${currentPath}: ${compactErrorText(error)}`);
+        return;
+      }
+      try {
+        await fs.promises.rename(currentPath, nextPath);
+      } catch (error) {
+        this.releaseTargetPath(item.id);
+        item.targetPath = await this.claimTargetPathAsync(item.id, currentPath, true);
+        delete item.metadataRenameTargetPath;
+        if (!this.blockAllPersistence && !this.guardBlocksSessionSave()) {
+          await saveSessionAsync(this.storagePaths, this.session, { durable: true }).catch(() => {});
+        }
+        logger.warn(`Metadaten-Umbenennung fehlgeschlagen ${currentPath}: ${compactErrorText(error)}`);
+        return;
+      }
+      item.targetPath = nextPath;
+      delete item.metadataRenameTargetPath;
+      this.markItemDirty(item.id, item.packageId);
+      try {
+        if (!this.blockAllPersistence && !this.guardBlocksSessionSave()) {
+          await saveSessionAsync(this.storagePaths, this.session, { durable: true });
+        }
+      } catch (error) {
+        item.metadataRenameTargetPath = nextPath;
+        logger.warn(`Metadaten-Umbenennung gespeichert, Session-Abschluss fehlgeschlagen ${nextPath}: ${compactErrorText(error)}`);
+      }
+    } finally {
+      this.pendingMetadataRenames.delete(item.id);
+    }
+  }
+
+  private async recoverPendingMetadataRenameAsync(item: DownloadItem, pkg: PackageEntry): Promise<boolean> {
+    const pendingPath = String(item.metadataRenameTargetPath || "").trim();
+    if (!pendingPath || !isPathInsideDir(pendingPath, pkg.outputDir)) return false;
+    const currentPath = String(item.targetPath || "").trim();
+    const pendingOwner = this.reservedTargetPaths.get(pathKey(pendingPath));
+    if (pendingOwner && pendingOwner !== item.id) return false;
+    try {
+      const [currentExists, pendingExists] = await Promise.all([
+        currentPath ? fs.promises.access(currentPath).then(() => true, () => false) : Promise.resolve(false),
+        fs.promises.access(pendingPath).then(() => true, () => false)
+      ]);
+      if (this.session.items[item.id] !== item) return false;
+      if (currentExists && pendingExists && pathKey(currentPath) !== pathKey(pendingPath)) {
+        delete item.metadataRenameTargetPath;
+        if (!this.blockAllPersistence && !this.guardBlocksSessionSave()) {
+          await saveSessionAsync(this.storagePaths, this.session, { durable: true });
+        }
+        return false;
+      }
+      if (!pendingExists) {
+        if (!currentExists) return false;
+        this.releaseTargetPath(item.id);
+        const claimedPath = await this.claimTargetPathAsync(item.id, pendingPath);
+        if (pathKey(claimedPath) !== pathKey(pendingPath)) return false;
+        await fs.promises.rename(currentPath, pendingPath);
+      } else {
+        this.releaseTargetPath(item.id);
+        const claimedPath = await this.claimTargetPathAsync(item.id, pendingPath, true);
+        if (pathKey(claimedPath) !== pathKey(pendingPath)) return false;
+      }
+      item.targetPath = pendingPath;
+      delete item.metadataRenameTargetPath;
+      this.markItemDirty(item.id, item.packageId);
+      if (!this.blockAllPersistence && !this.guardBlocksSessionSave()) {
+        await saveSessionAsync(this.storagePaths, this.session, { durable: true });
+      }
+      return true;
+    } catch (error) {
+      logger.warn(`Metadaten-Umbenennung konnte nicht rekonstruiert werden ${pendingPath}: ${compactErrorText(error)}`);
+      return false;
     }
   }
 
@@ -6511,6 +7006,20 @@ export class DownloadManager extends EventEmitter {
 
   private logVerifiedRenameSync(label: string, sourcePath: string, targetPath: string, extraFields?: Record<string, unknown>): void {
     const v = verifyRename(sourcePath, targetPath);
+    logDesktopRename(v.level, `${label}: ${verifyHeadline(v)}`, {
+      ...(extraFields || {}),
+      source: path.basename(sourcePath),
+      requested: path.basename(targetPath),
+      onDisk: v.onDiskName,
+      targetDir: path.dirname(targetPath),
+      sourceGone: v.sourceGone,
+      sizeBytes: v.targetSize,
+      ...(v.ok ? {} : { grund: v.reason })
+    });
+  }
+
+  private async logVerifiedRenameAsync(label: string, sourcePath: string, targetPath: string, extraFields?: Record<string, unknown>): Promise<void> {
+    const v = await verifyRenameAsync(sourcePath, targetPath);
     logDesktopRename(v.level, `${label}: ${verifyHeadline(v)}`, {
       ...(extraFields || {}),
       source: path.basename(sourcePath),
@@ -8320,7 +8829,8 @@ export class DownloadManager extends EventEmitter {
     packageId: string,
     pkg: PackageEntry,
     shouldAbort?: () => boolean,
-    deferFreshFiles = false
+    deferFreshFiles = false,
+    options?: { skipFreshCheck?: boolean }
   ): Promise<void> {
     if (!this.settings.collectMkvToLibrary) {
       return;
@@ -8507,7 +9017,7 @@ export class DownloadManager extends EventEmitter {
         sourceRoot,
         targetDir,
         reservedTargets,
-        { shouldAbort, deferFreshFiles }
+        { shouldAbort, deferFreshFiles, skipFreshCheck: options?.skipFreshCheck }
       );
       if (res.sourceArtifactsChanged) sourceArtifactsChanged = true;
       if (res.sourceCleanupRelevant) sourceCleanupRelevant = true;
@@ -8687,6 +9197,7 @@ export class DownloadManager extends EventEmitter {
     if (!pkg) return;
 
     const itemIds = [...pkg.itemIds];
+    const pathsToRemove: string[] = [];
 
     for (const itemId of itemIds) {
       const item = this.session.items[itemId];
@@ -8700,7 +9211,7 @@ export class DownloadManager extends EventEmitter {
 
       const targetPath = String(item.targetPath || "").trim();
       if (targetPath) {
-        try { fs.rmSync(targetPath, { force: true }); } catch {  }
+        pathsToRemove.push(targetPath);
         this.releaseTargetPath(itemId);
       }
 
@@ -8759,7 +9270,10 @@ export class DownloadManager extends EventEmitter {
       this.trackActiveRunPackage(packageId);
     }
 
-    await Promise.allSettled(postProcessTasks);
+    await Promise.allSettled([
+      ...postProcessTasks,
+      ...pathsToRemove.map((targetPath) => fs.promises.rm(targetPath, { force: true }))
+    ]);
     if (pkg.outputDir) {
       await Promise.allSettled([
         clearExtractResumeState(pkg.outputDir, packageId),
@@ -8777,6 +9291,7 @@ export class DownloadManager extends EventEmitter {
   public async resetItems(itemIds: string[]): Promise<void> {
     const affectedPackageIds = new Set<string>();
     const postProcessTasks = new Set<Promise<void>>();
+    const pathsToRemove: string[] = [];
     for (const itemId of itemIds) {
       const item = this.session.items[itemId];
       if (!item) continue;
@@ -8791,7 +9306,7 @@ export class DownloadManager extends EventEmitter {
 
       const targetPath = String(item.targetPath || "").trim();
       if (targetPath) {
-        try { fs.rmSync(targetPath, { force: true }); } catch {  }
+        pathsToRemove.push(targetPath);
         this.releaseTargetPath(itemId);
       }
 
@@ -8850,7 +9365,10 @@ export class DownloadManager extends EventEmitter {
       }
     }
 
-    await Promise.allSettled([...postProcessTasks]);
+    await Promise.allSettled([
+      ...postProcessTasks,
+      ...pathsToRemove.map((targetPath) => fs.promises.rm(targetPath, { force: true }))
+    ]);
     await Promise.allSettled([...affectedPackageIds].flatMap((pkgId) => {
       const pkg = this.session.packages[pkgId];
       return pkg?.outputDir ? [clearExtractResumeState(pkg.outputDir, pkgId)] : [];
@@ -8987,7 +9505,7 @@ export class DownloadManager extends EventEmitter {
       return;
     }
 
-    this.triggerPendingExtractions();
+    await this.triggerPendingExtractionsAsync();
     const runItems = Object.values(this.session.items)
       .filter((item) => {
         if (!targetSet.has(item.packageId)) return false;
@@ -9105,7 +9623,7 @@ export class DownloadManager extends EventEmitter {
       return;
     }
 
-    this.triggerPendingExtractions();
+    await this.triggerPendingExtractionsAsync();
     const runItems = [...targetSet]
       .map((id) => this.session.items[id])
       .filter((item) => {
@@ -9211,7 +9729,7 @@ export class DownloadManager extends EventEmitter {
       this.emitState(true);
     }
 
-    this.triggerPendingExtractions();
+    await this.triggerPendingExtractionsAsync();
 
     const runItems = Object.values(this.session.items)
       .filter((item) => {
@@ -9420,6 +9938,7 @@ export class DownloadManager extends EventEmitter {
     this.rotationListenerActive = false;
     this.metadataChecksActive = false;
     this.stopBackgroundAvailabilityChecks();
+    void shutdownDownloadWorkers();
     this.clearPersistTimer();
     if (this.stateEmitTimer) {
       clearTimeout(this.stateEmitTimer);
@@ -9551,7 +10070,9 @@ export class DownloadManager extends EventEmitter {
         }
       }
 
-      this.triggerPendingExtractions();
+      void this.triggerPendingExtractionsAsync().catch((err) => {
+        logger.warn(`triggerPendingExtractionsAsync Fehler (togglePause): ${compactErrorText(err)}`);
+      });
     }
 
     this.persistSoon();
@@ -9915,7 +10436,11 @@ export class DownloadManager extends EventEmitter {
     if (this.stateEmitTimer) {
       return;
     }
-    const emitDelay = this.session.running ? DOWNLOAD_LIVE_UPDATE_INTERVAL_MS : 200;
+    const emitDelay = this.session.running
+      ? DOWNLOAD_LIVE_UPDATE_INTERVAL_MS
+      : (this.packagePostProcessTasks.size > 0 || this.hasAnyDeferredPostProcessPending())
+        ? 400
+        : 200;
     this.stateEmitTimer = setTimeout(() => {
       this.stateEmitTimer = null;
       this.lastStateEmitAt = nowMs();
@@ -9989,6 +10514,7 @@ export class DownloadManager extends EventEmitter {
         || accountStatus?.email?.trim()
         || item?.providerAccountLabel;
       addStatisticsOutcomeInPlace(this.statisticsLedger, provider, status, nowMs(), accountId, accountLabel);
+      this.statisticsLedgerRevision += 1;
       this.statisticsDirty = true;
       this.statisticsUrgent = true;
     }
@@ -10051,26 +10577,57 @@ export class DownloadManager extends EventEmitter {
   }
 
   private async claimTargetPathAsync(itemId: string, preferredPath: string, allowExistingFile = false): Promise<string> {
+    const preferredKey = pathKey(preferredPath);
     const existingClaim = this.claimedTargetPathByItem.get(itemId);
-    if (existingClaim && pathKey(existingClaim) === pathKey(preferredPath) && this.reservedTargetPaths.get(pathKey(existingClaim)) === itemId) {
+    if (existingClaim && pathKey(existingClaim) === preferredKey && this.reservedTargetPaths.get(preferredKey) === itemId) {
       return existingClaim;
     }
-    const owner = this.reservedTargetPaths.get(pathKey(preferredPath));
-    if (owner && owner !== itemId) {
-      return this.claimTargetPath(itemId, preferredPath, allowExistingFile);
+    const parsed = path.parse(preferredPath);
+    let existingNames: Set<string> | null = null;
+    try {
+      const entries = await fs.promises.readdir(parsed.dir);
+      existingNames = new Set(entries.map((entry) => process.platform === "win32" ? entry.toLowerCase() : entry));
+    } catch {
+      existingNames = null;
     }
-    const existsOnDisk = await fs.promises.access(preferredPath).then(() => true, () => false);
-    const ownerAfter = this.reservedTargetPaths.get(pathKey(preferredPath));
-    if ((!ownerAfter || ownerAfter === itemId) && (!existsOnDisk || allowExistingFile)) {
-      const previous = this.claimedTargetPathByItem.get(itemId);
-      if (previous && this.reservedTargetPaths.get(pathKey(previous)) === itemId) {
-        this.reservedTargetPaths.delete(pathKey(previous));
+    const previous = this.claimedTargetPathByItem.get(itemId);
+    if (previous) {
+      const prevKey = pathKey(previous);
+      if (this.reservedTargetPaths.get(prevKey) === itemId) {
+        this.reservedTargetPaths.delete(prevKey);
       }
-      this.reservedTargetPaths.set(pathKey(preferredPath), itemId);
-      this.claimedTargetPathByItem.set(itemId, preferredPath);
-      return preferredPath;
+      this.claimedTargetPathByItem.delete(itemId);
     }
-    return this.claimTargetPath(itemId, preferredPath, allowExistingFile);
+    const maxIndex = 10000;
+    for (let index = 0; index <= maxIndex; index += 1) {
+      const fileName = index === 0 ? `${parsed.name}${parsed.ext}` : `${parsed.name} (${index})${parsed.ext}`;
+      const candidate = index === 0 ? preferredPath : path.join(parsed.dir, fileName);
+      const key = index === 0 ? preferredKey : pathKey(candidate);
+      const owner = this.reservedTargetPaths.get(key);
+      if (owner && owner !== itemId) {
+        continue;
+      }
+      const allowExistingCandidate = allowExistingFile && index === 0;
+      let existsOnDisk = false;
+      if (owner !== itemId && !allowExistingCandidate) {
+        if (existingNames !== null) {
+          existsOnDisk = existingNames.has(process.platform === "win32" ? fileName.toLowerCase() : fileName);
+        } else {
+          existsOnDisk = await fs.promises.access(candidate).then(() => true, () => false);
+        }
+      }
+      const ownerAfter = this.reservedTargetPaths.get(key);
+      if ((!ownerAfter || ownerAfter === itemId) && (ownerAfter === itemId || !existsOnDisk || allowExistingCandidate)) {
+        this.reservedTargetPaths.set(key, itemId);
+        this.claimedTargetPathByItem.set(itemId, candidate);
+        return candidate;
+      }
+    }
+    logger.error(`claimTargetPathAsync: Limit erreicht für ${preferredPath}`);
+    const fallbackPath = path.join(parsed.dir, `${parsed.name} (${Date.now()})${parsed.ext}`);
+    this.reservedTargetPaths.set(pathKey(fallbackPath), itemId);
+    this.claimedTargetPathByItem.set(itemId, fallbackPath);
+    return fallbackPath;
   }
 
   private releaseTargetPath(itemId: string): void {
@@ -10507,6 +11064,9 @@ export class DownloadManager extends EventEmitter {
     if (!archiveKey) {
       this.hybridExtractedPaths.delete(packageId);
       this.hybridFailedArchives.delete(packageId);
+      this.extractionDiskNeededBytesByPackage.delete(packageId);
+      this.invalidateReadyOuterFloorCache();
+      this.packageDiskRetryAfterByPackage.delete(packageId);
       for (const key of this.autoRecoveredForRedownload) {
         if (key.startsWith(`${packageId}::`)) this.autoRecoveredForRedownload.delete(key);
       }
@@ -10902,11 +11462,11 @@ export class DownloadManager extends EventEmitter {
         }
 
         await fs.promises.rename(filePath, newPath);
-        this.logVerifiedRenameSync("deobfuskation", filePath, newPath, { paket: pkg.name, signatur: sig });
+        await this.logVerifiedRenameAsync("deobfuskation", filePath, newPath, { paket: pkg.name, signatur: sig });
         item.fileName = newName;
         item.targetPath = newPath;
         this.releaseTargetPath(item.id);
-        this.claimTargetPath(item.id, newPath);
+        await this.claimTargetPathAsync(item.id, newPath, true);
         fixedCount += 1;
         logger.info(`Deobfuskation: ${oldName} -> ${newName} (${sig} erkannt)`);
         this.logPackageForPackage(pkg, "INFO", "Archiv-Deobfuskation", {
@@ -10936,7 +11496,8 @@ export class DownloadManager extends EventEmitter {
     pkg: PackageEntry,
     items: DownloadItem[],
     signal: AbortSignal | undefined,
-    scope: "hybrid" | "full"
+    scope: "hybrid" | "full",
+    referenceCompletionAt?: number
   ): Promise<void> {
     const archiveItems = items.filter((item) =>
       item.status === "completed"
@@ -10948,7 +11509,9 @@ export class DownloadManager extends EventEmitter {
     }
 
     const startedAt = nowMs();
-    const newestCompletionAt = archiveItems.reduce((maxTs, item) => Math.max(maxTs, Number(item.updatedAt || 0)), 0);
+    const newestCompletionAt = referenceCompletionAt !== undefined
+      ? referenceCompletionAt
+      : archiveItems.reduce((maxTs, item) => Math.max(maxTs, Number(item.updatedAt || 0)), 0);
     const minDelayMs = newestCompletionAt > 0
       ? Math.max(0, ARCHIVE_SETTLE_MIN_DELAY_MS - Math.max(0, startedAt - newestCompletionAt))
       : 0;
@@ -10978,33 +11541,116 @@ export class DownloadManager extends EventEmitter {
     }
 
     const deadlineAt = nowMs() + ARCHIVE_SETTLE_MAX_WAIT_MS;
-    const requiredStableRounds = minDelayMs > 0 ? 2 : 1;
+    let requiredStableRounds = minDelayMs > 0 ? 2 : 1;
     let stableRounds = 0;
     let lastSnapshot = "";
     let pollCount = 0;
     let lastPending = "";
+    let hadPendingBefore = false;
 
-    while (stableRounds < requiredStableRounds && nowMs() < deadlineAt) {
+    const inspectSettleItem = async (item: DownloadItem, pollNow: number, forceOpenCheck: boolean): Promise<{
+      snapshotPart: string;
+      pendingEntry: string | null;
+      recentlyModified: boolean;
+    }> => {
+      const minBytes = itemExpectedMinBytes(item);
+      const diskPath = resolvePackageItemDiskPath(pkg, item);
+      const label = item.fileName || item.id;
+      if (!diskPath) {
+        return {
+          snapshotPart: `${item.id}:missing_path:0`,
+          pendingEntry: `${label}:missing_path`,
+          recentlyModified: false
+        };
+      }
+      let stat: fs.Stats;
+      try {
+        stat = await fs.promises.stat(diskPath);
+      } catch {
+        return {
+          snapshotPart: `${item.id}:missing_file:0`,
+          pendingEntry: `${label}:missing_file`,
+          recentlyModified: false
+        };
+      }
+      const fullOnDisk = stat.size >= minBytes;
+      const persistedBytesReady = item.downloadedBytes >= minBytes;
+      const reason = !fullOnDisk
+        ? "too_small"
+        : !persistedBytesReady
+          ? "persisted_shortfall"
+          : "ok";
+      const snapshotPart = `${item.id}:${reason}:${stat.size}`;
+      if (reason !== "ok") {
+        return {
+          snapshotPart,
+          pendingEntry: `${label}:${reason}`,
+          recentlyModified: false
+        };
+      }
+      const mtimeAgeMs = Math.max(0, pollNow - stat.mtimeMs);
+      const recentlyModified = mtimeAgeMs <= ARCHIVE_SETTLE_MIN_DELAY_MS;
+      const needsOpenCheck = forceOpenCheck
+        || mtimeAgeMs <= ARCHIVE_SETTLE_OPEN_CHECK_MAX_AGE_MS
+        || isPreferredArchiveEntryPointName(path.basename(diskPath));
+      if (needsOpenCheck) {
+        try {
+          const fd = await fs.promises.open(diskPath, "r");
+          await fd.close();
+        } catch {
+          return {
+            snapshotPart,
+            pendingEntry: `${label}:open_failed`,
+            recentlyModified
+          };
+        }
+      }
+      return {
+        snapshotPart,
+        pendingEntry: null,
+        recentlyModified
+      };
+    };
+
+    while (stableRounds < requiredStableRounds && (pollCount === 0 || nowMs() < deadlineAt)) {
+      if (signal?.aborted) {
+        return;
+      }
+
+      const pollNow = nowMs();
+      const results: Array<{ snapshotPart: string; pendingEntry: string | null; recentlyModified: boolean }> = new Array(archiveItems.length);
+      let nextIndex = 0;
+      const workerCount = Math.min(ARCHIVE_SETTLE_CONCURRENCY, archiveItems.length);
+      await Promise.all(Array.from({ length: workerCount }, async () => {
+        while (nextIndex < archiveItems.length) {
+          if (signal?.aborted) {
+            return;
+          }
+          const idx = nextIndex;
+          nextIndex += 1;
+          results[idx] = await inspectSettleItem(archiveItems[idx], pollNow, hadPendingBefore);
+        }
+      }));
       if (signal?.aborted) {
         return;
       }
 
       const snapshotParts: string[] = [];
       const pending: string[] = [];
-      for (const item of archiveItems) {
-        const state = await inspectPackageItemDiskStateAsync(pkg, item);
-        const label = item.fileName || item.id;
-        snapshotParts.push(`${item.id}:${state.reason}:${state.size}`);
-        if (state.reason !== "ok" || !state.diskPath) {
-          pending.push(`${label}:${state.reason}`);
-          continue;
+      let anyRecentlyModified = false;
+      for (const entry of results) {
+        if (!entry) continue;
+        snapshotParts.push(entry.snapshotPart);
+        if (entry.pendingEntry) {
+          pending.push(entry.pendingEntry);
         }
-        try {
-          const fd = await fs.promises.open(state.diskPath, "r");
-          await fd.close();
-        } catch {
-          pending.push(`${label}:open_failed`);
+        if (entry.recentlyModified) {
+          anyRecentlyModified = true;
         }
+      }
+
+      if (pollCount === 0 && !anyRecentlyModified && minDelayMs === 0) {
+        requiredStableRounds = 1;
       }
 
       pollCount += 1;
@@ -11013,6 +11659,7 @@ export class DownloadManager extends EventEmitter {
       if (pending.length === 0) {
         stableRounds = snapshot === lastSnapshot ? stableRounds + 1 : 1;
       } else {
+        hadPendingBefore = true;
         stableRounds = 0;
       }
       lastSnapshot = snapshot;
@@ -11021,11 +11668,15 @@ export class DownloadManager extends EventEmitter {
         break;
       }
 
+      if (pending.length === 0 && stableRounds >= 1 && nowMs() >= deadlineAt) {
+        break;
+      }
+
       await sleep(ARCHIVE_SETTLE_POLL_MS);
     }
 
     const settleMs = nowMs() - startedAt;
-    if (stableRounds >= requiredStableRounds) {
+    if (stableRounds >= requiredStableRounds || (lastPending === "" && stableRounds >= 1)) {
       if (pollCount > 1 || minDelayMs > 0) {
         logger.info(
           `Extract-Settle (${scope}) abgeschlossen: pkg=${pkg.name}, archiveItems=${archiveItems.length}, ` +
@@ -11112,6 +11763,19 @@ export class DownloadManager extends EventEmitter {
     }
     const normalizedTargetPath = path.resolve(rawTargetPath);
     const claimed = this.claimTargetPath(item.id, normalizedTargetPath);
+    item.targetPath = claimed;
+    return claimed;
+  }
+
+  private async assignItemTargetPathAsync(item: DownloadItem, targetPath: string): Promise<string> {
+    const rawTargetPath = String(targetPath || "").trim();
+    if (!rawTargetPath) {
+      this.releaseTargetPath(item.id);
+      item.targetPath = "";
+      return "";
+    }
+    const normalizedTargetPath = path.resolve(rawTargetPath);
+    const claimed = await this.claimTargetPathAsync(item.id, normalizedTargetPath);
     item.targetPath = claimed;
     return claimed;
   }
@@ -11417,6 +12081,61 @@ export class DownloadManager extends EventEmitter {
     return scan(pkg.extractDir, 0);
   }
 
+  private async hasPendingExtractedMediaAsync(pkg: PackageEntry, options?: { ignoreStatus?: boolean }): Promise<boolean> {
+    if (!this.settings.autoExtract || (!options?.ignoreStatus && pkg.status !== "completed") || !pkg.extractDir) {
+      return false;
+    }
+    if (this.isProtectedWorkspaceRoot(pkg.extractDir)) {
+      return false;
+    }
+    const mkvDir = String(this.settings.mkvLibraryDir || "").trim();
+    const shouldMoveToLibrary = Boolean(
+      this.settings.collectMkvToLibrary
+      && mkvDir
+      && pathKey(pkg.extractDir) !== pathKey(mkvDir)
+    );
+    const shouldStripAudio = Boolean(this.settings.keepGermanAudioOnly);
+    if (!shouldMoveToLibrary && !shouldStripAudio) {
+      return false;
+    }
+    const sampleTokenRe = /(^|[._\-\s])sample([._\-\s]|$)/i;
+    const scan = async (dirPath: string, depth: number): Promise<boolean> => {
+      if (depth > 4) return false;
+      let entries: fs.Dirent[];
+      try {
+        entries = await fs.promises.readdir(toWindowsLongPathIfNeeded(dirPath), { withFileTypes: true });
+      } catch {
+        return false;
+      }
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          if (isExtractionStagingDirectoryName(entry.name)) continue;
+          if (["sample", "samples"].includes(entry.name.toLowerCase())) continue;
+          if (await scan(path.join(dirPath, entry.name), depth + 1)) return true;
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        if (STALE_REMUX_TEMP_RE.test(entry.name) || sampleTokenRe.test(entry.name)) continue;
+        const ext = path.extname(entry.name).toLowerCase();
+        const canMove = shouldMoveToLibrary && SAMPLE_VIDEO_EXTENSIONS.has(ext);
+        const canStrip = shouldStripAudio && isRemuxableVideoFile(entry.name) && hasDualLangMarker(entry.name);
+        if (!canMove && !canStrip) continue;
+        const fullPath = path.join(dirPath, entry.name);
+        const stem = path.parse(entry.name).name;
+        if (isBonusContent(fullPath, pkg.extractDir, stem)) continue;
+        try {
+          const stat = await fs.promises.stat(toWindowsLongPathIfNeeded(fullPath));
+          if (stat.size <= 0) continue;
+        } catch {
+          continue;
+        }
+        return true;
+      }
+      return false;
+    };
+    return scan(pkg.extractDir, 0);
+  }
+
   private shouldRecoverDeferredPostProcessingOnStartup(pkg: PackageEntry, items: DownloadItem[]): boolean {
     if (!this.settings.autoExtract) {
       return false;
@@ -11440,6 +12159,322 @@ export class DownloadManager extends EventEmitter {
       || this.settings.completedCleanupPolicy === "immediate";
   }
 
+  private recoverStuckExtractErrorItemsSync(pkg: PackageEntry, items: DownloadItem[]): boolean {
+    if (!this.settings.autoExtract || !pkg.outputDir) {
+      return false;
+    }
+    let recovered = 0;
+    const now = nowMs();
+    for (const item of items) {
+      if (item.status !== "completed" || !isRecoverableBareExtractError(item)) {
+        continue;
+      }
+      const diskPath = resolvePackageItemDiskPath(pkg, item);
+      if (!diskPath || !fs.existsSync(diskPath)) {
+        continue;
+      }
+      item.fullStatus = "Entpacken - Ausstehend";
+      item.lastError = "";
+      item.updatedAt = now;
+      this.markItemDirty(item.id, pkg.id);
+      recovered += 1;
+    }
+    if (recovered > 0) {
+      logger.info(`Entpack-Recovery: ${recovered} gespeicherte(s) Item(s) mit vorübergehendem Entpack-Fehler zurückgesetzt: pkg=${pkg.name}`);
+      this.logPackageForPackage(pkg, "INFO", "Vorübergehende Entpack-Fehler zurückgesetzt", { recovered });
+      return true;
+    }
+    return false;
+  }
+
+  private async recoverStuckExtractErrorItemsAsync(pkg: PackageEntry, items: DownloadItem[]): Promise<boolean> {
+    if (!this.settings.autoExtract || !pkg.outputDir) {
+      return false;
+    }
+    const candidates = items.filter((item) => item.status === "completed" && isRecoverableBareExtractError(item));
+    if (candidates.length === 0) {
+      return false;
+    }
+    let recovered = 0;
+    const now = nowMs();
+    for (const item of candidates) {
+      const diskPath = resolvePackageItemDiskPath(pkg, item);
+      if (!diskPath) continue;
+      const exists = await fs.promises.access(diskPath).then(() => true, () => false);
+      if (!exists || item.status !== "completed" || !isRecoverableBareExtractError(item)) {
+        continue;
+      }
+      item.fullStatus = "Entpacken - Ausstehend";
+      item.lastError = "";
+      item.updatedAt = now;
+      this.markItemDirty(item.id, pkg.id);
+      recovered += 1;
+    }
+    if (recovered > 0) {
+      logger.info(`Entpack-Recovery: ${recovered} gespeicherte(s) Item(s) mit vorübergehendem Entpack-Fehler zurückgesetzt: pkg=${pkg.name}`);
+      this.logPackageForPackage(pkg, "INFO", "Vorübergehende Entpack-Fehler zurückgesetzt", { recovered });
+      return true;
+    }
+    return false;
+  }
+
+  private reconcilePackageStaleExtractionItemsSync(
+    pkg: PackageEntry,
+    items: DownloadItem[],
+    allowDuringActiveTask = false
+  ): boolean {
+    if (!this.settings.autoExtract || !pkg.outputDir || this.isProtectedWorkspaceRoot(pkg.outputDir)) {
+      return false;
+    }
+    const hasActiveExtraction = !allowDuringActiveTask && this.packagePostProcessTasks.has(pkg.id);
+    const result = reconcileStaleExtractionItemsSync(items, pkg.outputDir, pkg.extractDir, {
+      hasActiveExtraction,
+      now: nowMs()
+    });
+    const totalChanged = result.markedDoneIds.length + result.resetToPendingIds.length;
+    if (totalChanged === 0) {
+      return false;
+    }
+    for (const id of result.markedDoneIds) {
+      this.markItemDirty(id, pkg.id);
+    }
+    for (const id of result.resetToPendingIds) {
+      this.markItemDirty(id, pkg.id);
+    }
+    logger.info(
+      `Entpack-Status-Abgleich: pkg=${pkg.name}, als_fertig=${result.markedDoneIds.length}, ` +
+      `zurueckgesetzt=${result.resetToPendingIds.length}`
+    );
+    this.persistSoon();
+    return true;
+  }
+
+  private async reconcilePackageStaleExtractionItemsAsync(
+    pkg: PackageEntry,
+    items: DownloadItem[],
+    allowDuringActiveTask = false
+  ): Promise<boolean> {
+    if (!this.settings.autoExtract || !pkg.outputDir || this.isProtectedWorkspaceRoot(pkg.outputDir)) {
+      return false;
+    }
+    const hasActiveExtraction = !allowDuringActiveTask && this.packagePostProcessTasks.has(pkg.id);
+    const result = await reconcileStaleExtractionItemsAsync(items, pkg.outputDir, pkg.extractDir, {
+      hasActiveExtraction,
+      now: nowMs()
+    });
+    const totalChanged = result.markedDoneIds.length + result.resetToPendingIds.length;
+    if (totalChanged === 0) {
+      return false;
+    }
+    for (const id of result.markedDoneIds) {
+      this.markItemDirty(id, pkg.id);
+    }
+    for (const id of result.resetToPendingIds) {
+      this.markItemDirty(id, pkg.id);
+    }
+    logger.info(
+      `Entpack-Status-Abgleich: pkg=${pkg.name}, als_fertig=${result.markedDoneIds.length}, ` +
+      `zurueckgesetzt=${result.resetToPendingIds.length}`
+    );
+    this.persistSoon();
+    return true;
+  }
+
+  private hasPendingNestedArchivesSync(pkg: PackageEntry): boolean {
+    if (!this.settings.autoExtract || !pkg.extractDir || this.isProtectedWorkspaceRoot(pkg.extractDir)) {
+      return false;
+    }
+    const scan = (dirPath: string, depth: number): boolean => {
+      if (depth > 4) return false;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(toWindowsLongPathIfNeeded(dirPath), { withFileTypes: true });
+      } catch {
+        return false;
+      }
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          if (isExtractionStagingDirectoryName(entry.name)) continue;
+          if (["sample", "samples"].includes(entry.name.toLowerCase())) continue;
+          if (scan(path.join(dirPath, entry.name), depth + 1)) return true;
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        const fullPath = path.join(dirPath, entry.name);
+        if (!isArchiveLikePath(fullPath) || isAuxiliaryArchivePath(fullPath, pkg.extractDir)) {
+          continue;
+        }
+        if (/\.part0*1\.rar$/i.test(entry.name)
+          || (/\.rar$/i.test(entry.name) && !/\.part\d+\.rar$/i.test(entry.name))
+          || /\.(?:zip|7z)(?:\.001)?$/i.test(entry.name)
+          || /\.001$/i.test(entry.name)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    return scan(pkg.extractDir, 0);
+  }
+
+  private async hasPendingNestedArchivesAsync(pkg: PackageEntry): Promise<boolean> {
+    if (!this.settings.autoExtract || !pkg.extractDir || this.isProtectedWorkspaceRoot(pkg.extractDir)) {
+      return false;
+    }
+    const scan = async (dirPath: string, depth: number): Promise<boolean> => {
+      if (depth > 4) return false;
+      let entries: fs.Dirent[];
+      try {
+        entries = await fs.promises.readdir(toWindowsLongPathIfNeeded(dirPath), { withFileTypes: true });
+      } catch {
+        return false;
+      }
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          if (isExtractionStagingDirectoryName(entry.name)) continue;
+          if (["sample", "samples"].includes(entry.name.toLowerCase())) continue;
+          if (await scan(path.join(dirPath, entry.name), depth + 1)) return true;
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        const fullPath = path.join(dirPath, entry.name);
+        if (!isArchiveLikePath(fullPath) || isAuxiliaryArchivePath(fullPath, pkg.extractDir)) {
+          continue;
+        }
+        if (/\.part0*1\.rar$/i.test(entry.name)
+          || (/\.rar$/i.test(entry.name) && !/\.part\d+\.rar$/i.test(entry.name))
+          || /\.(?:zip|7z)(?:\.001)?$/i.test(entry.name)
+          || /\.001$/i.test(entry.name)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    return scan(pkg.extractDir, 0);
+  }
+
+  private async recoverPostProcessingOnStartupAsync(): Promise<void> {
+    const packageIds = [...this.session.packageOrder];
+    if (packageIds.length === 0) {
+      return;
+    }
+
+    let changed = false;
+    for (const packageId of packageIds) {
+      const pkg = this.session.packages[packageId];
+      if (!pkg || pkg.cancelled || !pkg.enabled) {
+        continue;
+      }
+
+      const items = pkg.itemIds.map((id) => this.session.items[id]).filter(Boolean) as DownloadItem[];
+      if (items.length === 0) {
+        continue;
+      }
+
+      const success = items.filter((item) => item.status === "completed").length;
+      const failed = items.filter((item) => item.status === "failed").length;
+      const cancelled = items.filter((item) => item.status === "cancelled").length;
+      if (this.settings.autoExtract && failed === 0 && success > 0) {
+        if (await this.recoverStuckExtractErrorItemsAsync(pkg, items)) {
+          changed = true;
+        }
+        if (await this.reconcilePackageStaleExtractionItemsAsync(pkg, items)) {
+          changed = true;
+        }
+      }
+      if (this.session.packages[packageId] !== pkg) {
+        continue;
+      }
+      const allDone = this.areAllPackageItemRefsFinished(pkg);
+      const hasPendingMedia = allDone && pkg.status === "completed" && await this.hasPendingExtractedMediaAsync(pkg);
+      const hasPendingNested = this.settings.autoExtract && failed === 0 && success > 0 && await this.hasPendingNestedArchivesAsync(pkg);
+      if (allDone && (pkg.terminalAt || 0) > 0 && (pkg.postProcessCompletedAt || 0) > 0
+        && (pkg.status === "completed" || pkg.status === "failed")
+        && !hasPendingMedia
+        && !hasPendingNested
+        && !items.some((item) => item.status === "completed" && shouldAutoRetryExtraction(item.fullStatus))) {
+        continue;
+      }
+
+      if (!allDone && this.settings.autoExtract && this.settings.hybridExtract && success > 0 && failed === 0) {
+        const needsExtraction = items.some((item) => item.status === "completed" && shouldAutoRetryExtraction(item.fullStatus));
+        if (needsExtraction || hasPendingNested) {
+          pkg.status = "queued";
+          pkg.updatedAt = nowMs();
+          for (const item of items) {
+            if (item.status === "completed" && shouldAutoRetryExtraction(item.fullStatus)) {
+              if (!shouldPreserveExtractionResumeLabel(item.fullStatus)) {
+                item.fullStatus = "Entpacken - Ausstehend";
+              }
+              item.updatedAt = nowMs();
+            }
+          }
+          changed = true;
+        }
+      }
+
+      if (!allDone) {
+        continue;
+      }
+
+      if (this.settings.autoExtract && failed === 0 && success > 0) {
+        const needsExtraction = items.some((item) => item.status === "completed" && shouldAutoRetryExtraction(item.fullStatus));
+        if (needsExtraction) {
+          pkg.status = "queued";
+          pkg.updatedAt = nowMs();
+          for (const item of items) {
+            if (item.status === "completed" && shouldAutoRetryExtraction(item.fullStatus)) {
+              if (!shouldPreserveExtractionResumeLabel(item.fullStatus)) {
+                item.fullStatus = "Entpacken - Ausstehend";
+              }
+              item.updatedAt = nowMs();
+            }
+          }
+          changed = true;
+          void this.runPackagePostProcessing(packageId).catch((err) => logger.warn(`runPackagePostProcessing Fehler (recoverPostProcessingAsync): ${compactErrorText(err)}`));
+        } else {
+          const targetStatus = items.some((item) => item.status === "completed" && isExtractErrorLabel(item.fullStatus || ""))
+            ? "failed"
+            : "completed";
+          if (pkg.status !== targetStatus) {
+            pkg.status = targetStatus;
+            pkg.updatedAt = nowMs();
+            changed = true;
+          }
+        }
+        if (!needsExtraction && this.shouldRecoverDeferredPostProcessingOnStartup(pkg, items)) {
+          logger.info(`Deferred Post-Processing via Startup ausgelöst: pkg=${pkg.name}`);
+          void this.runDeferredPostExtraction(packageId, pkg, success, failed, true, 0).catch((err) =>
+            logger.warn(`runDeferredPostExtraction Fehler (recoverPostProcessingAsync): ${compactErrorText(err)}`)
+          );
+        }
+        continue;
+      }
+
+      const hasExtractError = items.some((item) => item.status === "completed" && isExtractErrorLabel(item.fullStatus || ""));
+      const targetStatus = (failed > 0 || hasExtractError)
+        ? "failed"
+        : cancelled > 0
+          ? (success > 0 ? "completed" : "cancelled")
+          : "completed";
+      if (pkg.status !== targetStatus) {
+        pkg.status = targetStatus;
+        pkg.updatedAt = nowMs();
+        changed = true;
+      }
+      if (this.shouldRecoverDeferredPostProcessingOnStartup(pkg, items)) {
+        logger.info(`Deferred Post-Processing via Startup ausgelöst: pkg=${pkg.name}`);
+        void this.runDeferredPostExtraction(packageId, pkg, success, failed, true, 0).catch((err) =>
+          logger.warn(`runDeferredPostExtraction Fehler (recoverPostProcessingAsync): ${compactErrorText(err)}`)
+        );
+      }
+    }
+
+    if (changed) {
+      this.persistSoon();
+      this.emitState();
+    }
+  }
+
   private recoverPostProcessingOnStartup(): void {
     const packageIds = [...this.session.packageOrder];
     if (packageIds.length === 0) {
@@ -11461,11 +12496,21 @@ export class DownloadManager extends EventEmitter {
       const success = items.filter((item) => item.status === "completed").length;
       const failed = items.filter((item) => item.status === "failed").length;
       const cancelled = items.filter((item) => item.status === "cancelled").length;
+      if (this.settings.autoExtract && failed === 0 && success > 0) {
+        if (this.recoverStuckExtractErrorItemsSync(pkg, items)) {
+          changed = true;
+        }
+        if (this.reconcilePackageStaleExtractionItemsSync(pkg, items)) {
+          changed = true;
+        }
+      }
       const allDone = this.areAllPackageItemRefsFinished(pkg);
       const hasPendingMedia = allDone && pkg.status === "completed" && this.hasPendingExtractedMediaSync(pkg);
+      const hasPendingNested = this.settings.autoExtract && failed === 0 && success > 0 && this.hasPendingNestedArchivesSync(pkg);
       if (allDone && (pkg.terminalAt || 0) > 0 && (pkg.postProcessCompletedAt || 0) > 0
         && (pkg.status === "completed" || pkg.status === "failed")
         && !hasPendingMedia
+        && !hasPendingNested
         && !items.some((item) => item.status === "completed" && shouldAutoRetryExtraction(item.fullStatus))) {
         continue;
       }
@@ -11479,7 +12524,7 @@ export class DownloadManager extends EventEmitter {
 
       if (!allDone && this.settings.autoExtract && this.settings.hybridExtract && success > 0 && failed === 0) {
         const needsExtraction = items.some((item) => item.status === "completed" && shouldAutoRetryExtraction(item.fullStatus));
-        if (needsExtraction) {
+        if (needsExtraction || hasPendingNested) {
           pkg.status = "queued";
           pkg.updatedAt = nowMs();
           for (const item of items) {
@@ -11742,12 +12787,583 @@ export class DownloadManager extends EventEmitter {
     return released;
   }
 
+  private getVolumeKeyForPath(targetPath?: string): string {
+    const raw = String(targetPath || "").trim();
+    if (!raw) {
+      return "";
+    }
+    try {
+      return path.parse(path.resolve(raw)).root.toLowerCase();
+    } catch {
+      return "";
+    }
+  }
+
+  private getArchiveSetStemKey(fileName: string): string {
+    const base = path.basename(String(fileName || "").trim());
+    if (!base) {
+      return "";
+    }
+    const partRar = base.match(/^(.*)\.part\d+\.rar$/i);
+    if (partRar) {
+      return `part-rar:${canonicalizeArchiveStem(partRar[1]) || partRar[1].toLowerCase()}`;
+    }
+    const oldRar = base.match(/^(.*)\.r(?:\d{2,3}|ar)$/i);
+    if (oldRar) {
+      return `old-rar:${canonicalizeArchiveStem(oldRar[1]) || oldRar[1].toLowerCase()}`;
+    }
+    const zipMatch = base.match(/^(.*)\.z(?:\d{2,3}|ip)$/i);
+    if (zipMatch) {
+      return `zip:${canonicalizeArchiveStem(zipMatch[1]) || zipMatch[1].toLowerCase()}`;
+    }
+    const splitArc = base.match(/^(.*)\.(?:zip|7z)\.\d{3}$/i);
+    if (splitArc) {
+      return `split-arc:${canonicalizeArchiveStem(splitArc[1]) || splitArc[1].toLowerCase()}`;
+    }
+    const splitNum = base.match(/^(.*)\.\d{3}$/i);
+    if (splitNum) {
+      return `split-num:${canonicalizeArchiveStem(splitNum[1]) || splitNum[1].toLowerCase()}`;
+    }
+    const singleArc = base.match(/^(.*)\.(?:7z|tar|gz|bz2|xz|tgz|tbz2|txz)$/i);
+    if (singleArc) {
+      return `single:${canonicalizeArchiveStem(singleArc[1]) || singleArc[1].toLowerCase()}`;
+    }
+    return "";
+  }
+
+  private estimatePackageReadyOuterArchiveFloorBytesSync(pkg: PackageEntry): number {
+    if (!this.settings.autoExtract || !pkg || pkg.cancelled || !pkg.enabled || !pkg.outputDir) {
+      return 0;
+    }
+    const items = pkg.itemIds.map((id) => this.session.items[id]).filter(Boolean) as DownloadItem[];
+    if (items.length === 0) {
+      return 0;
+    }
+    if (items.some((item) => item.status === "failed")) {
+      return 0;
+    }
+    const allDone = this.areAllPackageItemRefsFinished(pkg);
+    if (!allDone && !this.settings.hybridExtract) {
+      return 0;
+    }
+
+    const KNOWN_EXT_RE = /\.(?:rar|r\d{2,3}|zip|z\d{2,3}|7z|\d{3}|rev|sfv|nfo|txt|mkv|mp4|avi|mov|wmv|m4v|ts|iso|srt|sub|idx)$/i;
+    const hasUnresolvedPendingItem = !allDone && items.some((item) => {
+      if (item.status === "completed") return false;
+      const candidateName = path.basename(item.targetPath || item.fileName || "");
+      return !candidateName || looksLikeOpaqueFilename(candidateName) || !KNOWN_EXT_RE.test(candidateName);
+    });
+
+    const sets = new Map<string, {
+      hasPending: boolean;
+      hasError: boolean;
+      hasUnextracted: boolean;
+      completedCount: number;
+      completedBytes: number;
+      isNumberedMultipart: boolean;
+      diskPaths: string[];
+    }>();
+
+    for (const item of items) {
+      const candidateName = path.basename(item.targetPath || item.fileName || "");
+      const stemKey = this.getArchiveSetStemKey(candidateName);
+      if (!stemKey) {
+        continue;
+      }
+      let entry = sets.get(stemKey);
+      if (!entry) {
+        entry = {
+          hasPending: false,
+          hasError: false,
+          hasUnextracted: false,
+          completedCount: 0,
+          completedBytes: 0,
+          isNumberedMultipart: false,
+          diskPaths: []
+        };
+        sets.set(stemKey, entry);
+      }
+      if (/\.part\d+\.rar$/i.test(candidateName) || /\.(?:zip|7z)?\.\d{3}$/i.test(candidateName)) {
+        entry.isNumberedMultipart = true;
+      }
+      if (item.status !== "completed") {
+        entry.hasPending = true;
+        continue;
+      }
+      entry.completedCount += 1;
+      const itemBytes = Math.max(0, Number(item.downloadedBytes) || Number(item.totalBytes) || 0);
+      entry.completedBytes += itemBytes;
+      if (isExtractErrorLabel(item.fullStatus)) {
+        entry.hasError = true;
+      }
+      if (!isExtractedLabel(item.fullStatus)) {
+        entry.hasUnextracted = true;
+      }
+      const diskPath = item.targetPath || (item.fileName ? path.join(pkg.outputDir, item.fileName) : "");
+      if (diskPath) {
+        entry.diskPaths.push(diskPath);
+      }
+    }
+
+    const triedPaths = this.hybridExtractedPaths.get(pkg.id);
+    const failedPaths = this.hybridFailedArchives.get(pkg.id);
+    let minRequiredBytes = Number.POSITIVE_INFINITY;
+
+    for (const entry of sets.values()) {
+      if (entry.completedCount === 0 || entry.hasPending || entry.hasError || !entry.hasUnextracted || entry.completedBytes <= 0) {
+        continue;
+      }
+      if (!allDone && entry.isNumberedMultipart && (entry.completedCount < 2 || hasUnresolvedPendingItem)) {
+        continue;
+      }
+      if (triedPaths && entry.diskPaths.some((p) => triedPaths.has(pathKey(p)))) {
+        continue;
+      }
+      if (failedPaths && entry.diskPaths.some((p) => {
+        const prev = failedPaths.get(pathKey(p));
+        return Boolean(prev && !isDiskSpaceExtractError(prev.lastError));
+      })) {
+        continue;
+      }
+      const hasExistingFile = entry.diskPaths.length > 0 && entry.diskPaths.some((p) => {
+        try {
+          return fs.existsSync(toWindowsLongPathIfNeeded(p));
+        } catch {
+          return false;
+        }
+      });
+      if (!hasExistingFile) {
+        continue;
+      }
+      const requiredBytes = computeOuterExtractRequiredBytes(entry.completedBytes);
+      if (requiredBytes > 0 && requiredBytes < minRequiredBytes) {
+        minRequiredBytes = requiredBytes;
+      }
+    }
+
+    return Number.isFinite(minRequiredBytes) ? minRequiredBytes : 0;
+  }
+
+  private readyOuterFloorCache = new Map<string, { value: number; expiresAt: number }>();
+  private readyOuterFloorInFlight = new Map<string, Promise<number>>();
+  private diskWaitingNestedChecksInFlight = new Set<string>();
+
+  private invalidateReadyOuterFloorCache(): void {
+    this.readyOuterFloorCache.clear();
+  }
+
+  private async estimatePackageReadyOuterArchiveFloorBytesAsync(pkg: PackageEntry): Promise<number> {
+    if (!this.settings.autoExtract || !pkg || pkg.cancelled || !pkg.enabled || !pkg.outputDir) {
+      return 0;
+    }
+    const items = pkg.itemIds.map((id) => this.session.items[id]).filter(Boolean) as DownloadItem[];
+    if (items.length === 0) {
+      return 0;
+    }
+    if (items.some((item) => item.status === "failed")) {
+      return 0;
+    }
+    const allDone = this.areAllPackageItemRefsFinished(pkg);
+    if (!allDone && !this.settings.hybridExtract) {
+      return 0;
+    }
+
+    const KNOWN_EXT_RE = /\.(?:rar|r\d{2,3}|zip|z\d{2,3}|7z|\d{3}|rev|sfv|nfo|txt|mkv|mp4|avi|mov|wmv|m4v|ts|iso|srt|sub|idx)$/i;
+    const hasUnresolvedPendingItem = !allDone && items.some((item) => {
+      if (item.status === "completed") return false;
+      const candidateName = path.basename(item.targetPath || item.fileName || "");
+      return !candidateName || looksLikeOpaqueFilename(candidateName) || !KNOWN_EXT_RE.test(candidateName);
+    });
+
+    const sets = new Map<string, {
+      hasPending: boolean;
+      hasError: boolean;
+      hasUnextracted: boolean;
+      completedCount: number;
+      completedBytes: number;
+      isNumberedMultipart: boolean;
+      diskPaths: string[];
+    }>();
+
+    for (const item of items) {
+      const candidateName = path.basename(item.targetPath || item.fileName || "");
+      const stemKey = this.getArchiveSetStemKey(candidateName);
+      if (!stemKey) {
+        continue;
+      }
+      let entry = sets.get(stemKey);
+      if (!entry) {
+        entry = {
+          hasPending: false,
+          hasError: false,
+          hasUnextracted: false,
+          completedCount: 0,
+          completedBytes: 0,
+          isNumberedMultipart: false,
+          diskPaths: []
+        };
+        sets.set(stemKey, entry);
+      }
+      if (/\.part\d+\.rar$/i.test(candidateName) || /\.(?:zip|7z)?\.\d{3}$/i.test(candidateName)) {
+        entry.isNumberedMultipart = true;
+      }
+      if (item.status !== "completed") {
+        entry.hasPending = true;
+        continue;
+      }
+      entry.completedCount += 1;
+      const itemBytes = Math.max(0, Number(item.downloadedBytes) || Number(item.totalBytes) || 0);
+      entry.completedBytes += itemBytes;
+      if (isExtractErrorLabel(item.fullStatus)) {
+        entry.hasError = true;
+      }
+      if (!isExtractedLabel(item.fullStatus)) {
+        entry.hasUnextracted = true;
+      }
+      const diskPath = item.targetPath || (item.fileName ? path.join(pkg.outputDir, item.fileName) : "");
+      if (diskPath) {
+        entry.diskPaths.push(diskPath);
+      }
+    }
+
+    const triedPaths = this.hybridExtractedPaths.get(pkg.id);
+    const failedPaths = this.hybridFailedArchives.get(pkg.id);
+    const eligibleEntries = [...sets.values()].filter((entry) => {
+      if (entry.completedCount === 0 || entry.hasPending || entry.hasError || !entry.hasUnextracted || entry.completedBytes <= 0) {
+        return false;
+      }
+      if (!allDone && entry.isNumberedMultipart && (entry.completedCount < 2 || hasUnresolvedPendingItem)) {
+        return false;
+      }
+      if (triedPaths && entry.diskPaths.some((p) => triedPaths.has(pathKey(p)))) {
+        return false;
+      }
+      if (failedPaths && entry.diskPaths.some((p) => {
+        const prev = failedPaths.get(pathKey(p));
+        return Boolean(prev && !isDiskSpaceExtractError(prev.lastError));
+      })) {
+        return false;
+      }
+      return entry.diskPaths.length > 0;
+    });
+    if (eligibleEntries.length === 0) {
+      return 0;
+    }
+
+    const outputDirKey = pathKey(pkg.outputDir);
+    let outputDirFiles: Set<string> | null = null;
+    try {
+      const names = await fs.promises.readdir(toWindowsLongPathIfNeeded(pkg.outputDir));
+      outputDirFiles = new Set(names.map((name) => process.platform === "win32" ? name.toLowerCase() : name));
+    } catch {
+      outputDirFiles = new Set();
+    }
+
+    let minRequiredBytes = Number.POSITIVE_INFINITY;
+    for (const entry of eligibleEntries) {
+      let hasExistingFile = false;
+      for (const p of entry.diskPaths) {
+        if (outputDirFiles && pathKey(path.dirname(p)) === outputDirKey) {
+          const base = path.basename(p);
+          if (outputDirFiles.has(process.platform === "win32" ? base.toLowerCase() : base)) {
+            hasExistingFile = true;
+            break;
+          }
+        } else {
+          const exists = await fs.promises.access(toWindowsLongPathIfNeeded(p)).then(() => true, () => false);
+          if (exists) {
+            hasExistingFile = true;
+            break;
+          }
+        }
+      }
+      if (!hasExistingFile) {
+        continue;
+      }
+      const requiredBytes = computeOuterExtractRequiredBytes(entry.completedBytes);
+      if (requiredBytes > 0 && requiredBytes < minRequiredBytes) {
+        minRequiredBytes = requiredBytes;
+      }
+    }
+
+    return Number.isFinite(minRequiredBytes) ? minRequiredBytes : 0;
+  }
+
+  private estimateReadyOuterArchiveFloorBytesSync(targetVolumeKey?: string): number {
+    if (!this.settings.autoExtract) {
+      return 0;
+    }
+    const cacheKey = targetVolumeKey || "*";
+    const now = nowMs();
+    const cached = this.readyOuterFloorCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.value;
+    }
+    let maxNeeded = 0;
+    for (const packageId of this.session.packageOrder) {
+      const pkg = this.session.packages[packageId];
+      if (!pkg || pkg.cancelled || !pkg.enabled) {
+        continue;
+      }
+      if (targetVolumeKey) {
+        const extractVol = this.getVolumeKeyForPath(pkg.extractDir || pkg.outputDir);
+        if (extractVol && extractVol !== targetVolumeKey) {
+          continue;
+        }
+      }
+      const needed = this.estimatePackageReadyOuterArchiveFloorBytesSync(pkg);
+      if (needed > maxNeeded) {
+        maxNeeded = needed;
+      }
+    }
+    this.readyOuterFloorCache.set(cacheKey, { value: maxNeeded, expiresAt: now + 5000 });
+    return maxNeeded;
+  }
+
+  private estimateReadyOuterArchiveFloorBytesAsync(targetVolumeKey?: string): Promise<number> {
+    if (!this.settings.autoExtract) {
+      return Promise.resolve(0);
+    }
+    const cacheKey = targetVolumeKey || "*";
+    const now = nowMs();
+    const cached = this.readyOuterFloorCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return Promise.resolve(cached.value);
+    }
+    const existing = this.readyOuterFloorInFlight.get(cacheKey);
+    if (existing) {
+      return existing;
+    }
+    const task = (async () => {
+      let maxNeeded = 0;
+      for (const packageId of [...this.session.packageOrder]) {
+        const pkg = this.session.packages[packageId];
+        if (!pkg || pkg.cancelled || !pkg.enabled) {
+          continue;
+        }
+        if (targetVolumeKey) {
+          const extractVol = this.getVolumeKeyForPath(pkg.extractDir || pkg.outputDir);
+          if (extractVol && extractVol !== targetVolumeKey) {
+            continue;
+          }
+        }
+        const needed = await this.estimatePackageReadyOuterArchiveFloorBytesAsync(pkg);
+        if (needed > maxNeeded) {
+          maxNeeded = needed;
+        }
+      }
+      this.readyOuterFloorCache.set(cacheKey, { value: maxNeeded, expiresAt: nowMs() + 5000 });
+      return maxNeeded;
+    })().finally(() => {
+      if (this.readyOuterFloorInFlight.get(cacheKey) === task) {
+        this.readyOuterFloorInFlight.delete(cacheKey);
+      }
+    });
+    this.readyOuterFloorInFlight.set(cacheKey, task);
+    return task;
+  }
+
+  private refreshExtractionDiskFloorForPackage(packageId: string, pkg: PackageEntry): number {
+    this.invalidateReadyOuterFloorCache();
+    const remaining = this.estimatePackageReadyOuterArchiveFloorBytesSync(pkg);
+    if (remaining > 0) {
+      this.extractionDiskNeededBytesByPackage.set(packageId, remaining);
+      return remaining;
+    }
+    this.extractionDiskNeededBytesByPackage.delete(packageId);
+    return 0;
+  }
+
+  private async refreshExtractionDiskFloorForPackageAsync(packageId: string, pkg: PackageEntry): Promise<number> {
+    this.invalidateReadyOuterFloorCache();
+    const remaining = await this.estimatePackageReadyOuterArchiveFloorBytesAsync(pkg);
+    if (remaining > 0) {
+      this.extractionDiskNeededBytesByPackage.set(packageId, remaining);
+      return remaining;
+    }
+    this.extractionDiskNeededBytesByPackage.delete(packageId);
+    return 0;
+  }
+
+  private estimateDownloadReservationBytes(pkg: PackageEntry, item: DownloadItem): number {
+    if (item.totalBytes != null && item.totalBytes > 0) {
+      return Math.max(1, Math.floor(item.totalBytes) - Math.max(0, Math.floor(item.downloadedBytes || 0)));
+    }
+    const knownSizes: number[] = [];
+    for (const itemId of pkg.itemIds) {
+      const sibling = this.session.items[itemId];
+      if (!sibling) continue;
+      const size = Math.max(Number(sibling.totalBytes) || 0, Number(sibling.downloadedBytes) || 0);
+      if (size > 0) {
+        knownSizes.push(size);
+      }
+    }
+    if (knownSizes.length > 0) {
+      knownSizes.sort((a, b) => a - b);
+      const median = knownSizes[Math.floor(knownSizes.length / 2)];
+      return Math.max(1, Math.floor(median) - Math.max(0, Math.floor(item.downloadedBytes || 0)));
+    }
+    return 1;
+  }
+
+  private collectExplicitExtractionDiskFloorBytes(targetVolumeKey: string): number {
+    let maxNeeded = 0;
+    for (const [packageId, neededBytes] of [...this.extractionDiskNeededBytesByPackage.entries()]) {
+      const pkg = this.session.packages[packageId];
+      if (!pkg || pkg.cancelled || !pkg.enabled) {
+        this.extractionDiskNeededBytesByPackage.delete(packageId);
+        this.invalidateReadyOuterFloorCache();
+        continue;
+      }
+      if (targetVolumeKey) {
+        const extractVol = this.getVolumeKeyForPath(pkg.extractDir || pkg.outputDir);
+        if (extractVol && extractVol !== targetVolumeKey) {
+          continue;
+        }
+      }
+      if (neededBytes > maxNeeded) {
+        maxNeeded = neededBytes;
+      }
+    }
+    return maxNeeded;
+  }
+
+  private getExtractionDiskFloorBytes(targetPath?: string): number {
+    const targetVolumeKey = this.getVolumeKeyForPath(targetPath || this.settings.outputDir);
+    const maxNeeded = this.collectExplicitExtractionDiskFloorBytes(targetVolumeKey);
+    const syncNeeded = this.estimateReadyOuterArchiveFloorBytesSync(targetVolumeKey || undefined);
+    return Math.max(maxNeeded, syncNeeded);
+  }
+
+  private async getExtractionDiskFloorBytesAsync(targetPath?: string): Promise<number> {
+    const targetVolumeKey = this.getVolumeKeyForPath(targetPath || this.settings.outputDir);
+    const maxNeeded = this.collectExplicitExtractionDiskFloorBytes(targetVolumeKey);
+    const asyncNeeded = await this.estimateReadyOuterArchiveFloorBytesAsync(targetVolumeKey || undefined);
+    return Math.max(maxNeeded, asyncNeeded);
+  }
+
+  private getEffectiveDownloadDiskHeadroomBytes(targetPath?: string): number {
+    const configured = Math.max(0, Number(this.settings.downloadDiskReserveGb) || 0) * 1024 * 1024 * 1024;
+    const extractionFloor = this.getExtractionDiskFloorBytes(targetPath);
+    if (extractionFloor <= 0) {
+      return configured;
+    }
+    return configured + extractionFloor;
+  }
+
+  private async getEffectiveDownloadDiskHeadroomBytesAsync(targetPath?: string): Promise<number> {
+    const configured = Math.max(0, Number(this.settings.downloadDiskReserveGb) || 0) * 1024 * 1024 * 1024;
+    const extractionFloor = await this.getExtractionDiskFloorBytesAsync(targetPath);
+    if (extractionFloor <= 0) {
+      return configured;
+    }
+    return configured + extractionFloor;
+  }
+
+  private async hasPendingMkvOrNestedWorkAsync(): Promise<boolean> {
+    if (this.packagePostProcessTasks.size > 0
+      || this.packageDiskRetryAfterByPackage.size > 0
+      || this.extractionDiskNeededBytesByPackage.size > 0) {
+      return true;
+    }
+    const mkvDir = String(this.settings.mkvLibraryDir || "").trim();
+    if (this.settings.collectMkvToLibrary && mkvDir) {
+      try {
+        const entries = await fs.promises.readdir(toWindowsLongPathIfNeeded(mkvDir), { withFileTypes: true });
+        if (entries.some((entry) => entry.isFile() && SAMPLE_VIDEO_EXTENSIONS.has(path.extname(entry.name).toLowerCase()))) {
+          return true;
+        }
+      } catch {
+      }
+    }
+    return false;
+  }
+
+  private noteExtractionNeedsDiskSpace(packageId: string, pkg: PackageEntry, requiredBytes: number, errorText?: string): void {
+    const now = nowMs();
+    const parsedBytes = parseRequiredDiskBytesFromExtractError(errorText || "");
+    const configuredReserveBytes = Math.max(0, Number(this.settings.downloadDiskReserveGb) || 0) * 1024 * 1024 * 1024;
+    const fallbackBytes = Math.max(configuredReserveBytes + 15 * 1024 * 1024 * 1024, LOW_DISK_EXTRACTION_GUARD_FLOOR_BYTES);
+    const neededBytes = Math.max(requiredBytes || 0, parsedBytes || 0) || fallbackBytes;
+    this.extractionDiskNeededBytesByPackage.set(packageId, neededBytes);
+    this.packageDiskRetryAfterByPackage.set(packageId, now + HYBRID_DISK_RETRY_DELAY_MS);
+    this.downloadDiskBlockedUntil = Math.max(this.downloadDiskBlockedUntil, now + 10_000);
+    if (this.downloadDiskHoldSince === 0) {
+      this.downloadDiskHoldSince = now;
+    }
+    if (now - this.lastDownloadDiskHoldLogAt >= 60_000) {
+      this.lastDownloadDiskHoldLogAt = now;
+      this.downloadDiskHoldLogged = true;
+      logger.warn(`Download-Pause wegen Entpack-Speicherbedarf: pkg=${pkg.name}, benötigt=${(neededBytes / 1024 ** 3).toFixed(1)} GB, neue Downloads warten bis Speicher frei ist`);
+    }
+  }
+
+  private async computeMinOuterArchiveRequiredBytes(readyArchives: Set<string>, dirFiles?: string[]): Promise<number> {
+    let minBytes = Number.POSITIVE_INFINITY;
+    for (const archiveKey of readyArchives) {
+      const targets = collectArchiveCleanupTargets(archiveKey, dirFiles);
+      const uniqueTargets = targets.length > 0 ? targets : [archiveKey];
+      const sizes = await Promise.all(uniqueTargets.map(async (filePath) => {
+        try {
+          return (await fs.promises.stat(filePath)).size;
+        } catch {
+          return 0;
+        }
+      }));
+      const total = sizes.reduce((sum, size) => sum + Math.max(0, size), 0);
+      if (total > 0 && total < minBytes) {
+        minBytes = total;
+      }
+    }
+    if (!Number.isFinite(minBytes) || minBytes <= 0) {
+      return 0;
+    }
+    return computeOuterExtractRequiredBytes(minBytes);
+  }
+
+  private async syncCleanupExtractedOuterArchive(
+    packageId: string,
+    pkg: PackageEntry,
+    archivePath: string,
+    signal?: AbortSignal
+  ): Promise<number> {
+    if (this.settings.cleanupMode !== "delete") {
+      return 0;
+    }
+    const shouldAbortCleanup = (): boolean => Boolean(signal?.aborted || this.session.packages[packageId] !== pkg);
+    if (shouldAbortCleanup() || !pkg.outputDir || !pkg.extractDir) {
+      return 0;
+    }
+    if (pathKey(pkg.outputDir) === pathKey(pkg.extractDir)) {
+      return 0;
+    }
+    const dirFiles = await fs.promises.readdir(pkg.outputDir, { withFileTypes: true })
+      .then((entries) => entries.filter((entry) => entry.isFile()).map((entry) => entry.name))
+      .catch(() => undefined as string[] | undefined);
+    const targets = collectArchiveCleanupTargets(archivePath, dirFiles);
+    const removed = await this.cleanupArchiveTargetFiles(targets, pkg.outputDir, "delete", shouldAbortCleanup);
+    if (removed > 0) {
+      logger.info(`Outer-Archive synchron entfernt: pkg=${pkg.name}, archive=${path.basename(archivePath)}, entfernt=${removed}`);
+      this.logPackageForPackage(pkg, "INFO", "Outer-Archive synchron nach Entpacken entfernt", {
+        archive: path.basename(archivePath),
+        removed
+      });
+      await this.refreshExtractionDiskFloorForPackageAsync(packageId, pkg);
+      const remainingGlobalFloor = await this.getExtractionDiskFloorBytesAsync(pkg.outputDir || this.settings.outputDir);
+      this.retryDiskWaitingPackages(nowMs(), true, { releaseDownloadBlock: remainingGlobalFloor === 0 });
+      this.lastDiskReserveProbeAt = 0;
+      this.probeDownloadDiskHeadroom(nowMs());
+      this.persistSoon();
+    }
+    return removed;
+  }
+
   private probeDownloadDiskHeadroom(now = nowMs()): void {
     const reserveGb = Math.max(0, Number(this.settings.downloadDiskReserveGb) || 0);
     if (reserveGb === 0) {
       this.lastDiskReserveTight = false;
     }
-    if (!this.settings.outputDir || (reserveGb === 0 && now >= this.downloadDiskTightUntil)) {
+    if (!this.settings.outputDir) {
       this.lastDiskReserveTight = false;
       return;
     }
@@ -11758,18 +13374,58 @@ export class DownloadManager extends EventEmitter {
     this.diskReserveProbeInFlight = true;
     const reserveBytes = reserveGb * 1024 * 1024 * 1024;
     const tightThresholdBytes = reserveBytes + 25 * 1024 * 1024 * 1024;
-    const resumeThresholdBytes = reserveBytes + 2 * 1024 * 1024 * 1024;
     const tightUntilAtProbe = this.downloadDiskTightUntil;
-    const volumeKey = path.parse(path.resolve(this.settings.outputDir)).root.toLowerCase();
-    void fs.promises.statfs(this.settings.outputDir)
-      .then((info) => {
+    const blockedUntilAtProbe = this.downloadDiskBlockedUntil;
+    const outputDir = this.settings.outputDir;
+    const volumeKey = path.parse(path.resolve(outputDir)).root.toLowerCase();
+    void (async () => {
+      try {
+        const extractionFloorBytes = await this.getExtractionDiskFloorBytesAsync(outputDir);
+        const hasPendingExtractionWork = extractionFloorBytes > 0
+          || this.packagePostProcessTasks.size > 0
+          || this.packageDiskRetryAfterByPackage.size > 0;
+        if (reserveGb === 0 && now >= tightUntilAtProbe && !hasPendingExtractionWork) {
+          this.lastDiskReserveTight = false;
+          return;
+        }
+        const info = await fs.promises.statfs(outputDir);
         const freeBytes = Number(info.bavail) * Number(info.bsize);
         if (!Number.isFinite(freeBytes)) {
           return;
         }
-        this.lastDiskReserveTight = reserveGb > 0 && freeBytes <= tightThresholdBytes;
+        const totalBytes = Number(info.blocks) * Number(info.bsize);
+        const currentExtractionFloor = await this.getExtractionDiskFloorBytesAsync(outputDir);
+        const lowDiskSafetyFloor = reserveGb === 0
+          && currentExtractionFloor === 0
+          && Number.isFinite(totalBytes)
+          && totalBytes >= LOW_DISK_EXTRACTION_GUARD_MIN_VOLUME_BYTES
+          && await this.hasPendingMkvOrNestedWorkAsync()
+          ? LOW_DISK_EXTRACTION_GUARD_FLOOR_BYTES
+          : 0;
+        const activeGuardFloor = Math.max(currentExtractionFloor, lowDiskSafetyFloor);
+        const effectiveReserveBytes = currentExtractionFloor > 0
+          ? reserveBytes + currentExtractionFloor
+          : Math.max(reserveBytes, lowDiskSafetyFloor);
+        const effectiveTightThresholdBytes = Math.max(tightThresholdBytes, effectiveReserveBytes);
+        const effectiveResumeThresholdBytes = effectiveReserveBytes + 2 * 1024 * 1024 * 1024;
+
+        this.lastDiskReserveTight = reserveGb > 0 && freeBytes <= effectiveTightThresholdBytes;
         const unreservedBytes = freeBytes - (this.diskReservations.getReservedBytesByVolume().get(volumeKey) || 0);
-        if (unreservedBytes > tightThresholdBytes
+        if (activeGuardFloor > 0 && freeBytes < effectiveReserveBytes) {
+          this.downloadDiskBlockedUntil = Math.max(this.downloadDiskBlockedUntil, nowMs() + 6_000);
+          if (this.downloadDiskHoldSince === 0) {
+            this.downloadDiskHoldSince = nowMs();
+          }
+          if (nowMs() - this.lastDownloadDiskHoldLogAt >= 60_000) {
+            this.lastDownloadDiskHoldLogAt = nowMs();
+            this.downloadDiskHoldLogged = true;
+            logger.warn(`Download-Pause (Speicherschutz): ${(freeBytes / 1024 ** 3).toFixed(1)} GB frei, Download-Untergrenze ${(effectiveReserveBytes / 1024 ** 3).toFixed(1)} GB (Entpackbedarf ${(activeGuardFloor / 1024 ** 3).toFixed(1)} GB)`);
+          }
+        }
+        if (currentExtractionFloor > 0 && freeBytes >= currentExtractionFloor) {
+          this.retryDiskWaitingPackages(nowMs(), true, { releaseDownloadBlock: unreservedBytes >= effectiveResumeThresholdBytes });
+        }
+        if (unreservedBytes > effectiveTightThresholdBytes
           && this.downloadDiskTightUntil > nowMs()
           && this.downloadDiskTightUntil === tightUntilAtProbe) {
           this.downloadDiskTightUntil = 0;
@@ -11777,15 +13433,17 @@ export class DownloadManager extends EventEmitter {
           logger.info(`Festplatte wieder frei: ${(freeBytes / 1024 ** 3).toFixed(1)} GB, neue Downloads freigegeben`);
           this.notifyScheduler();
         }
-        if (freeBytes >= resumeThresholdBytes && this.downloadDiskBlockedUntil > nowMs()) {
+        if (unreservedBytes >= effectiveResumeThresholdBytes
+          && this.downloadDiskBlockedUntil > nowMs()
+          && this.downloadDiskBlockedUntil === blockedUntilAtProbe) {
           this.downloadDiskBlockedUntil = 0;
+          this.notifyScheduler();
         }
-      })
-      .catch(() => {
-      })
-      .finally(() => {
+      } catch {
+      } finally {
         this.diskReserveProbeInFlight = false;
-      });
+      }
+    })();
   }
 
   private registerDownloadDiskCapacityBlock(error: DiskCapacityError, item: DownloadItem, pkg: PackageEntry, active: ActiveTask): void {
@@ -11838,8 +13496,9 @@ export class DownloadManager extends EventEmitter {
     }));
   }
 
-  private retryDiskWaitingPackages(now = nowMs(), immediate = false): void {
-    if (immediate) {
+  private retryDiskWaitingPackages(now = nowMs(), immediate = false, options?: { releaseDownloadBlock?: boolean }): void {
+    const releaseDownloadBlock = options?.releaseDownloadBlock ?? immediate;
+    if (releaseDownloadBlock) {
       this.downloadDiskBlockedUntil = 0;
       this.notifyScheduler();
     }
@@ -11862,10 +13521,16 @@ export class DownloadManager extends EventEmitter {
       const items = pkg.itemIds.map((id) => this.session.items[id]).filter(Boolean) as DownloadItem[];
       const completedWaiting = items.filter((item) => item.status === "completed" && shouldAutoRetryExtraction(item.fullStatus));
       if (completedWaiting.length === 0) {
+        if (!this.diskWaitingNestedChecksInFlight.has(packageId)) {
+          this.diskWaitingNestedChecksInFlight.add(packageId);
+          void this.checkDiskWaitingNestedAndFloorAsync(packageId, pkg, now).finally(() => {
+            this.diskWaitingNestedChecksInFlight.delete(packageId);
+          });
+        }
         continue;
       }
       for (const item of completedWaiting) {
-        if (item.fullStatus === "Warte auf Festplatte") {
+        if (isDiskSpaceWaitLabel(item.fullStatus)) {
           item.fullStatus = "Entpacken - Ausstehend";
           item.lastError = "";
           item.updatedAt = now;
@@ -11885,11 +13550,30 @@ export class DownloadManager extends EventEmitter {
     }
   }
 
-  private triggerPendingExtractions(): void {
+  private async checkDiskWaitingNestedAndFloorAsync(packageId: string, pkg: PackageEntry, now: number): Promise<void> {
+    const hasNestedPending = await this.hasPendingNestedArchivesAsync(pkg);
+    if (this.session.packages[packageId] !== pkg || pkg.cancelled || !pkg.enabled || this.packagePostProcessTasks.has(packageId)) {
+      return;
+    }
+    if (!hasNestedPending) {
+      await this.refreshExtractionDiskFloorForPackageAsync(packageId, pkg);
+      return;
+    }
+    pkg.updatedAt = now;
+    logger.info(`Entpacken nach Festplatten-Wartezeit erneut gestartet: pkg=${pkg.name}`);
+    this.trackPackagePostProcessResult(packageId);
+    this.persistSoon();
+    this.emitState();
+    void this.runPackagePostProcessing(packageId).catch((err) =>
+      logger.warn(`runPackagePostProcessing Fehler (diskRetryNested): ${compactErrorText(err)}`)
+    );
+  }
+
+  private async triggerPendingExtractionsAsync(): Promise<void> {
     if (!this.settings.autoExtract) {
       return;
     }
-    for (const packageId of this.session.packageOrder) {
+    for (const packageId of [...this.session.packageOrder]) {
       const pkg = this.session.packages[packageId];
       if (!pkg || pkg.cancelled || !pkg.enabled) {
         continue;
@@ -11904,6 +13588,15 @@ export class DownloadManager extends EventEmitter {
       const success = items.filter((item) => item.status === "completed").length;
       const failed = items.filter((item) => item.status === "failed").length;
       const cancelled = items.filter((item) => item.status === "cancelled").length;
+      if (failed === 0 && success > 0) {
+        await this.recoverStuckExtractErrorItemsAsync(pkg, items);
+        if (await this.reconcilePackageStaleExtractionItemsAsync(pkg, items)) {
+          this.emitState();
+        }
+      }
+      if (this.session.packages[packageId] !== pkg || pkg.cancelled || !pkg.enabled || this.packagePostProcessTasks.has(packageId)) {
+        continue;
+      }
       const allDone = this.areAllPackageItemRefsFinished(pkg);
       if (!allDone && success + failed + cancelled >= items.length) {
         logger.warn(
@@ -11942,6 +13635,65 @@ export class DownloadManager extends EventEmitter {
         const needsExtraction = items.some((item) =>
           item.status === "completed" && shouldAutoRetryExtraction(item.fullStatus)
         );
+        const hasPendingNested = await this.hasPendingNestedArchivesAsync(pkg);
+        if (this.session.packages[packageId] !== pkg || pkg.cancelled || !pkg.enabled || this.packagePostProcessTasks.has(packageId)) {
+          continue;
+        }
+        if (needsExtraction || hasPendingNested) {
+          pkg.status = "queued";
+          pkg.updatedAt = nowMs();
+          for (const item of items) {
+            if (item.status === "completed" && shouldAutoRetryExtraction(item.fullStatus)) {
+              item.fullStatus = "Entpacken - Ausstehend";
+              item.updatedAt = nowMs();
+            }
+          }
+          logger.info(`Hybrid-Entpacken via Start ausgelöst: pkg=${pkg.name}, completed=${success}/${items.length}${hasPendingNested ? ", nestedPending=true" : ""}`);
+          this.trackPackagePostProcessResult(packageId);
+          void this.runPackagePostProcessing(packageId).catch((err) => logger.warn(`runPackagePostProcessing Fehler (triggerPendingHybrid): ${compactErrorText(err)}`));
+        }
+      }
+    }
+  }
+
+  private triggerPendingExtractions(): void {
+    if (!this.settings.autoExtract) {
+      return;
+    }
+    for (const packageId of this.session.packageOrder) {
+      const pkg = this.session.packages[packageId];
+      if (!pkg || pkg.cancelled || !pkg.enabled) {
+        continue;
+      }
+      if (this.packagePostProcessTasks.has(packageId)) {
+        continue;
+      }
+      const items = pkg.itemIds.map((id) => this.session.items[id]).filter(Boolean) as DownloadItem[];
+      if (items.length === 0) {
+        continue;
+      }
+      const success = items.filter((item) => item.status === "completed").length;
+      const failed = items.filter((item) => item.status === "failed").length;
+      const cancelled = items.filter((item) => item.status === "cancelled").length;
+      if (failed === 0 && success > 0) {
+        this.recoverStuckExtractErrorItemsSync(pkg, items);
+        if (this.reconcilePackageStaleExtractionItemsSync(pkg, items)) {
+          this.emitState();
+        }
+      }
+      const allDone = this.areAllPackageItemRefsFinished(pkg);
+      if (!allDone && success + failed + cancelled >= items.length) {
+        logger.warn(
+          `Post-Processing wartet trotz gefiltert fertiger Items: ` +
+          `pkg=${pkg.name}, tracked=${pkg.itemIds.length}, resolved=${items.length}, ` +
+          `success=${success}, failed=${failed}, cancelled=${cancelled}`
+        );
+      }
+
+      if (allDone && failed === 0 && success > 0) {
+        const needsExtraction = items.some((item) =>
+          item.status === "completed" && shouldAutoRetryExtraction(item.fullStatus)
+        );
         if (needsExtraction) {
           pkg.status = "queued";
           pkg.updatedAt = nowMs();
@@ -11951,7 +13703,33 @@ export class DownloadManager extends EventEmitter {
               item.updatedAt = nowMs();
             }
           }
-          logger.info(`Hybrid-Entpacken via Start ausgelöst: pkg=${pkg.name}, completed=${success}/${items.length}`);
+          logger.info(`Entpacken via Start ausgelöst: pkg=${pkg.name}`);
+          this.trackPackagePostProcessResult(packageId);
+          void this.runPackagePostProcessing(packageId).catch((err) => logger.warn(`runPackagePostProcessing Fehler (triggerPending): ${compactErrorText(err)}`));
+        } else if (this.interruptedDeferredPackages.has(packageId) && this.shouldRecoverDeferredPostProcessingOnStartup(pkg, items)) {
+          logger.info(`Unterbrochene Nachbearbeitung wird fortgesetzt: pkg=${pkg.name}`);
+          void this.runDeferredPostExtraction(packageId, pkg, success, failed, true, 0).catch((err) =>
+            logger.warn(`runDeferredPostExtraction Fehler (triggerPending): ${compactErrorText(err)}`)
+          );
+        }
+        continue;
+      }
+
+      if (!allDone && this.settings.hybridExtract && success > 0 && failed === 0) {
+        const needsExtraction = items.some((item) =>
+          item.status === "completed" && shouldAutoRetryExtraction(item.fullStatus)
+        );
+        const hasPendingNested = this.hasPendingNestedArchivesSync(pkg);
+        if (needsExtraction || hasPendingNested) {
+          pkg.status = "queued";
+          pkg.updatedAt = nowMs();
+          for (const item of items) {
+            if (item.status === "completed" && shouldAutoRetryExtraction(item.fullStatus)) {
+              item.fullStatus = "Entpacken - Ausstehend";
+              item.updatedAt = nowMs();
+            }
+          }
+          logger.info(`Hybrid-Entpacken via Start ausgelöst: pkg=${pkg.name}, completed=${success}/${items.length}${hasPendingNested ? ", nestedPending=true" : ""}`);
           this.trackPackagePostProcessResult(packageId);
           void this.runPackagePostProcessing(packageId).catch((err) => logger.warn(`runPackagePostProcessing Fehler (triggerPendingHybrid): ${compactErrorText(err)}`));
         }
@@ -12123,16 +13901,27 @@ export class DownloadManager extends EventEmitter {
     this.clearRealDebridPackageLock(packageId);
     this.interruptedDeferredPackages.delete(packageId);
     for (const itemId of itemIds) {
-      this.retryAfterByItem.delete(itemId);
-      this.sourceAvailabilityRecheckAt.delete(itemId);
-      this.sourcePageMissingByItem.delete(itemId);
-      this.retryStateByItem.delete(itemId);
+      this.cleanupItemRuntimeMaps(itemId);
       this.releaseTargetPath(itemId);
       this.dropItemContribution(itemId);
       delete this.session.items[itemId];
       this.itemCount = Math.max(0, this.itemCount - 1);
     }
     delete this.session.packages[packageId];
+    this.packagePostProcessVersions.delete(packageId);
+    this.hybridExtractedPaths.delete(packageId);
+    this.hybridFailedArchives.delete(packageId);
+    this.packageDiskRetryAfterByPackage.delete(packageId);
+    this.extractionDiskNeededBytesByPackage.delete(packageId);
+    this.lastEmittedPackageVersions.delete(packageId);
+    const pkgOpPrefix = `${packageId}:`;
+    for (const cacheKey of this.archiveOperationIdCache.keys()) {
+      if (cacheKey.startsWith(pkgOpPrefix)) {
+        this.archiveOperationIdCache.delete(cacheKey);
+      }
+    }
+    this.runTotalsCache = null;
+    this.healthFingerprintCache = null;
     for (const [id, active] of this.activeArchiveOperations) {
       if (active.packageId === packageId) {
         this.activeArchiveOperations.delete(id);
@@ -12253,6 +14042,7 @@ export class DownloadManager extends EventEmitter {
       statisticsAccountLabel,
       recordedAt
     );
+    this.statisticsLedgerRevision += 1;
     this.statisticsDirty = true;
     this.ensureProviderDailyUsageFresh(recordedAt);
     if (increment <= 0) {
@@ -12342,16 +14132,42 @@ export class DownloadManager extends EventEmitter {
   private updateStatisticsActivity(now: number): void {
     if (this.statisticsActivityAt > 0 && this.statisticsActivityWasActive && now > this.statisticsActivityAt) {
       addStatisticsActiveIntervalInPlace(this.statisticsLedger, this.statisticsActivityAt, now);
+      this.statisticsLedgerRevision += 1;
       this.statisticsDirty = true;
     }
     this.statisticsActivityAt = now;
-    this.statisticsActivityWasActive = this.session.running
-      && !this.session.paused
-      && [...this.activeTasks.values()].some((task) => this.session.items[task.itemId]?.status === "downloading");
+    let anyDownloading = false;
+    if (this.session.running && !this.session.paused) {
+      for (const task of this.activeTasks.values()) {
+        if (this.session.items[task.itemId]?.status === "downloading") {
+          anyDownloading = true;
+          break;
+        }
+      }
+    }
+    this.statisticsActivityWasActive = anyDownloading;
   }
 
   private hasUsableDownloadAccount(): boolean {
-    return DOWNLOAD_ACCOUNT_PROVIDERS.some((provider) => this.isProviderConfigured(provider));
+    const now = nowMs();
+    const dayKey = this.getCachedUsageDayKey(now);
+    const cached = this.usableAccountCache;
+    if (
+      cached
+      && cached.version === this.settingsSnapshotVersion
+      && cached.dayKey === dayKey
+      && now - cached.checkedAt < 1000
+    ) {
+      return cached.value;
+    }
+    const value = DOWNLOAD_ACCOUNT_PROVIDERS.some((provider) => this.isProviderConfigured(provider));
+    this.usableAccountCache = {
+      version: this.settingsSnapshotVersion,
+      dayKey,
+      value,
+      checkedAt: now
+    };
+    return value;
   }
 
   private ensureUsableDownloadAccount(): void {
@@ -13421,20 +15237,17 @@ export class DownloadManager extends EventEmitter {
     if (pkg) this.refreshPackageStatus(pkg);
   }
 
-  private scheduleHttp416Retry(
+  private async scheduleHttp416Retry(
     item: DownloadItem,
     active: ActiveTask,
     retryDisplayLimit: string,
     errorText: string,
     claimedTargetPath: string
-  ): void {
+  ): Promise<void> {
     active.genericErrorRetries = Number(active.genericErrorRetries || 0) + 1;
     item.retries += 1;
     if (claimedTargetPath) {
-      try {
-        fs.rmSync(claimedTargetPath, { force: true });
-      } catch {
-      }
+      await fs.promises.rm(claimedTargetPath, { force: true }).catch(() => {});
     }
     this.releaseTargetPath(item.id);
     this.dropItemContribution(item.id);
@@ -13451,16 +15264,13 @@ export class DownloadManager extends EventEmitter {
     this.queueRetry(item, active, delayMs, `HTTP 416 erkannt, Retry ${active.genericErrorRetries}/${retryDisplayLimit}`);
   }
 
-  private escalateHttp416OrFail(item: DownloadItem, active: ActiveTask, claimedTargetPath: string, errorText: string): void {
+  private async escalateHttp416OrFail(item: DownloadItem, active: ActiveTask, claimedTargetPath: string, errorText: string): Promise<void> {
     const freshRestarts = this.http416FreshRestartByItem.get(item.id) || 0;
     if (freshRestarts < MAX_HTTP416_FRESH_RESTARTS) {
       this.http416FreshRestartByItem.set(item.id, freshRestarts + 1);
       const resetTargetPath = claimedTargetPath || String(item.targetPath || "").trim();
       if (resetTargetPath) {
-        try {
-          fs.rmSync(resetTargetPath, { force: true });
-        } catch {
-        }
+        await fs.promises.rm(resetTargetPath, { force: true }).catch(() => {});
       }
       this.releaseTargetPath(item.id);
       this.dropItemContribution(item.id);
@@ -13517,15 +15327,6 @@ export class DownloadManager extends EventEmitter {
     }
 
     this.retryAfterByItem.delete(itemId);
-
-    const preflightReason = `${item.fullStatus || ""} ${item.lastError || ""}`.trim();
-    if (shouldPreflightFinalizeItemFromDisk(item)
-      && this.tryFinalizeItemFromDisk(pkg, item, "Start-Preflight", preflightReason)) {
-      this.retryStateByItem.delete(item.id);
-      this.refreshPackageStatus(pkg);
-      this.persistSoon();
-      return;
-    }
 
     this.notePackageDownloadStarted(pkg);
     item.status = "validating";
@@ -13676,18 +15477,18 @@ export class DownloadManager extends EventEmitter {
           this.emitState();
           return;
         }
-        if (this.settings.downloadDiskReserveGb > 0) {
+        const targetDirForHeadroom = pkg.outputDir || this.settings.outputDir;
+        const effectivePreHeadroomBytes = await this.getEffectiveDownloadDiskHeadroomBytesAsync(targetDirForHeadroom);
+        if (effectivePreHeadroomBytes > 0) {
           try {
-            const precheckBytes = item.totalBytes != null && item.totalBytes > 0
-              ? Math.max(1, item.totalBytes - Math.max(0, item.downloadedBytes || 0))
-              : 1;
+            const precheckBytes = this.estimateDownloadReservationBytes(pkg, item);
             const preLease = await this.diskReservations.reserve({
               phase: "download",
               ownerId: item.id,
-              targetPath: pkg.outputDir || this.settings.outputDir,
+              targetPath: targetDirForHeadroom,
               requiredBytes: precheckBytes,
               alreadyPresentBytes: 0,
-              headroomBytes: this.settings.downloadDiskReserveGb * 1024 * 1024 * 1024
+              headroomBytes: effectivePreHeadroomBytes
             });
             this.diskLeasesByOwner.get(item.id)?.release();
             this.diskLeasesByOwner.set(item.id, preLease);
@@ -13856,13 +15657,19 @@ export class DownloadManager extends EventEmitter {
         try {
           this.diskLeasesByOwner.get(item.id)?.release();
           this.diskLeasesByOwner.delete(item.id);
+          const effectiveHeadroomBytes = await this.getEffectiveDownloadDiskHeadroomBytesAsync(item.targetPath || pkg.outputDir || this.settings.outputDir);
+          const hasKnownTotal = item.totalBytes != null && item.totalBytes > 0;
+          const reserveRequiredBytes = hasKnownTotal
+            ? item.totalBytes
+            : (effectiveHeadroomBytes > 0 ? this.estimateDownloadReservationBytes(pkg, item) : item.totalBytes);
+          const reservePresentBytes = hasKnownTotal ? item.downloadedBytes : 0;
           const diskLease = await this.diskReservations.reserve({
             phase: "download",
             ownerId: item.id,
             targetPath: item.targetPath,
-            requiredBytes: item.totalBytes,
-            alreadyPresentBytes: item.downloadedBytes,
-            headroomBytes: this.settings.downloadDiskReserveGb * 1024 * 1024 * 1024
+            requiredBytes: reserveRequiredBytes,
+            alreadyPresentBytes: reservePresentBytes,
+            headroomBytes: effectiveHeadroomBytes
           });
           this.diskLeasesByOwner.get(item.id)?.release();
           this.diskLeasesByOwner.set(item.id, diskLease);
@@ -13964,11 +15771,9 @@ export class DownloadManager extends EventEmitter {
                 elapsedMs: integrityElapsedMs,
                 willRetry: item.attempts < maxAttempts
               });
-              try {
-                fs.rmSync(item.targetPath, { force: true });
-              } catch (rmErr) {
+              await fs.promises.rm(item.targetPath, { force: true }).catch((rmErr) => {
                 logger.debug(`Integrity-Cleanup rm fehlgeschlagen (${item.fileName}): ${String(rmErr)}`);
-              }
+              });
               if (item.attempts < maxAttempts) {
                 item.status = "integrity_check";
                 item.progressPercent = 0;
@@ -14016,10 +15821,7 @@ export class DownloadManager extends EventEmitter {
             item.totalBytes
           );
           if (tooSmall) {
-            try {
-              fs.rmSync(finalTargetPath, { force: true });
-            } catch {
-            }
+            await fs.promises.rm(finalTargetPath, { force: true }).catch(() => {});
             this.releaseTargetPath(item.id);
             item.downloadedBytes = 0;
             item.progressPercent = 0;
@@ -14037,7 +15839,7 @@ export class DownloadManager extends EventEmitter {
         }
 
         if (isOneFichierLink(item.url) || isDdownloadLink(item.url)) {
-          this.finalizeResolvedMetadataTargetPath(item);
+          await this.finalizeResolvedMetadataTargetPathAsync(item);
         }
 
         const completedAt = nowMs();
@@ -14086,10 +15888,7 @@ export class DownloadManager extends EventEmitter {
           if (active.abortReason === "cancel") {
             const orphanClaimedPath = this.claimedTargetPathByItem.get(item.id) || item.targetPath || "";
             if (orphanClaimedPath) {
-              try {
-                fs.rmSync(orphanClaimedPath, { force: true });
-              } catch {
-              }
+              await fs.promises.rm(orphanClaimedPath, { force: true }).catch(() => {});
             }
           }
           return;
@@ -14104,10 +15903,7 @@ export class DownloadManager extends EventEmitter {
           item.fullStatus = "Entfernt";
           this.recordRunOutcome(item.id, "cancelled");
           if (claimedTargetPath) {
-            try {
-              fs.rmSync(claimedTargetPath, { force: true });
-            } catch {
-            }
+            await fs.promises.rm(claimedTargetPath, { force: true }).catch(() => {});
           }
           item.downloadedBytes = 0;
           item.progressPercent = 0;
@@ -14124,7 +15920,7 @@ export class DownloadManager extends EventEmitter {
             item.fullStatus = "Gestoppt";
             this.recordRunOutcome(item.id, "cancelled");
           }
-          if (!active.resumable && claimedTargetPath && !fs.existsSync(claimedTargetPath)) {
+          if (!active.resumable && claimedTargetPath && !(await fs.promises.access(claimedTargetPath).then(() => true, () => false))) {
             item.downloadedBytes = 0;
             item.progressPercent = 0;
             item.totalBytes = null;
@@ -14163,7 +15959,7 @@ export class DownloadManager extends EventEmitter {
           });
           const partialPath = this.claimedTargetPathByItem.get(item.id) || String(item.targetPath || "").trim();
           if (partialPath) {
-            try { fs.rmSync(partialPath, { force: true }); } catch {  }
+            await fs.promises.rm(partialPath, { force: true }).catch(() => {});
           }
           this.releaseTargetPath(item.id);
           item.downloadedBytes = 0;
@@ -14281,7 +16077,7 @@ export class DownloadManager extends EventEmitter {
               }
               if (!preservedForResume) {
                 if (targetFile) {
-                  try { fs.rmSync(targetFile, { force: true }); } catch {  }
+                  await fs.promises.rm(targetFile, { force: true }).catch(() => {});
                 }
                 this.releaseTargetPath(item.id);
                 item.downloadedBytes = 0;
@@ -14396,12 +16192,12 @@ export class DownloadManager extends EventEmitter {
             }
             if (isHttp416Text(exhaustedReason)) {
               if (active.genericErrorRetries < maxHttp416Retries) {
-                this.scheduleHttp416Retry(item, active, retryDisplayLimit, exhaustedReason, claimedTargetPath);
+                await this.scheduleHttp416Retry(item, active, retryDisplayLimit, exhaustedReason, claimedTargetPath);
                 this.persistSoon();
                 this.emitState();
                 return;
               }
-              this.escalateHttp416OrFail(item, active, claimedTargetPath, exhaustedReason);
+              await this.escalateHttp416OrFail(item, active, claimedTargetPath, exhaustedReason);
               return;
             }
             if (isResumeHardResetReason(exhaustedReason) && !active.resumeHardResetUsed) {
@@ -14410,10 +16206,7 @@ export class DownloadManager extends EventEmitter {
               logger.warn(`Resume-Neustart: item=${item.fileName || item.id}, error=${exhaustedReason}, provider=${item.provider || "?"}`);
               const resetTargetPath = claimedTargetPath || String(item.targetPath || "").trim();
               if (resetTargetPath) {
-                try {
-                  fs.rmSync(resetTargetPath, { force: true });
-                } catch {
-                }
+                await fs.promises.rm(resetTargetPath, { force: true }).catch(() => {});
               }
               this.releaseTargetPath(item.id);
               this.dropItemContribution(item.id);
@@ -14453,12 +16246,12 @@ export class DownloadManager extends EventEmitter {
           const isHttp416 = isHttp416Text(errorText);
           if (isHttp416) {
             if (active.genericErrorRetries < maxHttp416Retries) {
-              this.scheduleHttp416Retry(item, active, retryDisplayLimit, errorText, claimedTargetPath);
+              await this.scheduleHttp416Retry(item, active, retryDisplayLimit, errorText, claimedTargetPath);
               this.persistSoon();
               this.emitState();
               return;
             }
-            this.escalateHttp416OrFail(item, active, claimedTargetPath, errorText);
+            await this.escalateHttp416OrFail(item, active, claimedTargetPath, errorText);
             return;
           }
           if (shouldFreshRetry) {
@@ -14499,10 +16292,7 @@ export class DownloadManager extends EventEmitter {
             }
             logger.warn(`Netzwerkfehler: item=${item.fileName || item.id}, fresh retry, error=${errorText}, provider=${item.provider || "?"}`);
             if (claimedTargetPath) {
-              try {
-                fs.rmSync(claimedTargetPath, { force: true });
-              } catch {
-              }
+              await fs.promises.rm(claimedTargetPath, { force: true }).catch(() => {});
             }
             this.releaseTargetPath(item.id);
             this.dropItemContribution(item.id);
@@ -14569,7 +16359,7 @@ export class DownloadManager extends EventEmitter {
             if (item.downloadedBytes > 0) {
               const targetFile = this.claimedTargetPathByItem.get(item.id) || "";
               if (targetFile) {
-                try { fs.rmSync(targetFile, { force: true }); } catch {  }
+                await fs.promises.rm(targetFile, { force: true }).catch(() => {});
               }
               this.releaseTargetPath(item.id);
               item.downloadedBytes = 0;
@@ -14712,7 +16502,7 @@ export class DownloadManager extends EventEmitter {
             if (item.downloadedBytes > 0) {
               const targetFile = this.claimedTargetPathByItem.get(item.id) || "";
               if (targetFile) {
-                try { fs.rmSync(targetFile, { force: true }); } catch {  }
+                await fs.promises.rm(targetFile, { force: true }).catch(() => {});
               }
               this.releaseTargetPath(item.id);
               item.downloadedBytes = 0;
@@ -14776,7 +16566,7 @@ export class DownloadManager extends EventEmitter {
             if (item.downloadedBytes > 0) {
               const targetFile = this.claimedTargetPathByItem.get(item.id) || "";
               if (targetFile) {
-                try { fs.rmSync(targetFile, { force: true }); } catch {  }
+                await fs.promises.rm(targetFile, { force: true }).catch(() => {});
               }
               this.releaseTargetPath(item.id);
               item.downloadedBytes = 0;
@@ -14981,7 +16771,30 @@ export class DownloadManager extends EventEmitter {
         let limitWindowBytes = 0;
         let limitWindowStarted = nowMs();
         const announcedTotalBytes = Math.max(0, Number(item.totalBytes) || 0);
-        const proxyResult = await downloadWithProxySegments({
+        let pendingProxyTrafficBytes = 0;
+        let lastProxyTrafficFlushAt = nowMs();
+        const PROXY_TRAFFIC_BATCH_BYTES = 256 * 1024;
+        const PROXY_TRAFFIC_BATCH_INTERVAL_MS = 250;
+        const flushProxyTraffic = (force = false): void => {
+          if (pendingProxyTrafficBytes <= 0) return;
+          const nowTick = nowMs();
+          if (!force && pendingProxyTrafficBytes < PROXY_TRAFFIC_BATCH_BYTES && nowTick - lastProxyTrafficFlushAt < PROXY_TRAFFIC_BATCH_INTERVAL_MS) {
+            return;
+          }
+          const delta = pendingProxyTrafficBytes;
+          pendingProxyTrafficBytes = 0;
+          lastProxyTrafficFlushAt = nowTick;
+          this.recordProviderDownloadedBytes(
+            item.provider,
+            delta,
+            item.providerAccountId,
+            item.providerAccountLabel
+          );
+          this.recordSpeed(delta, item.packageId, active.itemId);
+        };
+        let proxyResult: Awaited<ReturnType<typeof downloadWithProxySegments>>;
+        try {
+          proxyResult = await downloadWithProxySegments({
           directUrl,
           targetPath: effectiveTargetPath,
           proxyListPath: this.settings.proxyListPath,
@@ -15029,13 +16842,10 @@ export class DownloadManager extends EventEmitter {
             }
           },
           onTrafficBytes: (bytes) => {
-            this.recordProviderDownloadedBytes(
-              item.provider,
-              bytes,
-              item.providerAccountId,
-              item.providerAccountLabel
-            );
-            this.recordSpeed(bytes, item.packageId, active.itemId);
+            if (bytes > 0) {
+              pendingProxyTrafficBytes += bytes;
+              flushProxyTraffic(false);
+            }
           },
           onProgress: (deltaBytes, downloadedBytes, totalBytes) => {
             this.session.totalDownloadedBytes = Math.max(0, this.session.totalDownloadedBytes + deltaBytes);
@@ -15082,7 +16892,10 @@ export class DownloadManager extends EventEmitter {
               segmentEnd: event.segmentEnd
             });
           }
-        });
+          });
+        } finally {
+          flushProxyTraffic(true);
+        }
         if (proxyResult.status === "completed") {
           if (announcedTotalBytes > 0 && announcedTotalBytes !== proxyResult.totalBytes) {
             logAttemptEvent("WARN", "Dateigröße weicht von der Angabe des Anbieters ab", {
@@ -15152,23 +16965,63 @@ export class DownloadManager extends EventEmitter {
         });
       }
 
-      let response: Response;
+      const useWorkerStream = downloadWorkerEnabled()
+        && !this.settings.proxyDownloadEnabled
+        && getNetworkProxyState().status === "disabled";
+      let workerHandle: WorkerDownloadHandle | null = null;
+      let response: {
+        status: number;
+        ok: boolean;
+        statusText: string;
+        headers: { get(name: string): string | null };
+        text(): Promise<string>;
+        arrayBuffer(): Promise<ArrayBuffer>;
+        body: ReadableStream<Uint8Array> | null;
+      };
       const connectTimeoutMs = getDownloadConnectTimeoutMs();
       let connectTimer: NodeJS.Timeout | null = null;
       const connectAbortController = new AbortController();
-      if (skipTlsVerify) acquireTlsSkip();
+      if (!useWorkerStream && skipTlsVerify) acquireTlsSkip();
       try {
-        if (connectTimeoutMs > 0) {
-          connectTimer = setTimeout(() => {
-            connectAbortController.abort("connect_timeout");
-          }, connectTimeoutMs);
+        if (useWorkerStream) {
+          workerHandle = await openWorkerDownload({
+            url: directUrl,
+            headers,
+            skipTlsVerify,
+            connectTimeoutMs,
+            signal: active.abortController.signal
+          });
+          const handleRef = workerHandle;
+          response = {
+            status: handleRef.status,
+            ok: handleRef.ok,
+            statusText: handleRef.statusText,
+            headers: handleRef.headers,
+            text: async () => handleRef.errorText,
+            arrayBuffer: async () => new ArrayBuffer(0),
+            body: {
+              cancel: async () => {
+                handleRef.cancel("cancelled");
+              }
+            } as unknown as ReadableStream<Uint8Array>
+          };
+        } else {
+          if (connectTimeoutMs > 0) {
+            connectTimer = setTimeout(() => {
+              connectAbortController.abort("connect_timeout");
+            }, connectTimeoutMs);
+          }
+          response = await fetch(directUrl, {
+            method: "GET",
+            headers,
+            signal: AbortSignal.any([active.abortController.signal, connectAbortController.signal])
+          });
         }
-        response = await fetch(directUrl, {
-          method: "GET",
-          headers,
-          signal: AbortSignal.any([active.abortController.signal, connectAbortController.signal])
-        });
       } catch (error) {
+        if (workerHandle) {
+          workerHandle.cancel("connect_error");
+          workerHandle = null;
+        }
         if (active.abortController.signal.aborted || String(error).includes("aborted:")) {
           throw error;
         }
@@ -15187,7 +17040,7 @@ export class DownloadManager extends EventEmitter {
         this.dropCachedDirectLinkAfterFailedAttempts(item);
         throw error;
       } finally {
-        if (skipTlsVerify) releaseTlsSkip();
+        if (!useWorkerStream && skipTlsVerify) releaseTlsSkip();
         if (connectTimer) {
           clearTimeout(connectTimer);
         }
@@ -15486,6 +17339,201 @@ export class DownloadManager extends EventEmitter {
           }
         }
 
+        if (workerHandle) {
+          const handleRef = workerHandle;
+          const preAllocateBytes = writeMode === "w" && item.totalBytes && item.totalBytes > 0 && process.platform === "win32"
+            ? item.totalBytes
+            : 0;
+          preAllocated = preAllocateBytes > 0;
+          written = writeMode === "a" ? existingBytes : 0;
+          let diskWritten = written;
+          const stallTimeoutMs = getDownloadStallTimeoutMs();
+          const lowThroughputTimeoutMs = getLowThroughputTimeoutMs();
+          const lowThroughputMinBytes = getLowThroughputMinBytes();
+          const computeWorkerSpeedLimitBps = (): number => {
+            const limitKbps = this.getEffectiveSpeedLimitKbps();
+            if (limitKbps <= 0) return 0;
+            const totalBps = speedLimitBytesPerSecond(limitKbps);
+            if (this.settings.speedLimitMode === "per_download") {
+              return Math.max(1024, Math.floor(totalBps));
+            }
+            return Math.max(1024, Math.floor(totalBps / Math.max(1, this.activeTasks.size)));
+          };
+          const recordWorkerTrafficDelta = (delta: number): void => {
+            if (delta <= 0) return;
+            this.session.totalDownloadedBytes += delta;
+            this.sessionDownloadedBytes += delta;
+            this.settings.totalDownloadedAllTime += delta;
+            this.itemContributedBytes.set(active.itemId, (this.itemContributedBytes.get(active.itemId) || 0) + delta);
+            this.recordProviderDownloadedBytes(
+              item.provider,
+              delta,
+              item.providerAccountId,
+              item.providerAccountLabel
+            );
+            this.recordSpeed(delta, item.packageId, active.itemId);
+          };
+          let lastPackageLogAt = 0;
+          let lastLoggedPercent = -1;
+          let lastWorkerPaused = Boolean(this.session.paused && this.session.running);
+          let lastWorkerLimitBps = computeWorkerSpeedLimitBps();
+          if (lastWorkerPaused) {
+            handleRef.pause();
+          }
+          const controlTimer = setInterval(() => {
+            if (active.abortController.signal.aborted) {
+              return;
+            }
+            if (this.session.reconnectUntil > 0 && this.reconnectActive()) {
+              active.abortReason = "reconnect";
+              active.abortController.abort("reconnect");
+              handleRef.cancel("reconnect");
+              return;
+            }
+            const shouldPause = Boolean(this.session.paused && this.session.running);
+            if (shouldPause !== lastWorkerPaused) {
+              lastWorkerPaused = shouldPause;
+              if (shouldPause) {
+                handleRef.pause();
+                item.status = "paused";
+                item.fullStatus = "Pausiert";
+                item.speedBps = 0;
+                item.updatedAt = nowMs();
+                this.markItemDirty(active.itemId, item.packageId);
+                this.emitState();
+              } else {
+                handleRef.resume();
+                item.status = "downloading";
+                item.fullStatus = "Download läuft";
+                item.updatedAt = nowMs();
+                this.markItemDirty(active.itemId, item.packageId);
+                this.emitState();
+              }
+            }
+            const nextLimitBps = computeWorkerSpeedLimitBps();
+            if (nextLimitBps !== lastWorkerLimitBps) {
+              lastWorkerLimitBps = nextLimitBps;
+              handleRef.setSpeedLimit(nextLimitBps);
+            }
+          }, 200);
+          try {
+            const doneResult = await handleRef.streamToFile({
+              targetPath: effectiveTargetPath,
+              writeMode,
+              preAllocateBytes,
+              existingBytes,
+              expectedTotal: completionPlan.expectedTotal || 0,
+              canFinishEarly: Boolean(completionPlan.canFinishEarly && completionPlan.expectedTotal),
+              expectsHtml: expectsHtmlFile(item.fileName || effectiveTargetPath),
+              stallTimeoutMs,
+              lowThroughputTimeoutMs,
+              lowThroughputMinBytes,
+              speedLimitBps: lastWorkerLimitBps,
+              writeBufferSize: WRITE_BUFFER_SIZE,
+              allocationUnitSize: ALLOCATION_UNIT_SIZE,
+              writeFlushTimeoutMs: WRITE_FLUSH_TIMEOUT_MS,
+              streamHighWaterMark: STREAM_HIGH_WATER_MARK,
+              diskBusyStatusThresholdMs: DISK_BUSY_STATUS_THRESHOLD_MS,
+              progressIntervalMs: Math.max(150, DOWNLOAD_LIVE_UPDATE_INTERVAL_MS),
+              signal: active.abortController.signal,
+              onProgress: (progress) => {
+                const nowTick = nowMs();
+                if (progress.deltaBytes > 0) {
+                  active.lastProgressAt = nowTick;
+                  recordWorkerTrafficDelta(progress.deltaBytes);
+                }
+                written = progress.written;
+                diskWritten = progress.diskWritten;
+                active.blockedOnDiskWrite = progress.diskBusy;
+                if (progress.diskBusy) {
+                  if (!active.blockedOnDiskSince) active.blockedOnDiskSince = nowTick;
+                } else {
+                  active.blockedOnDiskSince = 0;
+                }
+                if (this.session.paused && this.session.running) {
+                  item.status = "paused";
+                  item.speedBps = 0;
+                  item.fullStatus = "Pausiert";
+                } else {
+                  item.status = "downloading";
+                  item.downloadedBytes = written;
+                  const currentPercent = item.totalBytes ? Math.max(0, Math.min(100, Math.floor((written / item.totalBytes) * 100))) : 0;
+                  item.progressPercent = currentPercent;
+                  if (progress.diskBusy) {
+                    item.speedBps = 0;
+                    item.fullStatus = "Warte auf Festplatte";
+                  } else if (progress.waitingForData) {
+                    item.speedBps = 0;
+                    item.fullStatus = "Warte auf Daten";
+                  } else {
+                    item.speedBps = Math.max(0, Math.floor(progress.speedBps));
+                    if (item.fullStatus !== "Download läuft") {
+                      item.fullStatus = "Download läuft";
+                    }
+                  }
+                  if (
+                    currentPercent >= lastLoggedPercent + 10
+                    || nowTick - lastPackageLogAt >= 5000
+                    || (item.totalBytes ? written >= item.totalBytes : false)
+                  ) {
+                    lastPackageLogAt = nowTick;
+                    lastLoggedPercent = currentPercent;
+                    logAttemptEvent("INFO", "Download-Fortschritt", {
+                      attempt,
+                      written,
+                      totalBytes: item.totalBytes,
+                      percent: currentPercent,
+                      speedBps: item.speedBps,
+                      diskBusy: progress.diskBusy
+                    });
+                  }
+                }
+                item.updatedAt = nowTick;
+                this.markItemDirty(active.itemId, item.packageId);
+                this.emitState();
+              }
+            });
+            if (doneResult.finalDeltaBytes > 0) {
+              recordWorkerTrafficDelta(doneResult.finalDeltaBytes);
+            }
+            written = doneResult.written;
+            item.downloadedBytes = written;
+            if (item.totalBytes && item.totalBytes > 0) {
+              item.progressPercent = Math.max(0, Math.min(100, Math.floor((written / item.totalBytes) * 100)));
+            }
+          } catch (workerError) {
+            const errObj = workerError as Error & { isHtmlBody?: boolean; finalDeltaBytes?: number; written?: number };
+            if (errObj.isHtmlBody) {
+              this.dropItemContribution(active.itemId);
+              item.downloadedBytes = 0;
+              item.progressPercent = 0;
+              logAttemptEvent("WARN", "HTML-Body im Download-Stream abgelehnt", {
+                attempt,
+                directUrl
+              });
+            } else {
+              if (errObj.finalDeltaBytes && errObj.finalDeltaBytes > 0) {
+                recordWorkerTrafficDelta(errObj.finalDeltaBytes);
+              }
+              if (typeof errObj.written === "number" && Number.isFinite(errObj.written) && errObj.written >= 0) {
+                written = errObj.written;
+              } else {
+                written = Math.min(written, diskWritten);
+              }
+              item.downloadedBytes = written;
+              logAttemptEvent("WARN", "Download-Body fehlgeschlagen", {
+                attempt,
+                error: compactErrorText(workerError)
+              });
+            }
+            throw workerError;
+          } finally {
+            clearInterval(controlTimer);
+            active.blockedOnDiskWrite = false;
+            active.blockedOnDiskSince = 0;
+            handleRef.cancel("cleanup");
+          }
+        } else {
         await fs.promises.mkdir(path.dirname(effectiveTargetPath), { recursive: true });
 
         if (writeMode === "w" && item.totalBytes && item.totalBytes > 0 && process.platform === "win32") {
@@ -15615,26 +17663,32 @@ export class DownloadManager extends EventEmitter {
         let pendingWriteFlush: Promise<void> | null = null;
         let pendingWriteSettled = true;
         let pendingDirectTrafficBytes = 0;
+        let pendingContributedBytes = 0;
         let lastDirectTrafficFlushAt = nowMs();
         const DIRECT_TRAFFIC_BATCH_BYTES = 256 * 1024;
         const DIRECT_TRAFFIC_BATCH_INTERVAL_MS = 250;
 
-        const flushDirectTraffic = (force = false): void => {
-          if (pendingDirectTrafficBytes <= 0) return;
-          const nowTick = nowMs();
+        const flushDirectTraffic = (force = false, nowTick = nowMs()): void => {
+          if (pendingDirectTrafficBytes <= 0 && pendingContributedBytes <= 0) return;
           if (!force && pendingDirectTrafficBytes < DIRECT_TRAFFIC_BATCH_BYTES && nowTick - lastDirectTrafficFlushAt < DIRECT_TRAFFIC_BATCH_INTERVAL_MS) {
             return;
           }
-          const delta = pendingDirectTrafficBytes;
-          pendingDirectTrafficBytes = 0;
-          lastDirectTrafficFlushAt = nowTick;
-          this.recordProviderDownloadedBytes(
-            item.provider,
-            delta,
-            item.providerAccountId,
-            item.providerAccountLabel
-          );
-          this.recordSpeed(delta, item.packageId, active.itemId);
+          if (pendingContributedBytes > 0) {
+            this.itemContributedBytes.set(active.itemId, (this.itemContributedBytes.get(active.itemId) || 0) + pendingContributedBytes);
+            pendingContributedBytes = 0;
+          }
+          if (pendingDirectTrafficBytes > 0) {
+            const delta = pendingDirectTrafficBytes;
+            pendingDirectTrafficBytes = 0;
+            lastDirectTrafficFlushAt = nowTick;
+            this.recordProviderDownloadedBytes(
+              item.provider,
+              delta,
+              item.providerAccountId,
+              item.providerAccountLabel
+            );
+            this.recordSpeed(delta, item.packageId, active.itemId);
+          }
         };
 
         const alignedFlush = async (final = false): Promise<void> => {
@@ -15748,68 +17802,92 @@ export class DownloadManager extends EventEmitter {
               });
             }
           }, idlePulseMs);
-          const readWithTimeout = async (): Promise<ReadableStreamReadResult<Uint8Array>> => {
-            if (stallTimeoutMs <= 0) {
-              return reader.read();
-            }
-            return new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
-              let settled = false;
-              const timer = setTimeout(() => {
-                if (settled) {
-                  return;
-                }
-                settled = true;
+          let stallTimer: NodeJS.Timeout | null = null;
+          let stallTimedOut = false;
+          let readStartedAt = 0;
+          let readingInFlight = false;
+          const scheduleStallWatch = (delayMs: number): void => {
+            if (stallTimeoutMs <= 0) return;
+            stallTimer = setTimeout(() => {
+              stallTimer = null;
+              if (active.abortController.signal.aborted || stallTimedOut) {
+                return;
+              }
+              if (!readingInFlight) {
+                scheduleStallWatch(stallTimeoutMs);
+                return;
+              }
+              const elapsedReadMs = nowMs() - readStartedAt;
+              if (elapsedReadMs >= stallTimeoutMs) {
+                stallTimedOut = true;
                 active.abortReason = "stall";
                 active.abortController.abort("stall");
-                reject(new Error("stall_timeout"));
-              }, stallTimeoutMs);
-
-              reader.read().then((result) => {
-                if (settled) {
-                  return;
-                }
-                settled = true;
-                clearTimeout(timer);
-                resolve(result);
-              }).catch((error) => {
-                if (settled) {
-                  return;
-                }
-                settled = true;
-                clearTimeout(timer);
-                reject(error);
-              });
-            });
+                void reader.cancel().catch(() => {});
+                return;
+              }
+              scheduleStallWatch(Math.max(10, stallTimeoutMs - elapsedReadMs));
+            }, Math.max(10, delayMs));
+            stallTimer.unref?.();
           };
+          if (stallTimeoutMs > 0) {
+            scheduleStallWatch(stallTimeoutMs);
+          }
+
+          const flushThreshold = Math.floor(WRITE_BUFFER_SIZE * 0.80);
 
           try {
             while (true) {
-              const { done, value } = await readWithTimeout();
+              let readResult: ReadableStreamReadResult<Uint8Array>;
+              if (stallTimeoutMs > 0) {
+                readStartedAt = nowMs();
+                readingInFlight = true;
+                try {
+                  readResult = await reader.read();
+                } catch (readErr) {
+                  if (stallTimedOut) {
+                    throw new Error("stall_timeout");
+                  }
+                  throw readErr;
+                } finally {
+                  readingInFlight = false;
+                }
+                if (stallTimedOut) {
+                  throw new Error("stall_timeout");
+                }
+              } else {
+                readResult = await reader.read();
+              }
+              const { done, value } = readResult;
               if (done) {
                 break;
               }
               const chunk = value;
-              lastDataAt = nowMs();
-              active.lastProgressAt = lastDataAt;
+              let chunkNow = nowMs();
+              lastDataAt = chunkNow;
+              active.lastProgressAt = chunkNow;
               if (active.abortController.signal.aborted) {
                 throw new Error(`aborted:${active.abortReason}`);
               }
-              let pausedDuringWait = false;
-              while (this.session.paused && this.session.running && !active.abortController.signal.aborted) {
-                pausedDuringWait = true;
-                item.status = "paused";
-                item.fullStatus = "Pausiert";
-                this.emitState();
-                await sleep(120);
+              if (this.session.paused && this.session.running) {
+                let pausedDuringWait = false;
+                while (this.session.paused && this.session.running && !active.abortController.signal.aborted) {
+                  pausedDuringWait = true;
+                  item.status = "paused";
+                  item.fullStatus = "Pausiert";
+                  this.emitState();
+                  await sleep(120);
+                }
+                if (pausedDuringWait) {
+                  chunkNow = nowMs();
+                  lastDataAt = chunkNow;
+                  throughputWindowStartedAt = chunkNow;
+                  throughputWindowBytes = 0;
+                }
+                if (active.abortController.signal.aborted) {
+                  throw new Error(`aborted:${active.abortReason}`);
+                }
               }
-              if (pausedDuringWait) {
-                throughputWindowStartedAt = nowMs();
-                throughputWindowBytes = 0;
-              }
-              if (active.abortController.signal.aborted) {
-                throw new Error(`aborted:${active.abortReason}`);
-              }
-              if (this.reconnectActive()) {
+              if (this.session.reconnectUntil > 0 && this.reconnectActive()) {
                 active.abortReason = "reconnect";
                 active.abortController.abort("reconnect");
                 throw new Error("aborted:reconnect");
@@ -15820,6 +17898,7 @@ export class DownloadManager extends EventEmitter {
                 try { await reader.cancel(); } catch { }
                 stream.destroy();
                 try { await fs.promises.rm(effectiveTargetPath, { force: true }); } catch { }
+                pendingContributedBytes = 0;
                 this.dropItemContribution(active.itemId);
                 item.downloadedBytes = 0;
                 item.progressPercent = 0;
@@ -15829,76 +17908,83 @@ export class DownloadManager extends EventEmitter {
                 });
                 throw new Error("direct_link_retry_exhausted:unexpected_html_body");
               }
-              await this.applySpeedLimit(buffer.length, windowBytes, windowStarted, active);
-              if (active.abortController.signal.aborted) {
-                throw new Error(`aborted:${active.abortReason}`);
+              if (this.getEffectiveSpeedLimitKbps() > 0) {
+                await this.applySpeedLimit(buffer.length, windowBytes, windowStarted, active);
+                if (active.abortController.signal.aborted) {
+                  throw new Error(`aborted:${active.abortReason}`);
+                }
+                chunkNow = nowMs();
               }
 
+              const bufLen = buffer.length;
               let srcOffset = 0;
-              while (srcOffset < buffer.length) {
+              while (srcOffset < bufLen) {
                 const space = WRITE_BUFFER_SIZE - writeBufPos;
-                const toCopy = Math.min(space, buffer.length - srcOffset);
+                const toCopy = Math.min(space, bufLen - srcOffset);
                 buffer.copy(activeWriteBuf, writeBufPos, srcOffset, srcOffset + toCopy);
                 writeBufPos += toCopy;
                 srcOffset += toCopy;
-                if (writeBufPos >= Math.floor(WRITE_BUFFER_SIZE * 0.80)) {
+                if (writeBufPos >= flushThreshold) {
                   await alignedFlush(false);
+                  chunkNow = nowMs();
                 }
               }
-              if (writeBufPos > 0 && nowMs() - lastFlushAt >= WRITE_FLUSH_TIMEOUT_MS) {
+              if (writeBufPos > 0 && chunkNow - lastFlushAt >= WRITE_FLUSH_TIMEOUT_MS) {
                 await alignedFlush(false);
+                chunkNow = nowMs();
               }
 
-              written += buffer.length;
-              windowBytes += buffer.length;
-              this.session.totalDownloadedBytes += buffer.length;
-              this.sessionDownloadedBytes += buffer.length;
-              this.settings.totalDownloadedAllTime += buffer.length;
-              pendingDirectTrafficBytes += buffer.length;
-              flushDirectTraffic(false);
-              this.itemContributedBytes.set(active.itemId, (this.itemContributedBytes.get(active.itemId) || 0) + buffer.length);
-              throughputWindowBytes += buffer.length;
+              written += bufLen;
+              windowBytes += bufLen;
+              this.session.totalDownloadedBytes += bufLen;
+              this.sessionDownloadedBytes += bufLen;
+              this.settings.totalDownloadedAllTime += bufLen;
+              pendingDirectTrafficBytes += bufLen;
+              pendingContributedBytes += bufLen;
+              flushDirectTraffic(false, chunkNow);
+              throughputWindowBytes += bufLen;
 
               if (completionPlan.canFinishEarly && completionPlan.expectedTotal && written >= completionPlan.expectedTotal) {
                 break;
               }
 
-              const throughputNow = nowMs();
-              if (lowThroughputTimeoutMs > 0 && throughputNow - throughputWindowStartedAt >= lowThroughputTimeoutMs) {
+              if (lowThroughputTimeoutMs > 0 && chunkNow - throughputWindowStartedAt >= lowThroughputTimeoutMs) {
                 if (throughputWindowBytes < lowThroughputMinBytes) {
                   active.abortReason = "stall";
                   active.abortController.abort("stall");
                   throw new Error(`slow_throughput:${throughputWindowBytes}/${lowThroughputMinBytes}`);
                 }
-                throughputWindowStartedAt = throughputNow;
+                throughputWindowStartedAt = chunkNow;
                 throughputWindowBytes = 0;
               }
 
-              const elapsed = Math.max((nowMs() - windowStarted) / 1000, 0.2);
+              const elapsed = Math.max((chunkNow - windowStarted) / 1000, 0.2);
               const speed = windowBytes / elapsed;
               if (elapsed >= 0.5) {
-                windowStarted = nowMs();
+                windowStarted = chunkNow;
                 windowBytes = 0;
               }
 
               item.status = "downloading";
               item.downloadedBytes = written;
-              item.progressPercent = item.totalBytes ? Math.max(0, Math.min(100, Math.floor((written / item.totalBytes) * 100))) : 0;
-              const diskBusy = diskBusyStatusVisible(nowMs());
+              const currentPercent = item.totalBytes ? Math.max(0, Math.min(100, Math.floor((written / item.totalBytes) * 100))) : 0;
+              item.progressPercent = currentPercent;
+              const diskBusy = active.blockedOnDiskWrite ? diskBusyStatusVisible(chunkNow) : false;
               if (diskBusy) {
                 item.speedBps = 0;
                 item.fullStatus = "Warte auf Festplatte";
               } else {
                 item.speedBps = Math.max(0, Math.floor(speed));
-                item.fullStatus = "Download läuft";
+                if (item.fullStatus !== "Download läuft") {
+                  item.fullStatus = "Download läuft";
+                }
               }
-              const progressNow = nowMs();
-              const currentPercent = item.totalBytes ? Math.max(0, Math.min(100, Math.floor((written / item.totalBytes) * 100))) : 0;
-              const shouldLogProgress = currentPercent >= lastLoggedPercent + 10
-                || progressNow - lastPackageLogAt >= 5000
-                || (item.totalBytes ? written >= item.totalBytes : false);
-              if (shouldLogProgress) {
-                lastPackageLogAt = progressNow;
+              if (
+                currentPercent >= lastLoggedPercent + 10
+                || chunkNow - lastPackageLogAt >= 5000
+                || (item.totalBytes ? written >= item.totalBytes : false)
+              ) {
+                lastPackageLogAt = chunkNow;
                 lastLoggedPercent = currentPercent;
                 logAttemptEvent("INFO", "Download-Fortschritt", {
                   attempt,
@@ -15909,15 +17995,18 @@ export class DownloadManager extends EventEmitter {
                   diskBusy
                 });
               }
-              const nowTick = nowMs();
-              if (nowTick - lastUiEmitAt >= uiUpdateIntervalMs) {
-                item.updatedAt = nowTick;
+              if (chunkNow - lastUiEmitAt >= uiUpdateIntervalMs) {
+                item.updatedAt = chunkNow;
                 this.markItemDirty(active.itemId, item.packageId);
                 this.emitState();
-                lastUiEmitAt = nowTick;
+                lastUiEmitAt = chunkNow;
               }
             }
           } finally {
+            if (stallTimer) {
+              clearTimeout(stallTimer);
+              stallTimer = null;
+            }
             clearInterval(idleTimer);
             try {
               await reader.cancel().catch(() => {});
@@ -15978,6 +18067,7 @@ export class DownloadManager extends EventEmitter {
           if (bodyError) {
             throw bodyError;
           }
+        }
         }
 
         try {
@@ -16153,11 +18243,9 @@ export class DownloadManager extends EventEmitter {
               rewindTarget
             });
           } catch (rewindError) {
-            try {
-              fs.rmSync(effectiveTargetPath, { force: true });
-              item.downloadedBytes = 0;
-            } catch {
-            }
+            await fs.promises.rm(effectiveTargetPath, { force: true })
+              .then(() => { item.downloadedBytes = 0; })
+              .catch(() => {});
             logAttemptEvent("WARN", "Resume-Schutz: finales Rueckspulen fehlgeschlagen, Teil-Datei verworfen", {
               attempt,
               written,
@@ -16232,7 +18320,7 @@ export class DownloadManager extends EventEmitter {
           if (!is416Failure && !hasZeroByteArchive && item.retries >= maxAutoRetryFailures) {
             continue;
           }
-          this.queueItemForRetry(item, {
+          await this.queueItemForRetryAsync(item, {
             hardReset: is416Failure || hasZeroByteArchive,
             reason: is416Failure
               ? "Wartet (Auto-Retry: HTTP 416)"
@@ -16251,7 +18339,7 @@ export class DownloadManager extends EventEmitter {
             continue;
           }
           item.retries += 1;
-          this.queueItemForRetry(item, {
+          await this.queueItemForRetryAsync(item, {
             hardReset: true,
             reason: "Wartet (Auto-Retry: 0B-Datei)"
           });
@@ -16296,6 +18384,31 @@ export class DownloadManager extends EventEmitter {
         fs.rmSync(targetPath, { force: true });
       } catch {
       }
+      this.releaseTargetPath(item.id);
+      item.downloadedBytes = 0;
+      item.totalBytes = null;
+      item.progressPercent = 0;
+      this.dropItemContribution(item.id);
+    }
+
+    item.status = "queued";
+    item.speedBps = 0;
+    item.attempts = 0;
+    item.lastError = "";
+    item.resumable = true;
+    if (item.onlineStatus === "offline" || item.onlineStatus === "checking") {
+      item.onlineStatus = undefined;
+      item.onlineCheckedAt = undefined;
+    }
+    item.fullStatus = options.reason;
+    item.updatedAt = nowMs();
+  }
+
+  private async queueItemForRetryAsync(item: DownloadItem, options: { hardReset: boolean; reason: string }): Promise<void> {
+    this.retryStateByItem.delete(item.id);
+    const targetPath = String(item.targetPath || "").trim();
+    if (options.hardReset && targetPath) {
+      await fs.promises.rm(targetPath, { force: true }).catch(() => {});
       this.releaseTargetPath(item.id);
       item.downloadedBytes = 0;
       item.totalBytes = null;
@@ -16632,6 +18745,11 @@ export class DownloadManager extends EventEmitter {
     if (!context || context.downloadsFinished) {
       return;
     }
+    const now = nowMs();
+    if (this.session.running && now - this.lastRemainingNotificationEvalAt < 1000) {
+      return;
+    }
+    this.lastRemainingNotificationEvalAt = now;
     const current = this.buildRunRemainingSnapshot();
     if (current.finalizingItems > 0) {
       return;
@@ -17093,6 +19211,9 @@ export class DownloadManager extends EventEmitter {
   }
 
   private getEffectiveSpeedLimitKbps(): number {
+    if (!this.settings.speedLimitEnabled && this.settings.bandwidthSchedules.length === 0) {
+      return 0;
+    }
     const now = nowMs();
     if (now - this.cachedSpeedLimitAt < 2000) {
       return this.cachedSpeedLimitKbps;
@@ -17290,10 +19411,16 @@ export class DownloadManager extends EventEmitter {
       return !candidateName || looksLikeOpaqueFilename(candidateName) || !KNOWN_PACKAGE_FILE_EXT_RE.test(candidateName);
     });
 
+    const packageItemNames = packageItems.map((item) => path.basename(item.targetPath || item.fileName || ""));
+    const pendingBaseNames: string[] = [];
+    for (const pendingPath of pendingPaths) {
+      pendingBaseNames.push(path.basename(pendingPath).toLowerCase());
+    }
+
     for (const candidate of candidates) {
       const candidateBase = path.basename(candidate);
       const numberedMultipart = isNumberedMultipartEntry(candidateBase);
-      const aliases = planRarVolumeAliases(candidateBase, packageItems.map(item => path.basename(item.targetPath || item.fileName || "")));
+      const aliases = planRarVolumeAliases(candidateBase, packageItemNames);
       if (aliases.length > 0 && resolveArchiveItemsFromList(candidateBase, packageItems).some(item => item.status !== "completed")) {
         continue;
       }
@@ -17303,11 +19430,14 @@ export class DownloadManager extends EventEmitter {
         if (numberedMultipart && pendingPaths.size > 0 && (partsOnDisk.length < 2 || hasUnresolvedPendingItem)) {
           continue;
         }
-        const hasUnstartedParts = [...pendingPaths].some((pendingPath) => {
-          const pendingName = path.basename(pendingPath).toLowerCase();
-          const candidateStem = candidateBase.toLowerCase();
-          return this.looksLikeArchivePart(pendingName, candidateStem);
-        });
+        const candidateStem = candidateBase.toLowerCase();
+        let hasUnstartedParts = false;
+        for (let i = 0; i < pendingBaseNames.length; i += 1) {
+          if (this.looksLikeArchivePart(pendingBaseNames[i], candidateStem)) {
+            hasUnstartedParts = true;
+            break;
+          }
+        }
         if (hasUnstartedParts) {
           continue;
         }
@@ -17354,55 +19484,65 @@ export class DownloadManager extends EventEmitter {
   }
 
   private looksLikeArchivePart(fileName: string, entryPointName: string): boolean {
-    const multipartMatch = entryPointName.match(/^(.*)\.part0*1\.rar$/i);
+    const lowerFile = fileName.toLowerCase();
+    const lowerEntry = entryPointName.toLowerCase();
+    const multipartMatch = lowerEntry.match(/^(.*)\.part0*1\.rar$/);
     if (multipartMatch) {
-      const prefix = multipartMatch[1].toLowerCase();
-      if (new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.part\\d+\\.rar$`, "i").test(fileName)) {
+      const prefix = multipartMatch[1];
+      const filePart = lowerFile.match(/^(.*)\.part\d+\.rar$/);
+      if (!filePart) {
+        return false;
+      }
+      if (filePart[1] === prefix) {
         return true;
       }
-      const filePart = fileName.match(/^(.*)\.part\d+\.rar$/i);
-      if (filePart) {
-        const canonEntry = canonicalizeArchiveStem(multipartMatch[1]);
-        return canonEntry.length > 0 && canonicalizeArchiveStem(filePart[1]) === canonEntry;
-      }
-      return false;
+      const canonEntry = canonicalizeArchiveStem(prefix);
+      return canonEntry.length > 0 && canonicalizeArchiveStem(filePart[1]) === canonEntry;
     }
-    if (/\.rar$/i.test(entryPointName) && !/\.part\d+\.rar$/i.test(entryPointName)) {
-      const stem = entryPointName.replace(/\.rar$/i, "").toLowerCase();
-      const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      if (new RegExp(`^${escaped}\\.r(ar|\\d{2,3})$`, "i").test(fileName)) {
+    if (lowerEntry.endsWith(".rar") && !/\.part\d+\.rar$/.test(lowerEntry)) {
+      const stem = lowerEntry.slice(0, -4);
+      const fileRar = lowerFile.match(/^(.*)\.r(?:ar|\d{2,3})$/);
+      if (!fileRar) {
+        return false;
+      }
+      if (fileRar[1] === stem) {
         return true;
       }
-      const fileRar = fileName.match(/^(.*)\.r(?:ar|\d{2,3})$/i);
-      if (fileRar) {
-        const canonEntry = canonicalizeArchiveStem(stem);
-        return canonEntry.length > 0 && canonicalizeArchiveStem(fileRar[1]) === canonEntry;
-      }
-      return false;
+      const canonEntry = canonicalizeArchiveStem(stem);
+      return canonEntry.length > 0 && canonicalizeArchiveStem(fileRar[1]) === canonEntry;
     }
-    if (/\.zip\.001$/i.test(entryPointName)) {
-      const stem = entryPointName.replace(/\.zip\.001$/i, "").toLowerCase();
-      const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return new RegExp(`^${escaped}\\.zip(\\.\\d+)?$`, "i").test(fileName);
+    if (lowerEntry.endsWith(".zip.001")) {
+      const stem = lowerEntry.slice(0, -8);
+      if (!lowerFile.startsWith(`${stem}.zip`)) return false;
+      const tail = lowerFile.slice(stem.length + 4);
+      return tail === "" || /^\.\d+$/.test(tail);
     }
-    if (/\.7z\.001$/i.test(entryPointName)) {
-      const stem = entryPointName.replace(/\.7z\.001$/i, "").toLowerCase();
-      const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return new RegExp(`^${escaped}\\.7z(\\.\\d+)?$`, "i").test(fileName);
+    if (lowerEntry.endsWith(".7z.001")) {
+      const stem = lowerEntry.slice(0, -7);
+      if (!lowerFile.startsWith(`${stem}.7z`)) return false;
+      const tail = lowerFile.slice(stem.length + 3);
+      return tail === "" || /^\.\d+$/.test(tail);
     }
-    if (/\.001$/i.test(entryPointName) && !/\.(zip|7z)\.001$/i.test(entryPointName)) {
-      const stem = entryPointName.replace(/\.001$/i, "").toLowerCase();
-      const escaped = stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return new RegExp(`^${escaped}\\.\\d{3}$`, "i").test(fileName);
+    if (lowerEntry.endsWith(".001") && !lowerEntry.endsWith(".zip.001") && !lowerEntry.endsWith(".7z.001")) {
+      const stem = lowerEntry.slice(0, -4);
+      return lowerFile.length === stem.length + 4
+        && lowerFile.startsWith(`${stem}.`)
+        && /^\d{3}$/.test(lowerFile.slice(stem.length + 1));
     }
     return false;
   }
 
-  private async resolveArchivePartCount(archivePath: string): Promise<number> {
-    const directory = path.dirname(archivePath);
-    const directoryFiles = await fs.promises.readdir(directory).catch(() => [] as string[]);
+  private async resolveArchivePartCount(archivePath: string, preloadedDirFiles?: readonly string[]): Promise<number> {
+    const directoryFiles = preloadedDirFiles
+      ?? await fs.promises.readdir(path.dirname(archivePath)).catch(() => [] as string[]);
     const entryPointName = path.basename(archivePath);
-    return Math.max(1, directoryFiles.filter((fileName) => this.looksLikeArchivePart(fileName, entryPointName)).length);
+    let count = 0;
+    for (let i = 0; i < directoryFiles.length; i += 1) {
+      if (this.looksLikeArchivePart(directoryFiles[i], entryPointName)) {
+        count += 1;
+      }
+    }
+    return Math.max(1, count);
   }
 
   private recordArchiveOperation(
@@ -17418,16 +19558,23 @@ export class DownloadManager extends EventEmitter {
     const observedAt = nowMs();
     const durationMs = Math.max(0, Math.floor(Number(progress.elapsedMs) || 0));
     const itemIds = [...new Set(items.map((item) => item.id))];
-    const itemProvenance = items
-      .map((item) => String(item.targetPath || item.id).replace(/\\/g, "/").toLocaleLowerCase("de-DE"))
-      .sort();
     const archivePath = String((progress as ExtractProgressUpdate & { archivePath?: string }).archivePath || "").trim();
-    const archiveIdentity = archivePath
-      ? path.resolve(archivePath).replace(/\\/g, "/").normalize("NFC").toLocaleLowerCase("de-DE")
-      : itemProvenance.length > 0
-        ? itemProvenance.join("|")
-        : progress.archiveName.normalize("NFC").toLocaleLowerCase("de-DE");
-    const id = `${pkg.id}.${createHash("sha256").update(archiveIdentity).digest("hex").slice(0, 24)}`;
+    const cacheKey = `${pkg.id}:${archivePath || `${progress.archiveName}:${itemIds.length}:${itemIds[0] || ""}`}`;
+    let id = this.archiveOperationIdCache.get(cacheKey);
+    if (!id) {
+      const itemProvenance = archivePath
+        ? []
+        : items
+          .map((item) => String(item.targetPath || item.id).replace(/\\/g, "/").toLocaleLowerCase("de-DE"))
+          .sort();
+      const archiveIdentity = archivePath
+        ? path.resolve(archivePath).replace(/\\/g, "/").normalize("NFC").toLocaleLowerCase("de-DE")
+        : itemProvenance.length > 0
+          ? itemProvenance.join("|")
+          : progress.archiveName.normalize("NFC").toLocaleLowerCase("de-DE");
+      id = `${pkg.id}.${createHash("sha256").update(archiveIdentity).digest("hex").slice(0, 24)}`;
+      this.archiveOperationIdCache.set(cacheKey, id);
+    }
     if (progress.archiveDone === true && progress.archiveSkipped === true) {
       this.activeArchiveOperations.delete(id);
       pkg.archiveOperations = (pkg.archiveOperations || []).filter((operation) => operation.id !== id);
@@ -17529,10 +19676,139 @@ export class DownloadManager extends EventEmitter {
     }
   }
 
+  private async flushExtractedMediaBatchToLibrary(
+    packageId: string,
+    pkg: PackageEntry,
+    shouldAbort: () => boolean
+  ): Promise<void> {
+    if (shouldAbort()) {
+      return;
+    }
+    await this.chainPackageFileOp(packageId, async () => {
+      await this.autoRenameExtractedVideoFilesImpl(pkg.extractDir, pkg, shouldAbort, true);
+      if (!this.settings.keepGermanAudioOnly && this.settings.collectMkvToLibrary && !shouldAbort()) {
+        await this.runHybridArtifactCleanup(pkg, shouldAbort);
+        await this.collectMkvFilesToLibrary(packageId, pkg, shouldAbort, true, { skipFreshCheck: true });
+      }
+    });
+  }
+
+  private async drainPendingNestedArchivesHybrid(
+    packageId: string,
+    pkg: PackageEntry,
+    items: DownloadItem[],
+    signal?: AbortSignal
+  ): Promise<number> {
+    if (!pkg.extractDir || signal?.aborted) {
+      return 0;
+    }
+    const nestedCandidates = await findNestedArchiveCandidates(pkg.extractDir);
+    if (nestedCandidates.length === 0) {
+      return 0;
+    }
+    logger.info(`Hybrid-Extract Nested-Drain Start: pkg=${pkg.name}, nestedCandidates=${nestedCandidates.length}`);
+    pkg.status = "extracting";
+    pkg.postProcessLabel = "Verschachtelte Archive entpacken...";
+    this.markPackageDirty(packageId);
+    this.emitState();
+    const nestedTracker = new ExtractionStatusTracker(1);
+    const nestedResolvedDirs = new Map<string, DownloadItem[]>();
+    const nestedStartTimes = new Map<string, number>();
+    try {
+      const nestedResult = await extractPackageArchives({
+        packageDir: pkg.outputDir,
+        targetDir: pkg.extractDir,
+        cleanupMode: this.settings.cleanupMode,
+        conflictMode: this.settings.extractConflictMode,
+        removeLinks: false,
+        removeSamples: false,
+        passwordList: this.settings.archivePasswordList,
+        signal,
+        onlyArchives: new Set<string>(),
+        drainNestedOnly: true,
+        skipPostCleanup: true,
+        packageId,
+        hybridMode: true,
+        maxParallel: this.settings.maxParallelExtract || 2,
+        extractCpuPriority: this.settings.extractCpuPriority || "below_normal",
+        onLog: (level, message) => this.logExtractionForItems(pkg, items, "Hybrid-Extractor", level, message),
+        publishOutput: (commit) => this.chainPackageFileOp(packageId, commit),
+        onNestedArchiveExtracted: async () => {
+          const shouldAbortNested = (): boolean => Boolean(signal?.aborted || this.session.packages[packageId] !== pkg);
+          await this.flushExtractedMediaBatchToLibrary(packageId, pkg, shouldAbortNested);
+        },
+        onProgress: (progress) => {
+          if (progress.phase === "done") return;
+          if (progress.nestedPassDone === true) {
+            const doneAt = nowMs();
+            for (const [dirKey, dirItems] of nestedResolvedDirs.entries()) {
+              nestedTracker.markKeyDone(dirKey);
+              const startedAt = nestedStartTimes.get(dirKey) || doneAt;
+              const doneLabel = formatExtractDone(doneAt - startedAt);
+              for (const entry of dirItems) {
+                if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus)) continue;
+                entry.fullStatus = doneLabel;
+                entry.lastError = "";
+                entry.updatedAt = doneAt;
+                this.markItemDirty(entry.id, entry.packageId);
+              }
+            }
+            nestedResolvedDirs.clear();
+            nestedStartTimes.clear();
+            this.emitState(true);
+            return;
+          }
+          if (!progress.archiveName) return;
+          const now = nowMs();
+          const subdirMatch = resolveNestedParentItemsBySubdir(progress.archivePath, pkg.extractDir, items);
+          const resolveKey = subdirMatch ? subdirMatch.key : progress.archiveName;
+          if (subdirMatch && !nestedResolvedDirs.has(resolveKey)) {
+            nestedResolvedDirs.set(resolveKey, subdirMatch.items);
+            nestedStartTimes.set(resolveKey, now);
+          }
+          const tracked = nestedTracker.update(resolveKey, progress, now);
+          const dirItems = nestedResolvedDirs.get(resolveKey) || [];
+          for (const entry of dirItems) {
+            if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus) || entry.fullStatus === tracked.itemLabel) continue;
+            entry.fullStatus = tracked.itemLabel;
+            entry.updatedAt = now;
+            this.markItemDirty(entry.id, entry.packageId);
+          }
+          pkg.status = "extracting";
+          pkg.postProcessLabel = tracked.packageLabel;
+          pkg.updatedAt = now;
+          this.markPackageDirty(packageId);
+          this.emitState();
+        }
+      });
+      await this.refreshPackageOutputCount(pkg);
+      if (nestedResult.extracted > 0) {
+        const shouldAbortNested = (): boolean => Boolean(signal?.aborted || this.session.packages[packageId] !== pkg);
+        await this.flushExtractedMediaBatchToLibrary(packageId, pkg, shouldAbortNested);
+        const remainingGlobalFloor = await this.getExtractionDiskFloorBytesAsync(pkg.outputDir || this.settings.outputDir);
+        this.retryDiskWaitingPackages(nowMs(), true, { releaseDownloadBlock: remainingGlobalFloor === 0 });
+        this.lastDiskReserveProbeAt = 0;
+        this.probeDownloadDiskHeadroom(nowMs());
+      }
+      logger.info(`Hybrid-Extract Nested-Drain Ende: pkg=${pkg.name}, extracted=${nestedResult.extracted}, failed=${nestedResult.failed}`);
+      return nestedResult.extracted;
+    } catch (error) {
+      const errorText = String(error || "");
+      if (!errorText.includes("aborted:extract")) {
+        logger.warn(`Hybrid-Extract Nested-Drain Fehler: pkg=${pkg.name}, reason=${compactErrorText(error)}`);
+      }
+      return 0;
+    }
+  }
+
   private async runHybridExtraction(packageId: string, pkg: PackageEntry, items: DownloadItem[], signal?: AbortSignal): Promise<number> {
     const completedForDeobfuscation = items.filter((item) => item.status === "completed");
     await this.deobfuscateArchiveFiles(pkg, completedForDeobfuscation, signal);
     if (signal?.aborted) return 0;
+
+    if (await this.reconcilePackageStaleExtractionItemsAsync(pkg, items, true)) {
+      this.emitState();
+    }
 
     const findReadyStart = nowMs();
     const readyArchives = await this.findReadyArchiveSets(pkg);
@@ -17559,6 +19835,10 @@ export class DownloadManager extends EventEmitter {
         if (!previousFailure) {
           continue;
         }
+        if (isDiskSpaceExtractError(previousFailure.lastError)) {
+          failedArchiveStates.delete(archiveKey);
+          continue;
+        }
 
         const archiveItems = resolveArchiveItemsFromList(path.basename(archiveKey), completedItems);
         const allItemsStillInError = archiveItems.length > 0 && archiveItems.every((item) => isExtractErrorLabel(item.fullStatus));
@@ -17576,6 +19856,10 @@ export class DownloadManager extends EventEmitter {
     }
 
     if (readyArchives.size === 0) {
+      const drained = await this.drainPendingNestedArchivesHybrid(packageId, pkg, items, signal);
+      if (drained > 0) {
+        return drained;
+      }
       logger.info(`Hybrid-Extract: pkg=${pkg.name}, keine fertigen Archive-Sets`);
       return 0;
     }
@@ -17594,9 +19878,13 @@ export class DownloadManager extends EventEmitter {
     } catch {  }
     const archiveStems = new Set<string>();
     const validatedArchivePartCounts = new Map<string, number>();
+    const archiveCleanupTargetsByKey = new Map<string, string[]>();
+    const outputDirKey = pathKey(pkg.outputDir);
     for (const archiveKey of readyArchives) {
       const parts = collectArchiveCleanupTargets(archiveKey, dirFiles);
-      const validatedPartCount = await this.resolveArchivePartCount(archiveKey);
+      archiveCleanupTargetsByKey.set(archiveKey, parts);
+      const sameDir = Boolean(dirFiles && pathKey(path.dirname(archiveKey)) === outputDirKey);
+      const validatedPartCount = await this.resolveArchivePartCount(archiveKey, sameDir ? dirFiles : undefined);
       validatedArchivePartCounts.set(pathKey(archiveKey), validatedPartCount);
       validatedArchivePartCounts.set(path.basename(archiveKey).toLowerCase(), validatedPartCount);
       for (const part of parts) {
@@ -17633,12 +19921,16 @@ export class DownloadManager extends EventEmitter {
     const hybridItems = completedItems.filter(isHybridItem);
 
     if (hybridItems.length > 0 && hybridItems.every((item) => isExtractedLabel(item.fullStatus))) {
+      const drained = await this.drainPendingNestedArchivesHybrid(packageId, pkg, items, signal);
+      if (drained > 0) {
+        return drained;
+      }
       logger.info(`Hybrid-Extract: pkg=${pkg.name}, alle ${hybridItems.length} Items bereits entpackt, überspringe`);
       return 0;
     }
 
     for (const archiveKey of [...readyArchives]) {
-      const archiveParts = collectArchiveCleanupTargets(archiveKey, dirFiles);
+      const archiveParts = archiveCleanupTargetsByKey.get(archiveKey) ?? collectArchiveCleanupTargets(archiveKey, dirFiles);
       const archivePartNames = new Set<string>();
       archivePartNames.add(path.basename(archiveKey).toLowerCase());
       for (const part of archiveParts) {
@@ -17654,6 +19946,10 @@ export class DownloadManager extends EventEmitter {
       }
     }
     if (readyArchives.size === 0) {
+      const drained = await this.drainPendingNestedArchivesHybrid(packageId, pkg, items, signal);
+      if (drained > 0) {
+        return drained;
+      }
       logger.info(`Hybrid-Extract: pkg=${pkg.name}, alle fertigen Archive bereits entpackt`);
       return 0;
     }
@@ -17671,35 +19967,76 @@ export class DownloadManager extends EventEmitter {
     const autoRecoveredArchives = new Set<string>();
     const failedArchiveErrors = new Map<string, string>();
     const failedArchiveCategories = new Map<string, string>();
+    const diskSpaceArchives = new Set<string>();
+    const diskSpaceArchiveKeys = new Set<string>();
+    const extractedArchiveKeys = new Set<string>();
+    let maxDiskSpaceRequiredBytes = 0;
     const hybridResolvedItems = new Map<string, DownloadItem[]>();
     const hybridStartTimes = new Map<string, number>();
-    let hybridLastEmitAt = 0;
+    const hybridResumedNestedDirs = new Map<string, DownloadItem[]>();
+    const hybridStatusTracker = new ExtractionStatusTracker(readyArchives.size);
+
+    const newestHybridCompletionAt = hybridItems
+      .filter((item) => item.status === "completed" && !isExtractedLabel(item.fullStatus) && isArchiveLikePath(item.targetPath || item.fileName || ""))
+      .reduce((maxTs, item) => Math.max(maxTs, Number(item.updatedAt || 0)), 0);
 
     const allDownloaded = completedItems.length >= items.length;
+    const readyHybridItemIds = new Set<string>();
     let labelsChanged = false;
     for (const entry of completedItems) {
       if (isExtractedLabel(entry.fullStatus)) {
         continue;
       }
-      if (isExtractErrorLabel(entry.fullStatus)) {
-        continue;
-      }
       const belongsToReady = allDownloaded
         || hybridFileNames.has((entry.fileName || "").toLowerCase())
         || (entry.targetPath && hybridFileNames.has(path.basename(entry.targetPath).toLowerCase()));
+      if (belongsToReady) {
+        readyHybridItemIds.add(entry.id);
+      }
+      if (isExtractErrorLabel(entry.fullStatus)) {
+        if (!belongsToReady || !isRecoverableBareExtractError(entry)) {
+          continue;
+        }
+        entry.lastError = "";
+      }
       const targetLabel = belongsToReady ? "Entpacken - Ausstehend" : "Entpacken - Warten auf Parts";
       if (entry.fullStatus !== targetLabel) {
         entry.fullStatus = targetLabel;
         entry.updatedAt = nowMs();
+        this.markItemDirty(entry.id, entry.packageId);
         labelsChanged = true;
       }
+    }
+    if (allDownloaded && pkg.status !== "extracting") {
+      pkg.status = "extracting";
+      pkg.updatedAt = nowMs();
+      this.markPackageDirty(packageId);
+      labelsChanged = true;
     }
     if (labelsChanged) {
       this.emitState();
     }
 
+    if (readyArchives.size > 0) {
+      const minOuterNeededBytes = await this.computeMinOuterArchiveRequiredBytes(readyArchives, dirFiles);
+      if (minOuterNeededBytes > 0) {
+        this.extractionDiskNeededBytesByPackage.set(packageId, minOuterNeededBytes);
+        const probeDir = pkg.extractDir || pkg.outputDir;
+        try {
+          const info = await fs.promises.statfs(probeDir);
+          const freeBytes = Number(info.bavail) * Number(info.bsize);
+          const effectiveHeadroom = await this.getEffectiveDownloadDiskHeadroomBytesAsync(pkg.outputDir || probeDir);
+          if (Number.isFinite(freeBytes) && freeBytes < effectiveHeadroom) {
+            this.downloadDiskBlockedUntil = Math.max(this.downloadDiskBlockedUntil, nowMs() + 10_000);
+            logger.info(`Hybrid-Extract Speicherschutz aktiv: ${(freeBytes / 1024 ** 3).toFixed(1)} GB frei, Download-Untergrenze ${(effectiveHeadroom / 1024 ** 3).toFixed(1)} GB (Entpackbedarf ${(minOuterNeededBytes / 1024 ** 3).toFixed(1)} GB)`);
+          }
+        } catch {
+        }
+      }
+    }
+
     try {
-      await this.waitForCompletedArchiveFilesToSettle(pkg, hybridItems, signal, "hybrid");
+      await this.waitForCompletedArchiveFilesToSettle(pkg, hybridItems, signal, "hybrid", newestHybridCompletionAt);
       if (signal?.aborted) {
         return 0;
       }
@@ -17724,9 +20061,31 @@ export class DownloadManager extends EventEmitter {
         extractCpuPriority: this.settings.extractCpuPriority || "below_normal",
         onLog: (level, message) => this.logExtractionForItems(pkg, items, "Hybrid-Extractor", level, message),
         publishOutput: (commit) => this.chainPackageFileOp(packageId, commit),
+        onOuterArchiveExtracted: this.settings.cleanupMode === "delete"
+          ? async (archivePath) => {
+            await this.syncCleanupExtractedOuterArchive(packageId, pkg, archivePath, signal);
+          }
+          : undefined,
+        onNestedArchiveExtracted: async () => {
+          const shouldAbortNested = (): boolean => Boolean(signal?.aborted || this.session.packages[packageId] !== pkg);
+          await this.flushExtractedMediaBatchToLibrary(packageId, pkg, shouldAbortNested);
+        },
         onArchiveFailure: async (failure) => {
-          failedArchiveCategories.set(String(failure.archiveName || "").toLowerCase(), failure.category);
-          const failedArchiveKey = readyArchiveKeyByName.get(String(failure.archiveName || "").toLowerCase());
+          const archiveNameLower = String(failure.archiveName || "").toLowerCase();
+          failedArchiveCategories.set(archiveNameLower, failure.category);
+          const failedArchiveKey = readyArchiveKeyByName.get(archiveNameLower);
+          if (isDiskSpaceExtractError(failure.category, failure.errorText)) {
+            diskSpaceArchives.add(archiveNameLower);
+            if (failedArchiveKey) {
+              diskSpaceArchiveKeys.add(failedArchiveKey);
+              failedArchiveErrors.delete(failedArchiveKey);
+            }
+            const parsedRequired = parseRequiredDiskBytesFromExtractError(failure.errorText || "");
+            if (parsedRequired > maxDiskSpaceRequiredBytes) {
+              maxDiskSpaceRequiredBytes = parsedRequired;
+            }
+            return false;
+          }
           if (autoRecoveredArchives.has(failure.archiveName)) {
             return true;
           }
@@ -17742,6 +20101,7 @@ export class DownloadManager extends EventEmitter {
         onProgress: (progress) => {
           if (progress.phase === "preparing") {
             pkg.postProcessLabel = "Entpacken - Ausstehend";
+            this.markPackageDirty(packageId);
             this.emitState();
             return;
           }
@@ -17751,141 +20111,157 @@ export class DownloadManager extends EventEmitter {
             return;
           }
 
-          const currentCount = Math.max(0, Number(progress.current ?? 0));
-          const archiveFinished = progress.archiveDone === true;
-
-          if (progress.archiveName) {
-            if (!hybridResolvedItems.has(progress.archiveName)) {
-              const resolved = resolveArchiveItems(progress.archiveName);
-              hybridResolvedItems.set(progress.archiveName, resolved);
-              hybridStartTimes.set(progress.archiveName, nowMs());
-              if (resolved.length === 0) {
-                logger.warn(`resolveArchiveItems (hybrid): KEINE Items gefunden für archiveName="${progress.archiveName}", items.length=${items.length}, itemNames=[${items.map((i) => path.basename(i.targetPath || i.fileName || "?")).join(", ")}]`);
-              } else {
-                logger.info(`resolveArchiveItems (hybrid): ${resolved.length} Items für archiveName="${progress.archiveName}"`);
-                const initLabel = `Entpacken 0% · ${progress.archiveName}`;
-                const initAt = nowMs();
-                for (const entry of resolved) {
-                  if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus)) {
-                    continue;
-                  }
-                  if (!isExtractedLabel(entry.fullStatus)) {
-                    entry.fullStatus = initLabel;
-                    entry.updatedAt = initAt;
-                  }
-                }
-                hybridLastEmitAt = initAt;
-                this.emitState(true);
+          if (progress.nestedPassDone === true) {
+            const doneAt = nowMs();
+            for (const [dirKey, dirItems] of hybridResumedNestedDirs.entries()) {
+              hybridStatusTracker.markKeyDone(dirKey);
+              const startedAt = hybridStartTimes.get(dirKey) || doneAt;
+              const doneLabel = formatExtractDone(doneAt - startedAt);
+              for (const entry of dirItems) {
+                if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus)) continue;
+                entry.fullStatus = doneLabel;
+                entry.lastError = "";
+                entry.updatedAt = doneAt;
+                this.markItemDirty(entry.id, entry.packageId);
               }
+              hybridResolvedItems.delete(dirKey);
+              hybridStartTimes.delete(dirKey);
             }
-            const archItems = hybridResolvedItems.get(progress.archiveName) || [];
+            hybridResumedNestedDirs.clear();
+            this.emitState(true);
+            return;
+          }
+
+          if (!progress.archiveName) {
+            return;
+          }
+
+          const now = nowMs();
+          const archiveFinished = progress.archiveDone === true;
+          const isNestedProgress = progress.archiveName.startsWith("nested:");
+          const subdirMatch = isNestedProgress && !progress.parentArchiveName
+            ? resolveNestedParentItemsBySubdir(progress.archivePath, pkg.extractDir, items)
+            : null;
+          const resolveKey = isNestedProgress && progress.parentArchiveName
+            ? progress.parentArchiveName
+            : subdirMatch
+              ? subdirMatch.key
+              : progress.archiveName;
+
+          let justInitialized = false;
+          if (!hybridResolvedItems.has(resolveKey)) {
+            const resolved = subdirMatch
+              ? subdirMatch.items
+              : isNestedProgress && !progress.parentArchiveName
+                ? []
+                : resolveArchiveItems(resolveKey);
+            hybridResolvedItems.set(resolveKey, resolved);
+            if (subdirMatch) {
+              hybridResumedNestedDirs.set(resolveKey, resolved);
+            }
+            if (!hybridStartTimes.has(resolveKey)) {
+              hybridStartTimes.set(resolveKey, now);
+            }
+            if (resolved.length === 0 && !isNestedProgress) {
+              logger.warn(`resolveArchiveItems (hybrid): KEINE Items gefunden für archiveName="${progress.archiveName}", items.length=${items.length}, itemNames=[${items.map((i) => path.basename(i.targetPath || i.fileName || "?")).join(", ")}]`);
+            } else if (resolved.length > 0 && !isNestedProgress) {
+              logger.info(`resolveArchiveItems (hybrid): ${resolved.length} Items für archiveName="${progress.archiveName}"`);
+              justInitialized = true;
+            }
+          }
+
+          const archItems = hybridResolvedItems.get(resolveKey) || [];
+          const archiveNameLower = progress.archiveName.toLowerCase();
+          const isDiskSpaceFailure = archiveFinished
+            && progress.archiveSuccess === false
+            && (diskSpaceArchives.has(archiveNameLower) || isDiskSpaceExtractError(failedArchiveCategories.get(archiveNameLower)));
+          if (!isDiskSpaceFailure && !isNestedProgress) {
             this.recordArchiveOperation(
               pkg,
               progress,
               archItems,
-              failedArchiveCategories.get(progress.archiveName.toLowerCase()) || "",
+              failedArchiveCategories.get(archiveNameLower) || "",
               validatedArchivePartCounts.get(pathKey(progress.archivePath || ""))
-                || validatedArchivePartCounts.get(progress.archiveName.toLowerCase())
+                || validatedArchivePartCounts.get(archiveNameLower)
                 || Math.max(1, archItems.length)
             );
-
-            if (archiveFinished) {
-              const doneAt = nowMs();
-              const startedAt = hybridStartTimes.get(progress.archiveName) || doneAt;
-              const replacementQueued = progress.archiveSuccess === false && autoRecoveredArchives.has(progress.archiveName);
-              const doneLabel = progress.archiveSuccess === false
-                ? "Entpacken - Error"
-                : formatExtractDone(doneAt - startedAt);
-              const archiveKey = readyArchiveKeyByName.get(progress.archiveName.toLowerCase());
-              if (archiveKey && progress.archiveSuccess !== false) {
-                this.clearHybridArchiveState(packageId, archiveKey);
-              }
-              for (const entry of archItems) {
-                if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus)) continue;
-                entry.fullStatus = replacementQueued ? `Fertig (${humanSize(entry.downloadedBytes)})` : doneLabel;
-                if (progress.archiveSuccess === true) entry.lastError = "";
-                entry.updatedAt = doneAt;
-              }
-              hybridResolvedItems.delete(progress.archiveName);
-              hybridStartTimes.delete(progress.archiveName);
-              if (progress.archiveSuccess === true) this.queueExtractedArchiveCleanup(packageId);
-              const done = currentCount;
-              if (done < progress.total) {
-                pkg.postProcessLabel = `Entpacken (${done}/${progress.total}) - Nächstes Archiv...`;
-                this.emitState();
-              }
-            } else {
-              const archiveLabel = ` · ${progress.archiveName}`;
-              const elapsed = progress.elapsedMs && progress.elapsedMs >= 1000
-                ? ` · ${Math.floor(progress.elapsedMs / 1000)}s`
-                : "";
-              const archivePct = Math.max(0, Math.min(100, Math.floor(Number(progress.archivePercent ?? 0))));
-              const isFinalizing = archivePct >= 99;
-              let label: string;
-              if (progress.passwordFound) {
-                label = `Passwort gefunden · ${progress.archiveName}`;
-              } else if (extractionActivityLabel(progress)) {
-                label = `${extractionActivityLabel(progress)}${archiveLabel}${elapsed}`;
-              } else if (progress.passwordAttempt && progress.passwordTotal && progress.passwordTotal > 1) {
-                const pwPct = Math.round((progress.passwordAttempt / progress.passwordTotal) * 100);
-                label = `Passwort knacken: ${pwPct}% (${progress.passwordAttempt}/${progress.passwordTotal}) · ${progress.archiveName}`;
-              } else if (isFinalizing) {
-                label = `Finalisieren${archiveLabel}${elapsed}`;
-              } else {
-                label = `Entpacken ${archivePct}%${archiveLabel}${elapsed}`;
-              }
-              const updatedAt = nowMs();
-              for (const entry of archItems) {
-                if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus) || entry.fullStatus === label) continue;
-                entry.fullStatus = label;
-                entry.updatedAt = updatedAt;
-              }
-            }
           }
 
-          const activeArchive = !archiveFinished && Number(progress.archivePercent ?? 0) > 0 ? 1 : 0;
-          const currentDisplay = Math.max(0, Math.min(progress.total, progress.current + activeArchive));
-          if (progress.passwordFound) {
-            pkg.postProcessLabel = "Passwort gefunden";
-          } else if (extractionActivityLabel(progress)) {
-            pkg.postProcessLabel = `${extractionActivityLabel(progress)} · ${progress.archiveName}`;
-          } else if (progress.passwordAttempt && progress.passwordTotal && progress.passwordTotal > 1) {
-            const pwPct = Math.round((progress.passwordAttempt / progress.passwordTotal) * 100);
-            pkg.postProcessLabel = `Passwort knacken: ${pwPct}%`;
-          } else if (Number(progress.archivePercent ?? 0) >= 99) {
-            const archive = progress.archiveName ? ` · ${progress.archiveName}` : "";
-            const elapsed = progress.elapsedMs && progress.elapsedMs >= 1000
-              ? ` · ${Math.floor(progress.elapsedMs / 1000)}s`
-              : "";
-            pkg.postProcessLabel = `Finalisieren (${currentDisplay}/${progress.total})${archive}${elapsed}`;
+          const tracked = hybridStatusTracker.update(resolveKey, progress, now);
+
+          if (archiveFinished) {
+            const startedAt = hybridStartTimes.get(resolveKey) || now;
+            const replacementQueued = progress.archiveSuccess === false && autoRecoveredArchives.has(progress.archiveName);
+            const doneLabel = progress.archiveSuccess === false
+              ? (isDiskSpaceFailure ? DISK_SPACE_EXTRACT_WAIT_LABEL : "Entpacken - Error")
+              : formatExtractDone(now - startedAt);
+            const archiveKey = readyArchiveKeyByName.get(archiveNameLower);
+            if (archiveKey && progress.archiveSuccess !== false) {
+              extractedArchiveKeys.add(archiveKey);
+              this.clearHybridArchiveState(packageId, archiveKey);
+            } else if (archiveKey && isDiskSpaceFailure) {
+              this.clearHybridArchiveState(packageId, archiveKey);
+            }
+            for (const entry of archItems) {
+              if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus)) continue;
+              entry.fullStatus = replacementQueued ? `Fertig (${humanSize(entry.downloadedBytes)})` : doneLabel;
+              if (progress.archiveSuccess === true || isDiskSpaceFailure) {
+                entry.lastError = "";
+              } else if (!replacementQueued && archiveKey) {
+                entry.lastError = compactErrorText(failedArchiveErrors.get(archiveKey) || "Entpacken fehlgeschlagen");
+              }
+              entry.updatedAt = now;
+              this.markItemDirty(entry.id, entry.packageId);
+            }
+            hybridResolvedItems.delete(resolveKey);
+            hybridStartTimes.delete(resolveKey);
+            if (progress.archiveSuccess === true) this.queueExtractedArchiveCleanup(packageId);
           } else {
-            pkg.postProcessLabel = `Entpacken ${progress.percent}% (${currentDisplay}/${progress.total})`;
+            for (const entry of archItems) {
+              if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus) || entry.fullStatus === tracked.itemLabel) continue;
+              entry.fullStatus = tracked.itemLabel;
+              entry.updatedAt = now;
+              this.markItemDirty(entry.id, entry.packageId);
+            }
           }
 
-          const now = nowMs();
-          if (now - hybridLastEmitAt >= EXTRACT_PROGRESS_EMIT_INTERVAL_MS) {
-            hybridLastEmitAt = now;
-            for (const entry of items) {
-              if (entry.status === "completed" && entry.fullStatus === "Entpacken - Warten auf Parts") {
-                entry.fullStatus = "Entpacken - Ausstehend";
-                entry.updatedAt = now;
-              }
+          for (const entry of items) {
+            if (entry.status === "completed" && readyHybridItemIds.has(entry.id) && entry.fullStatus === "Entpacken - Warten auf Parts") {
+              entry.fullStatus = "Entpacken - Ausstehend";
+              entry.updatedAt = now;
+              this.markItemDirty(entry.id, entry.packageId);
             }
-            this.emitState();
           }
+
+          pkg.postProcessLabel = tracked.packageLabel;
+          if (items.every((entry) => entry.status === "completed" || entry.status === "failed" || entry.status === "cancelled")) {
+            pkg.status = "extracting";
+          }
+          pkg.updatedAt = now;
+          this.markPackageDirty(packageId);
+          this.emitState(archiveFinished || justInitialized);
         }
       });
       await this.refreshPackageOutputCount(pkg);
 
-      logger.info(`Hybrid-Extract Ende: pkg=${pkg.name}, extracted=${result.extracted}, failed=${result.failed}`);
+      logger.info(`Hybrid-Extract Ende: pkg=${pkg.name}, extracted=${result.extracted}, failed=${result.failed}, diskWait=${diskSpaceArchiveKeys.size}`);
       this.logPackageForPackage(pkg, "INFO", "Hybrid-Extract abgeschlossen", {
         extracted: result.extracted,
-        failed: result.failed
+        failed: result.failed,
+        diskWait: diskSpaceArchiveKeys.size
       });
       {
         let tried = this.hybridExtractedPaths.get(packageId);
         if (!tried) { tried = new Set(); this.hybridExtractedPaths.set(packageId, tried); }
-        for (const key of readyArchives) { tried.add(key); }
+        for (const key of readyArchives) {
+          if (diskSpaceArchiveKeys.has(key)) {
+            tried.delete(key);
+            continue;
+          }
+          if (extractedArchiveKeys.has(key) || failedArchiveErrors.has(key)) {
+            tried.add(key);
+          }
+        }
       }
       if (failedArchiveErrors.size > 0) {
         let failed = this.hybridFailedArchives.get(packageId);
@@ -17904,6 +20280,19 @@ export class DownloadManager extends EventEmitter {
             lastError: errorText,
             updatedAt: failedAt
           });
+        }
+      }
+      if (diskSpaceArchiveKeys.size > 0) {
+        this.noteExtractionNeedsDiskSpace(packageId, pkg, maxDiskSpaceRequiredBytes, result.lastError);
+      } else {
+        const hadExtractionGuard = this.extractionDiskNeededBytesByPackage.has(packageId);
+        const remainingFloor = await this.refreshExtractionDiskFloorForPackageAsync(packageId, pkg);
+        if (remainingFloor === 0) {
+          this.packageDiskRetryAfterByPackage.delete(packageId);
+          if (hadExtractionGuard) {
+            this.lastDiskReserveProbeAt = 0;
+            this.probeDownloadDiskHeadroom(nowMs());
+          }
         }
       }
       if (result.extracted > 0) {
@@ -18001,18 +20390,24 @@ export class DownloadManager extends EventEmitter {
         hybridTasks.add(hybridTask);
         this.packageHybridPostProcessTasks.set(packageId, hybridTasks);
       }
-      if (result.failed > 0) {
-        logger.warn(`Hybrid-Extract: ${result.failed} Archive fehlgeschlagen, werden erst nach echter Aenderung oder manuellem Retry erneut versucht`);
+      if (failedArchiveErrors.size > 0) {
+        logger.warn(`Hybrid-Extract: ${failedArchiveErrors.size} Archive fehlgeschlagen, werden erst nach echter Aenderung oder manuellem Retry erneut versucht`);
+      } else if (diskSpaceArchiveKeys.size > 0) {
+        logger.warn(`Hybrid-Extract: ${diskSpaceArchiveKeys.size} Archiv(e) warten auf Speicherplatz und werden automatisch erneut versucht`);
       }
 
+      const hasOnlyDiskSpaceFailures = result.failed > 0 && failedArchiveErrors.size === 0 && diskSpaceArchiveKeys.size > 0;
       const updatedAt = nowMs();
       for (const entry of hybridItems) {
-        if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus)) {
+        if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus) || isDiskSpaceWaitLabel(entry.fullStatus)) {
           continue;
         }
         const status = entry.fullStatus || "";
         if (/^Entpacken\b/i.test(status) || /^Passwort\b/i.test(status)) {
-          if (result.failed > 0) {
+          if (hasOnlyDiskSpaceFailures) {
+            entry.fullStatus = DISK_SPACE_EXTRACT_WAIT_LABEL;
+            entry.lastError = "";
+          } else if (result.failed > 0) {
             entry.fullStatus = "Entpacken - Error";
           } else if (result.extracted > 0) {
             entry.fullStatus = formatExtractDone(nowMs() - hybridExtractStartMs);
@@ -18038,12 +20433,28 @@ export class DownloadManager extends EventEmitter {
         }
         return 0;
       }
+      if (isDiskSpaceExtractError(errorText)) {
+        logger.warn(`Hybrid-Extract wartet auf Speicherplatz: pkg=${pkg.name}, reason=${compactErrorText(error)}`);
+        const waitAt = nowMs();
+        for (const entry of hybridItems) {
+          if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus || "")) continue;
+          if (/^Entpacken\b/i.test(entry.fullStatus || "") || /^Passwort\b/i.test(entry.fullStatus || "") || isDiskSpaceWaitLabel(entry.fullStatus || "")) {
+            entry.fullStatus = DISK_SPACE_EXTRACT_WAIT_LABEL;
+            entry.lastError = "";
+            entry.updatedAt = waitAt;
+            this.markItemDirty(entry.id, entry.packageId);
+          }
+        }
+        this.noteExtractionNeedsDiskSpace(packageId, pkg, 0, errorText);
+        return 0;
+      }
       logger.warn(`Hybrid-Extract Fehler: pkg=${pkg.name}, reason=${compactErrorText(error)}`);
       const errorAt = nowMs();
       for (const entry of hybridItems) {
         if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus || "")) continue;
         if (/^Entpacken\b/i.test(entry.fullStatus || "") || /^Passwort\b/i.test(entry.fullStatus || "")) {
           entry.fullStatus = `Entpacken - Error`;
+          entry.lastError = compactErrorText(error);
           entry.updatedAt = errorAt;
         }
       }
@@ -18063,6 +20474,7 @@ export class DownloadManager extends EventEmitter {
     const items = pkg.itemIds.map((id) => this.session.items[id]).filter(Boolean) as DownloadItem[];
 
     const recoveryStart = nowMs();
+    const recoveryCandidates: DownloadItem[] = [];
     for (const item of items) {
       if (isFinishedStatus(item.status)) {
         continue;
@@ -18087,65 +20499,102 @@ export class DownloadManager extends EventEmitter {
         item.updatedAt = nowMs();
         continue;
       }
-      const targetPath = item.targetPath;
+      recoveryCandidates.push(item);
+    }
+
+    if (recoveryCandidates.length > 0) {
+      const normalizedOutputDirKey = pathKey(path.resolve(pkg.outputDir));
+      let existingOutputFiles: Set<string> | null = null;
       try {
-        const stat = await fs.promises.stat(targetPath);
-        const latestItem = this.session.items[item.id];
-        if (!latestItem || this.activeTasks.has(item.id) || isFinishedStatus(latestItem.status)
-          || latestItem.status === "downloading" || latestItem.status === "validating"
-          || latestItem.status === "integrity_check" || latestItem.targetPath !== targetPath) {
-          continue;
-        }
-        const totalBytes = latestItem.totalBytes;
-        const minSize = expectedMinBytes(totalBytes, isLargeBinaryLikePath(latestItem.fileName || targetPath));
-        const persistedBytes = Math.max(0, Math.floor(Number(latestItem.downloadedBytes) || 0));
-        const preallocMismatchThreshold = resolvePreallocResumeMismatchThreshold(latestItem.fileName || targetPath || "");
-        const suspiciousPreallocFootprint = totalBytes != null
-          && totalBytes > 0
-          && stat.size >= minSize
-          && stat.size > persistedBytes + preallocMismatchThreshold;
-        if (stat.size >= minSize) {
-          if (suspiciousPreallocFootprint) {
-            logger.warn(
-              `Item-Recovery: ${latestItem.fileName} uebersprungen - pre-alloc-Verdacht ` +
-              `(stat=${humanSize(stat.size)}, bytes=${humanSize(persistedBytes)}, total=${humanSize(totalBytes)})`
-            );
-            try {
-              if (persistedBytes > 0) {
-                await fs.promises.truncate(targetPath, persistedBytes);
-              } else {
-                await fs.promises.rm(targetPath, { force: true });
-              }
-            } catch {
-            }
-            latestItem.status = "queued";
-            latestItem.attempts = 0;
-            latestItem.downloadedBytes = persistedBytes;
-            latestItem.progressPercent = totalBytes > 0
-              ? Math.max(0, Math.min(99, Math.floor((persistedBytes / totalBytes) * 100)))
-              : 0;
-            latestItem.speedBps = 0;
-            latestItem.fullStatus = "Wartet (Auto-Recovery: pre-alloc)";
-            latestItem.updatedAt = nowMs();
-            continue;
-          }
-          if (latestItem.downloadedBytes > 0 && latestItem.totalBytes && latestItem.totalBytes > 0
-            && stat.size >= minSize
-            && latestItem.downloadedBytes < latestItem.totalBytes * 0.95) {
-            logger.warn(`Item-Recovery: ${latestItem.fileName} uebersprungen - vermutlich pre-alloc (stat=${humanSize(stat.size)}, bytes=${humanSize(latestItem.downloadedBytes)}, total=${humanSize(latestItem.totalBytes)})`);
-            continue;
-          }
-          logger.info(`Item-Recovery: ${latestItem.fileName} war "${latestItem.status}" aber Datei existiert (${humanSize(stat.size)}), setze auf completed`);
-          latestItem.status = "completed";
-          latestItem.fullStatus = this.settings.autoExtract ? "Entpacken - Ausstehend" : `Fertig (${humanSize(stat.size)})`;
-          latestItem.downloadedBytes = stat.size;
-          latestItem.progressPercent = 100;
-          latestItem.speedBps = 0;
-          latestItem.updatedAt = nowMs();
-          this.recordRunOutcome(latestItem.id, "completed");
-        }
+        const entries = await fs.promises.readdir(pkg.outputDir, { withFileTypes: true });
+        existingOutputFiles = new Set(
+          entries.filter((entry) => entry.isFile()).map((entry) => entry.name.toLowerCase())
+        );
       } catch {
+        existingOutputFiles = null;
       }
+
+      const itemsToStat = existingOutputFiles
+        ? recoveryCandidates.filter((item) => {
+          const resolvedTarget = path.resolve(item.targetPath);
+          if (pathKey(path.dirname(resolvedTarget)) !== normalizedOutputDirKey) {
+            return true;
+          }
+          return existingOutputFiles!.has(path.basename(resolvedTarget).toLowerCase());
+        })
+        : recoveryCandidates;
+
+      const RECOVERY_STAT_CONCURRENCY = 8;
+      let recoveryIndex = 0;
+      const workerCount = Math.min(RECOVERY_STAT_CONCURRENCY, itemsToStat.length);
+      await Promise.all(Array.from({ length: workerCount }, async () => {
+        while (recoveryIndex < itemsToStat.length) {
+          if (signal?.aborted) {
+            return;
+          }
+          const item = itemsToStat[recoveryIndex];
+          recoveryIndex += 1;
+          const targetPath = item.targetPath;
+          try {
+            const stat = await fs.promises.stat(targetPath);
+            const latestItem = this.session.items[item.id];
+            if (!latestItem || this.activeTasks.has(item.id) || isFinishedStatus(latestItem.status)
+              || latestItem.status === "downloading" || latestItem.status === "validating"
+              || latestItem.status === "integrity_check" || latestItem.targetPath !== targetPath) {
+              continue;
+            }
+            const totalBytes = latestItem.totalBytes;
+            const minSize = expectedMinBytes(totalBytes, isLargeBinaryLikePath(latestItem.fileName || targetPath));
+            const persistedBytes = Math.max(0, Math.floor(Number(latestItem.downloadedBytes) || 0));
+            const preallocMismatchThreshold = resolvePreallocResumeMismatchThreshold(latestItem.fileName || targetPath || "");
+            const suspiciousPreallocFootprint = totalBytes != null
+              && totalBytes > 0
+              && stat.size >= minSize
+              && stat.size > persistedBytes + preallocMismatchThreshold;
+            if (stat.size >= minSize) {
+              if (suspiciousPreallocFootprint) {
+                logger.warn(
+                  `Item-Recovery: ${latestItem.fileName} uebersprungen - pre-alloc-Verdacht ` +
+                  `(stat=${humanSize(stat.size)}, bytes=${humanSize(persistedBytes)}, total=${humanSize(totalBytes)})`
+                );
+                try {
+                  if (persistedBytes > 0) {
+                    await fs.promises.truncate(targetPath, persistedBytes);
+                  } else {
+                    await fs.promises.rm(targetPath, { force: true });
+                  }
+                } catch {
+                }
+                latestItem.status = "queued";
+                latestItem.attempts = 0;
+                latestItem.downloadedBytes = persistedBytes;
+                latestItem.progressPercent = totalBytes > 0
+                  ? Math.max(0, Math.min(99, Math.floor((persistedBytes / totalBytes) * 100)))
+                  : 0;
+                latestItem.speedBps = 0;
+                latestItem.fullStatus = "Wartet (Auto-Recovery: pre-alloc)";
+                latestItem.updatedAt = nowMs();
+                continue;
+              }
+              if (latestItem.downloadedBytes > 0 && latestItem.totalBytes && latestItem.totalBytes > 0
+                && stat.size >= minSize
+                && latestItem.downloadedBytes < latestItem.totalBytes * 0.95) {
+                logger.warn(`Item-Recovery: ${latestItem.fileName} uebersprungen - vermutlich pre-alloc (stat=${humanSize(stat.size)}, bytes=${humanSize(latestItem.downloadedBytes)}, total=${humanSize(latestItem.totalBytes)})`);
+                continue;
+              }
+              logger.info(`Item-Recovery: ${latestItem.fileName} war "${latestItem.status}" aber Datei existiert (${humanSize(stat.size)}), setze auf completed`);
+              latestItem.status = "completed";
+              latestItem.fullStatus = this.settings.autoExtract ? "Entpacken - Ausstehend" : `Fertig (${humanSize(stat.size)})`;
+              latestItem.downloadedBytes = stat.size;
+              latestItem.progressPercent = 100;
+              latestItem.speedBps = 0;
+              latestItem.updatedAt = nowMs();
+              this.recordRunOutcome(latestItem.id, "completed");
+            }
+          } catch {
+          }
+        }
+      }));
     }
 
     const recoveryMs = nowMs() - recoveryStart;
@@ -18208,12 +20657,18 @@ export class DownloadManager extends EventEmitter {
     }
 
     const completedItems = items.filter((item) => item.status === "completed");
+    if (this.settings.autoExtract && failed === 0 && success > 0) {
+      if (await this.reconcilePackageStaleExtractionItemsAsync(pkg, completedItems, true)) {
+        this.emitState();
+      }
+    }
     const alreadyMarkedExtracted = completedItems.length > 0 && completedItems.every((item) => isExtractedLabel(item.fullStatus));
     let extractedCount = 0;
 
     if (this.settings.autoExtract && failed === 0 && success > 0 && !alreadyMarkedExtracted) {
       pkg.postProcessLabel = "Entpacken vorbereiten...";
       pkg.status = "extracting";
+      this.markPackageDirty(packageId);
       this.emitState();
 
       await this.deobfuscateArchiveFiles(pkg, completedItems, signal);
@@ -18228,15 +20683,13 @@ export class DownloadManager extends EventEmitter {
       const resolveArchiveItems = (archiveName: string): DownloadItem[] =>
         resolveArchiveItemsFromList(archiveName, completedItems);
 
-      let lastExtractEmitAt = 0;
       const emitExtractStatus = (text: string, force = false): void => {
         const now = nowMs();
-        if (!force && now - lastExtractEmitAt < EXTRACT_PROGRESS_EMIT_INTERVAL_MS) {
-          return;
-        }
-        lastExtractEmitAt = now;
+        pkg.status = "extracting";
         pkg.postProcessLabel = text || "Entpacken...";
-        this.emitState();
+        pkg.updatedAt = now;
+        this.markPackageDirty(packageId);
+        this.emitState(force);
       };
 
       const extractTimeoutMs = getPostExtractTimeoutMs();
@@ -18269,15 +20722,22 @@ export class DownloadManager extends EventEmitter {
         const autoRecoveredArchives = new Set<string>();
         const fullFailedArchiveErrors = new Map<string, string>();
         const fullFailedArchiveCategories = new Map<string, string>();
+        const fullDiskSpaceArchives = new Set<string>();
+        let maxFullDiskSpaceRequiredBytes = 0;
         const fullResolvedItems = new Map<string, DownloadItem[]>();
         const fullStartTimes = new Map<string, number>();
+        const fullResumedNestedDirs = new Map<string, DownloadItem[]>();
 
         const pendingSettleItems = completedItems.filter((item) => !isExtractedLabel(item.fullStatus) && !isExtractErrorLabel(item.fullStatus));
+        const newestFullCompletionAt = pendingSettleItems
+          .filter((item) => isArchiveLikePath(item.targetPath || item.fileName || ""))
+          .reduce((maxTs, item) => Math.max(maxTs, Number(item.updatedAt || 0)), 0);
         await this.waitForCompletedArchiveFilesToSettle(
           pkg,
           pendingSettleItems,
           extractAbortController.signal,
-          "full"
+          "full",
+          newestFullCompletionAt
         );
         if (extractAbortController.signal.aborted) {
           throw new Error(String(extractAbortController.signal.reason || "aborted:extract"));
@@ -18294,6 +20754,12 @@ export class DownloadManager extends EventEmitter {
           for (const entry of archiveItems) {
             fullExtractItemIds.add(entry.id);
           }
+        }
+        const fullMinOuterNeededBytes = fullArchiveSet.size > 0
+          ? await this.computeMinOuterArchiveRequiredBytes(fullArchiveSet)
+          : 0;
+        if (fullMinOuterNeededBytes > 0) {
+          this.extractionDiskNeededBytesByPackage.set(packageId, fullMinOuterNeededBytes);
         }
         const archiveSizes = await Promise.all([...fullArchiveSet].map(async (archivePath) => {
           try {
@@ -18312,6 +20778,10 @@ export class DownloadManager extends EventEmitter {
           diskLease.release();
         } catch (error) {
           if (error instanceof DiskCapacityError) {
+            const neededBytes = Math.max(fullMinOuterNeededBytes, error.event.requiredBytes || 0);
+            if (neededBytes > 0) {
+              this.extractionDiskNeededBytesByPackage.set(packageId, neededBytes);
+            }
             this.diskWaitEvents = [{ ...error.event, packageId }];
             const retryAt = error.event.retryAt;
             this.packageDiskRetryAfterByPackage.set(packageId, retryAt);
@@ -18339,6 +20809,7 @@ export class DownloadManager extends EventEmitter {
           entry.updatedAt = pendingAt;
         }
         this.emitState();
+        const fullStatusTracker = new ExtractionStatusTracker(fullArchiveSet.size);
         const result = await extractPackageArchives({
           packageDir: pkg.outputDir,
           targetDir: pkg.extractDir,
@@ -18358,8 +20829,27 @@ export class DownloadManager extends EventEmitter {
           extractCpuPriority: this.settings.extractCpuPriority || "below_normal",
           onLog: (level, message) => this.logExtractionForItems(pkg, completedItems, "Extractor", level, message),
           publishOutput: (commit) => this.chainPackageFileOp(packageId, commit),
+          onOuterArchiveExtracted: this.settings.cleanupMode === "delete"
+            ? async (archivePath) => {
+              await this.syncCleanupExtractedOuterArchive(packageId, pkg, archivePath, extractAbortController.signal);
+            }
+            : undefined,
+          onNestedArchiveExtracted: async () => {
+            const shouldAbortNested = (): boolean => Boolean(extractAbortController.signal.aborted || this.session.packages[packageId] !== pkg);
+            await this.flushExtractedMediaBatchToLibrary(packageId, pkg, shouldAbortNested);
+          },
           onArchiveFailure: async (failure) => {
-            fullFailedArchiveCategories.set(failure.archiveName.toLowerCase(), failure.category);
+            const archiveNameLower = failure.archiveName.toLowerCase();
+            fullFailedArchiveCategories.set(archiveNameLower, failure.category);
+            if (isDiskSpaceExtractError(failure.category, failure.errorText)) {
+              fullDiskSpaceArchives.add(archiveNameLower);
+              fullFailedArchiveErrors.delete(failure.archiveName);
+              const parsedRequired = parseRequiredDiskBytesFromExtractError(failure.errorText || "");
+              if (parsedRequired > maxFullDiskSpaceRequiredBytes) {
+                maxFullDiskSpaceRequiredBytes = parsedRequired;
+              }
+              return false;
+            }
             if (autoRecoveredArchives.has(failure.archiveName)) {
               return true;
             }
@@ -18367,7 +20857,7 @@ export class DownloadManager extends EventEmitter {
             if (changed > 0) {
               autoRecoveredArchives.add(failure.archiveName);
               fullFailedArchiveErrors.delete(failure.archiveName);
-              fullFailedArchiveCategories.delete(failure.archiveName.toLowerCase());
+              fullFailedArchiveCategories.delete(archiveNameLower);
               return true;
             }
             fullFailedArchiveErrors.set(
@@ -18378,6 +20868,7 @@ export class DownloadManager extends EventEmitter {
           onProgress: (progress) => {
             if (progress.phase === "preparing") {
               pkg.postProcessLabel = "Entpacken - Ausstehend";
+              this.markPackageDirty(packageId);
               this.emitState();
               return;
             }
@@ -18388,107 +20879,109 @@ export class DownloadManager extends EventEmitter {
               return;
             }
 
-            const currentCount = Math.max(0, Number(progress.current ?? 0));
-            const archiveFinished = progress.archiveDone === true;
-
-            if (progress.archiveName) {
-              if (!fullResolvedItems.has(progress.archiveName)) {
-                const resolved = resolveArchiveItems(progress.archiveName);
-                fullResolvedItems.set(progress.archiveName, resolved);
-                fullStartTimes.set(progress.archiveName, nowMs());
-                if (resolved.length === 0) {
-                  logger.warn(`resolveArchiveItems (full): KEINE Items für archiveName="${progress.archiveName}", completedItems=${completedItems.length}, names=[${completedItems.map((i) => path.basename(i.targetPath || i.fileName || "?")).join(", ")}]`);
-                } else {
-                  logger.info(`resolveArchiveItems (full): ${resolved.length} Items für archiveName="${progress.archiveName}"`);
-                  const initLabel = `Entpacken 0% · ${progress.archiveName}`;
-                  const initAt = nowMs();
-                  for (const entry of resolved) {
-                    if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus)) continue;
-                    entry.fullStatus = initLabel;
-                    entry.updatedAt = initAt;
-                  }
-                  emitExtractStatus(`Entpacken ${progress.percent}% · ${progress.archiveName}`, true);
+            if (progress.nestedPassDone === true) {
+              const doneAt = nowMs();
+              for (const [dirKey, dirItems] of fullResumedNestedDirs.entries()) {
+                fullStatusTracker.markKeyDone(dirKey);
+                const startedAt = fullStartTimes.get(dirKey) || doneAt;
+                const doneLabel = formatExtractDone(doneAt - startedAt);
+                for (const entry of dirItems) {
+                  if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus)) continue;
+                  entry.fullStatus = doneLabel;
+                  entry.lastError = "";
+                  entry.updatedAt = doneAt;
+                  this.markItemDirty(entry.id, entry.packageId);
                 }
+                fullResolvedItems.delete(dirKey);
+                fullStartTimes.delete(dirKey);
               }
-              const archiveItems = fullResolvedItems.get(progress.archiveName) || [];
+              fullResumedNestedDirs.clear();
+              this.emitState(true);
+              return;
+            }
+
+            if (!progress.archiveName) {
+              return;
+            }
+
+            const now = nowMs();
+            const archiveFinished = progress.archiveDone === true;
+            const isNestedProgress = progress.archiveName.startsWith("nested:");
+            const subdirMatch = isNestedProgress && !progress.parentArchiveName
+              ? resolveNestedParentItemsBySubdir(progress.archivePath, pkg.extractDir, completedItems)
+              : null;
+            const resolveKey = isNestedProgress && progress.parentArchiveName
+              ? progress.parentArchiveName
+              : subdirMatch
+                ? subdirMatch.key
+                : progress.archiveName;
+
+            let justInitialized = false;
+            if (!fullResolvedItems.has(resolveKey)) {
+              const resolved = subdirMatch
+                ? subdirMatch.items
+                : isNestedProgress && !progress.parentArchiveName
+                  ? []
+                  : resolveArchiveItems(resolveKey);
+              fullResolvedItems.set(resolveKey, resolved);
+              if (subdirMatch) {
+                fullResumedNestedDirs.set(resolveKey, resolved);
+              }
+              if (!fullStartTimes.has(resolveKey)) {
+                fullStartTimes.set(resolveKey, now);
+              }
+              if (resolved.length === 0 && !isNestedProgress) {
+                logger.warn(`resolveArchiveItems (full): KEINE Items für archiveName="${progress.archiveName}", completedItems=${completedItems.length}, names=[${completedItems.map((i) => path.basename(i.targetPath || i.fileName || "?")).join(", ")}]`);
+              } else if (resolved.length > 0 && !isNestedProgress) {
+                logger.info(`resolveArchiveItems (full): ${resolved.length} Items für archiveName="${progress.archiveName}"`);
+                justInitialized = true;
+              }
+            }
+
+            const archiveItems = fullResolvedItems.get(resolveKey) || [];
+            const archiveNameLower = progress.archiveName.toLowerCase();
+            const isDiskSpaceFailure = archiveFinished
+              && progress.archiveSuccess === false
+              && (fullDiskSpaceArchives.has(archiveNameLower) || isDiskSpaceExtractError(fullFailedArchiveCategories.get(archiveNameLower)));
+            if (!isDiskSpaceFailure && !isNestedProgress) {
               this.recordArchiveOperation(
                 pkg,
                 progress,
                 archiveItems,
-                fullFailedArchiveCategories.get(progress.archiveName.toLowerCase()) || "",
+                fullFailedArchiveCategories.get(archiveNameLower) || "",
                 fullArchivePartCounts.get(pathKey(progress.archivePath || ""))
-                  || fullArchivePartCounts.get(progress.archiveName.toLowerCase())
+                  || fullArchivePartCounts.get(archiveNameLower)
                   || Math.max(1, archiveItems.length)
               );
+            }
 
-              if (archiveFinished) {
-                const doneAt = nowMs();
-                const startedAt = fullStartTimes.get(progress.archiveName) || doneAt;
-                const replacementQueued = progress.archiveSuccess === false && autoRecoveredArchives.has(progress.archiveName);
-                const doneLabel = progress.archiveSuccess === false
-                  ? "Entpacken - Error"
-                  : formatExtractDone(doneAt - startedAt);
-                for (const entry of archiveItems) {
-                  if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus)) continue;
-                  entry.fullStatus = replacementQueued ? `Fertig (${humanSize(entry.downloadedBytes)})` : doneLabel;
-                  if (progress.archiveSuccess === true) entry.lastError = "";
-                  entry.updatedAt = doneAt;
-                }
-                fullResolvedItems.delete(progress.archiveName);
-                fullStartTimes.delete(progress.archiveName);
-                const done = currentCount;
-                if (done < progress.total) {
-                  emitExtractStatus(`Entpacken (${done}/${progress.total}) - Nächstes Archiv...`, true);
-                }
-              } else {
-                const archiveTag = progress.archiveName ? ` · ${progress.archiveName}` : "";
-                const elapsed = progress.elapsedMs && progress.elapsedMs >= 1000
-                  ? ` · ${Math.floor(progress.elapsedMs / 1000)}s`
-                  : "";
-                const archivePct = Math.max(0, Math.min(100, Math.floor(Number(progress.archivePercent ?? 0))));
-                const isFinalizing = archivePct >= 99;
-                let label: string;
-                if (progress.passwordFound) {
-                  label = `Passwort gefunden · ${progress.archiveName}`;
-                } else if (extractionActivityLabel(progress)) {
-                  label = `${extractionActivityLabel(progress)}${archiveTag}${elapsed}`;
-                } else if (progress.passwordAttempt && progress.passwordTotal && progress.passwordTotal > 1) {
-                  const pwPct = Math.round((progress.passwordAttempt / progress.passwordTotal) * 100);
-                  label = `Passwort knacken: ${pwPct}% (${progress.passwordAttempt}/${progress.passwordTotal}) · ${progress.archiveName}`;
-                } else if (isFinalizing) {
-                  label = `Finalisieren${archiveTag}${elapsed}`;
-                } else {
-                  label = `Entpacken ${archivePct}%${archiveTag}${elapsed}`;
-                }
-                const updatedAt = nowMs();
-                for (const entry of archiveItems) {
-                  if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus) || entry.fullStatus === label) continue;
-                  entry.fullStatus = label;
-                  entry.updatedAt = updatedAt;
-                }
+            const tracked = fullStatusTracker.update(resolveKey, progress, now);
+
+            if (archiveFinished) {
+              const startedAt = fullStartTimes.get(resolveKey) || now;
+              const replacementQueued = progress.archiveSuccess === false && autoRecoveredArchives.has(progress.archiveName);
+              const doneLabel = progress.archiveSuccess === false
+                ? (isDiskSpaceFailure ? DISK_SPACE_EXTRACT_WAIT_LABEL : "Entpacken - Error")
+                : formatExtractDone(now - startedAt);
+              for (const entry of archiveItems) {
+                if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus)) continue;
+                entry.fullStatus = replacementQueued ? `Fertig (${humanSize(entry.downloadedBytes)})` : doneLabel;
+                if (progress.archiveSuccess === true || isDiskSpaceFailure) entry.lastError = "";
+                entry.updatedAt = now;
+                this.markItemDirty(entry.id, entry.packageId);
+              }
+              fullResolvedItems.delete(resolveKey);
+              fullStartTimes.delete(resolveKey);
+            } else {
+              for (const entry of archiveItems) {
+                if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus) || entry.fullStatus === tracked.itemLabel) continue;
+                entry.fullStatus = tracked.itemLabel;
+                entry.updatedAt = now;
+                this.markItemDirty(entry.id, entry.packageId);
               }
             }
 
-            const archive = progress.archiveName ? ` · ${progress.archiveName}` : "";
-            const elapsed = progress.elapsedMs && progress.elapsedMs >= 1000
-              ? ` · ${Math.floor(progress.elapsedMs / 1000)}s`
-              : "";
-            const activeArchive = !archiveFinished && Number(progress.archivePercent ?? 0) > 0 ? 1 : 0;
-            const currentDisplay = Math.max(0, Math.min(progress.total, progress.current + activeArchive));
-            let overallLabel: string;
-            if (progress.passwordFound) {
-              overallLabel = `Passwort gefunden · ${progress.archiveName || ""}`;
-            } else if (extractionActivityLabel(progress)) {
-              overallLabel = `${extractionActivityLabel(progress)}${archive}${elapsed}`;
-            } else if (progress.passwordAttempt && progress.passwordTotal && progress.passwordTotal > 1) {
-              const pwPct = Math.round((progress.passwordAttempt / progress.passwordTotal) * 100);
-              overallLabel = `Passwort knacken: ${pwPct}% (${progress.passwordAttempt}/${progress.passwordTotal}) · ${progress.archiveName || ""}`;
-            } else if (Number(progress.archivePercent ?? 0) >= 99) {
-              overallLabel = `Finalisieren (${currentDisplay}/${progress.total})${archive}${elapsed}`;
-            } else {
-              overallLabel = `Entpacken ${progress.percent}% (${currentDisplay}/${progress.total})${archive}${elapsed}`;
-            }
-            emitExtractStatus(overallLabel);
+            emitExtractStatus(tracked.packageLabel, archiveFinished || justInitialized);
           }
         });
         await this.refreshPackageOutputCount(pkg);
@@ -18507,6 +21000,39 @@ export class DownloadManager extends EventEmitter {
           pkg.updatedAt = nowMs();
           logger.warn(`Post-Processing: pkg=${pkg.name}, Archivfehler automatisch auf Re-Download umgestellt`);
           return;
+        }
+
+        if (result.failed > 0 && fullFailedArchiveErrors.size === 0 && fullDiskSpaceArchives.size > 0) {
+          const waitAt = nowMs();
+          for (const entry of completedItems) {
+            if (isExtractedLabel(entry.fullStatus) || isExtractErrorLabel(entry.fullStatus)) {
+              continue;
+            }
+            if (fullExtractItemIds.has(entry.id) && !isDiskSpaceWaitLabel(entry.fullStatus)) {
+              entry.fullStatus = DISK_SPACE_EXTRACT_WAIT_LABEL;
+              entry.lastError = "";
+              entry.updatedAt = waitAt;
+            }
+          }
+          this.noteExtractionNeedsDiskSpace(packageId, pkg, maxFullDiskSpaceRequiredBytes, result.lastError);
+          pkg.postProcessLabel = undefined;
+          pkg.status = "queued";
+          pkg.updatedAt = waitAt;
+          this.persistSoon();
+          this.emitState();
+          return;
+        }
+
+        if (fullDiskSpaceArchives.size === 0) {
+          const hadExtractionGuard = this.extractionDiskNeededBytesByPackage.has(packageId);
+          const remainingFloor = await this.refreshExtractionDiskFloorForPackageAsync(packageId, pkg);
+          if (remainingFloor === 0) {
+            this.packageDiskRetryAfterByPackage.delete(packageId);
+            if (hadExtractionGuard) {
+              this.lastDiskReserveProbeAt = 0;
+              this.probeDownloadDiskHeadroom(nowMs());
+            }
+          }
         }
 
         if (result.failed > 0) {
@@ -18606,6 +21132,24 @@ export class DownloadManager extends EventEmitter {
           }
         }
         if (!timeoutHandled) {
+          if (isDiskSpaceExtractError(reasonRaw)) {
+            const waitAt = nowMs();
+            logger.warn(`Post-Processing Entpacken wartet auf Speicherplatz: pkg=${pkg.name}, reason=${compactErrorText(error)}`);
+            for (const entry of completedItems) {
+              if (entry.status === "completed" && !isExtractedLabel(entry.fullStatus) && !isExtractErrorLabel(entry.fullStatus)) {
+                entry.fullStatus = DISK_SPACE_EXTRACT_WAIT_LABEL;
+                entry.lastError = "";
+                entry.updatedAt = waitAt;
+              }
+            }
+            this.noteExtractionNeedsDiskSpace(packageId, pkg, 0, reasonRaw);
+            pkg.postProcessLabel = undefined;
+            pkg.status = "queued";
+            pkg.updatedAt = waitAt;
+            this.persistSoon();
+            this.emitState();
+            return;
+          }
           const reason = compactErrorText(error);
           logger.error(`Post-Processing Entpacken Exception: pkg=${pkg.name}, reason=${reason}`);
           for (const entry of completedItems) {

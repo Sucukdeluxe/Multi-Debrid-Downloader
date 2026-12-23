@@ -170,6 +170,8 @@
 .history-row {
   align-items: center;
   display: grid;
+  grid-template-columns: var(--history-grid-template);
+  min-width: var(--history-min-width);
 }
 
 .history-table > .history-table-header {
@@ -212,6 +214,7 @@
 }
 
 .history-row-group {
+  flex: 0 0 auto;
   min-width: 100%;
   width: max-content;
 }
@@ -264,6 +267,7 @@
 .history-row {
   border-bottom: 1px solid var(--ui-border);
   color: var(--ui-text-secondary);
+  contain: layout style;
   height: 48px;
 }
 
@@ -330,7 +334,7 @@
 
 .history-status {
   border: 1px solid var(--ui-border);
-  border-radius: 999px;
+  border-radius: 5px;
   display: inline-flex;
   font-size: 12px;
   font-weight: 600;
@@ -413,6 +417,7 @@
   background: color-mix(in srgb, var(--ui-input) 76%, var(--ui-panel));
   border-bottom: 1px solid var(--ui-border);
   border-top: 1px solid color-mix(in srgb, var(--ui-accent) 28%, var(--ui-border));
+  min-width: var(--history-min-width);
 }
 
 .history-detail-cell {

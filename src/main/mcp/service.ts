@@ -93,7 +93,10 @@ export class McpService {
         this.config.enabled = false;
         if (this.secrets.current) { this.secrets.revocations.push(this.secrets.current); this.secrets.current = null; }
       }
-      if (this.config.enabled) void this.connect(this.revision);
+      if (this.config.enabled) {
+        this.ensureCredentials();
+        void this.connect(this.revision);
+      }
       this.scheduleRevocations();
     } catch { this.secrets = { current: null, revocations: [] }; this.config.enabled = false; this.connection = "blocked"; this.error = "MCP-Konfiguration oder geschützter Schlüssel konnte nicht gelesen werden."; }
   }
@@ -185,6 +188,20 @@ export class McpService {
     })().finally(() => { this.revocationTask = null; this.scheduleRevocations(); });
     return this.revocationTask;
   }
+  private ensureCredentials(persist = true): McpCredentials {
+    if (this.closed) throw new Error("MCP wurde beendet.");
+    if (!this.config.enabled) throw new Error("MCP ist nicht aktiviert.");
+    if (this.secrets.current) return this.secrets.current;
+    if (!safeStorage.isEncryptionAvailable()) throw new Error("MCP benötigt sichere lokale Schlüsselverschlüsselung.");
+    this.secrets.current = {
+      installationId: crypto.randomUUID(),
+      agentToken: crypto.randomBytes(32).toString("base64url"),
+      clientToken: crypto.randomBytes(32).toString("base64url"),
+      relayUrl: this.config.relayUrl
+    };
+    if (persist) this.persist();
+    return this.secrets.current;
+  }
   private async activate(): Promise<void> {
     if (!this.config.enabled) return;
     this.startup = new AbortController();
@@ -193,11 +210,7 @@ export class McpService {
     this.error = null;
     await this.revokePending();
     signal.throwIfAborted();
-    if (!this.secrets.current) {
-      this.secrets.current = { installationId: crypto.randomUUID(), agentToken: crypto.randomBytes(32).toString("base64url"), clientToken: crypto.randomBytes(32).toString("base64url"), relayUrl: this.config.relayUrl };
-      this.persist();
-    }
-    const credentials = this.secrets.current;
+    const credentials = this.ensureCredentials();
     const response = await fetch(`${credentials.relayUrl}/v1/installations`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...credentials, relayUrl: undefined, kind: "downloader", name: this.config.name }), redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) });
     await response.body?.cancel();
     if (!response.ok && response.status !== 409) throw new Error("MCP-Registrierung fehlgeschlagen.");
@@ -253,12 +266,15 @@ export class McpService {
       await this.stopAgent();
       if (revision !== this.revision) return this.getStatus();
       const old = this.secrets.current;
-      if (old && (rotate || !next.enabled || old.relayUrl !== next.relayUrl)) {
+      const shouldReplace = Boolean(old && (rotate || !next.enabled || old.relayUrl !== next.relayUrl));
+      if (next.enabled && !safeStorage.isEncryptionAvailable()) throw new Error("MCP benötigt sichere lokale Schlüsselverschlüsselung.");
+      if (shouldReplace && old) {
         if (this.secrets.revocations.length >= 128) throw new Error("Zu viele ausstehende Schlüsselwiderrufe. Netzwerkverbindung wiederherstellen.");
         this.secrets.revocations.push(old);
         this.secrets.current = null;
       }
       this.config = next;
+      if (next.enabled) this.ensureCredentials(false);
       this.persist();
       this.connection = next.enabled ? "connecting" : "disabled";
       this.error = null;
@@ -271,8 +287,7 @@ export class McpService {
     return operation;
   }
   connectionCode(): string {
-    if (!this.config.enabled || !this.secrets.current) throw new Error("MCP ist nicht aktiviert.");
-    const credentials = this.secrets.current;
+    const credentials = this.ensureCredentials();
     return `media-mcp:v1:${Buffer.from(JSON.stringify({ v: 1, url: `${credentials.relayUrl}/mcp/${credentials.installationId}`, installationId: credentials.installationId, kind: "downloader", name: this.config.name, token: credentials.clientToken })).toString("base64url")}`;
   }
   async shutdown(): Promise<void> {

@@ -1,4 +1,4 @@
-import { useState, useSyncExternalStore, type ReactElement, type ReactNode } from "react";
+import { memo, useCallback, useState, useSyncExternalStore, type ReactElement, type ReactNode } from "react";
 import { ContextInfoButton } from "../ui/ContextInfoButton";
 import { AppHeader } from "./AppHeader";
 import { AppSidebar } from "./AppSidebar";
@@ -41,7 +41,7 @@ export interface AppShellProps {
   onSidebarCollapsedChange: (collapsed: boolean) => void;
 }
 
-export function AppShell({
+export const AppShell = memo(function AppShell({
   activeView,
   onViewChange,
   sidebar,
@@ -65,12 +65,12 @@ export function AppShell({
   const responsiveSidebarCollapsed = responsiveMode !== "full" && !responsiveSidebarExpanded;
   const effectiveSidebarCollapsed = sidebarCollapsed || responsiveSidebarCollapsed;
 
-  const setSidebarCollapsed = (collapsed: boolean): void => {
+  const setSidebarCollapsed = useCallback((collapsed: boolean): void => {
     if (responsiveMode !== "full") {
       setResponsiveSidebarExpanded(!collapsed);
     }
     onSidebarCollapsedChange(collapsed);
-  };
+  }, [onSidebarCollapsedChange, responsiveMode]);
 
   return (
     <div
@@ -103,4 +103,4 @@ export function AppShell({
       </div>
     </div>
   );
-}
+});

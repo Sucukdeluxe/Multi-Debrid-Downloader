@@ -1,4 +1,4 @@
-import type { ReactElement, ReactNode } from "react";
+import { memo, type ReactElement, type ReactNode } from "react";
 import { Icon } from "../ui/Icon";
 
 export interface AppSidebarProps {
@@ -9,7 +9,7 @@ export interface AppSidebarProps {
   onCollapsedChange: (collapsed: boolean) => void;
 }
 
-export function AppSidebar({
+export const AppSidebar = memo(function AppSidebar({
   children,
   status,
   collapsed,
@@ -36,4 +36,4 @@ export function AppSidebar({
       </button>
     </aside>
   );
-}
+});

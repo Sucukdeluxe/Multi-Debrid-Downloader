@@ -1,4 +1,4 @@
-import type { ReactElement, ReactNode } from "react";
+import { memo, type ReactElement, type ReactNode } from "react";
 
 export interface OverlayHostProps {
   confirm?: ReactNode;
@@ -20,7 +20,7 @@ export interface OverlayHostProps {
   dropOverlay?: ReactNode;
 }
 
-export function OverlayHost({
+export const OverlayHost = memo(function OverlayHost({
   confirm,
   backupPassphrase,
   onlineBackup,
@@ -60,4 +60,4 @@ export function OverlayHost({
       {dropOverlay}
     </div>
   );
-}
+});

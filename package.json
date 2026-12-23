@@ -1,6 +1,6 @@
 {
   "name": "multi-debrid-downloader",
-  "version": "2.0.213",
+  "version": "2.0.214",
   "description": "Desktop downloader",
   "main": "build/main/main/main.js",
   "author": "Sucukdeluxe",
@@ -104,6 +104,10 @@
       {
         "from": "resources/process-host-worker.cjs",
         "to": "process-host-worker.cjs"
+      },
+      {
+        "from": "resources/download-stream-worker.cjs",
+        "to": "download-stream-worker.cjs"
       },
       {
         "from": "resources/licenses",

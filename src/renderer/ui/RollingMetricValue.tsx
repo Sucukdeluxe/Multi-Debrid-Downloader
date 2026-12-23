@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactElement } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactElement } from "react";
 
 export type RollingMetricDirection = "up" | "down" | "none";
 
@@ -15,6 +15,7 @@ interface RollingMetricTransition {
 }
 
 const useMetricLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
+const ROLLING_ANIMATION_COOLDOWN_MS = 380;
 
 export function getRollingMetricDirection(previous: number, next: number): RollingMetricDirection {
   if (next > previous) return "up";
@@ -26,9 +27,11 @@ export function shouldAnimateRollingMetric(previousValue: string, nextValue: str
   return previousValue !== nextValue;
 }
 
-export function RollingMetricValue({ numericValue, value }: RollingMetricValueProps): ReactElement {
+export const RollingMetricValue = memo(function RollingMetricValue({ numericValue, value }: RollingMetricValueProps): ReactElement {
   const previousRef = useRef({ numericValue, value });
   const sequenceRef = useRef(0);
+  const lastAnimationAtRef = useRef(0);
+  const activeTransitionRef = useRef(false);
   const outgoingRef = useRef<HTMLSpanElement>(null);
   const incomingRef = useRef<HTMLSpanElement>(null);
   const [transition, setTransition] = useState<RollingMetricTransition | null>(null);
@@ -39,9 +42,22 @@ export function RollingMetricValue({ numericValue, value }: RollingMetricValuePr
     if (!shouldAnimateRollingMetric(previous.value, value)) return;
     const direction = getRollingMetricDirection(previous.numericValue, numericValue);
     if (direction === "none") {
+      activeTransitionRef.current = false;
       setTransition(null);
       return;
     }
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const reducedMotion = typeof window !== "undefined" && typeof window.matchMedia === "function"
+      && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reducedMotion || activeTransitionRef.current || now - lastAnimationAtRef.current < ROLLING_ANIMATION_COOLDOWN_MS) {
+      if (activeTransitionRef.current) {
+        activeTransitionRef.current = false;
+        setTransition(null);
+      }
+      return;
+    }
+    lastAnimationAtRef.current = now;
+    activeTransitionRef.current = true;
     sequenceRef.current += 1;
     setTransition({ direction, from: previous.value, id: sequenceRef.current, to: value });
   }, [numericValue, value]);
@@ -60,8 +76,15 @@ export function RollingMetricValue({ numericValue, value }: RollingMetricValuePr
     ], options);
     let active = true;
     Promise.all([outgoing.finished, incoming.finished]).then(() => {
-      if (active) setTransition((current) => current?.id === transition.id ? null : current);
-    }).catch(() => {});
+      if (active) {
+        activeTransitionRef.current = false;
+        setTransition((current) => current?.id === transition.id ? null : current);
+      }
+    }).catch(() => {
+      if (active) {
+        activeTransitionRef.current = false;
+      }
+    });
     return () => {
       active = false;
       outgoing.cancel();
@@ -76,4 +99,4 @@ export function RollingMetricValue({ numericValue, value }: RollingMetricValuePr
         : <span aria-hidden="true" className="downloads-rolling-value-layer">{value}</span>}
     </strong>
   );
-}
+});

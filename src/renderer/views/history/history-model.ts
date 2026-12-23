@@ -83,9 +83,17 @@ export function mergeLiveHistoryEntry(
 ): HistoryEntry[] {
   const maxEntries = limits.maxEntries > 0 ? Math.min(limits.maxEntries, 100_000) : 500;
   const cutoff = limits.maxAgeDays > 0 ? nowMs - limits.maxAgeDays * 86_400_000 : 0;
-  const merged = [incoming, ...entries.filter((entry) => entry.id !== incoming.id)];
-  const retained = cutoff > 0 ? merged.filter((entry) => entry.completedAt >= cutoff) : merged;
-  return retained.length > maxEntries ? retained.slice(0, maxEntries) : retained;
+  const result: HistoryEntry[] = [];
+  if (cutoff <= 0 || incoming.completedAt >= cutoff) {
+    result.push(incoming);
+  }
+  for (let i = 0; i < entries.length && result.length < maxEntries; i += 1) {
+    const entry = entries[i];
+    if (entry.id === incoming.id) continue;
+    if (cutoff > 0 && entry.completedAt < cutoff) continue;
+    result.push(entry);
+  }
+  return result;
 }
 
 export const HISTORY_TABLE_COLUMN_IDS = ["name", "status", "size", "hoster", "started", "completed"] as const;
@@ -337,26 +345,43 @@ function normalizeSearch(value: string, language: HistoryLanguage): string {
   return value.trim().toLocaleLowerCase(locales[language]);
 }
 
+const FAST_HTTP_HOST_RE = /^https?:\/\/([a-z0-9.-]+)(?::\d+)?(?:[/?#]|$)/i;
+const historyHosterCache = new WeakMap<string[], string>();
+const historyRowCache = new WeakMap<HistoryViewEntry, { de?: HistoryRow; en?: HistoryRow }>();
+const historySearchTextCache = new WeakMap<HistoryViewEntry, { de?: string; en?: string }>();
+
 export function deriveHistoryHoster(urls: string[] | undefined): string {
+  if (!urls || urls.length === 0) return "\u2014";
+  const cached = historyHosterCache.get(urls);
+  if (cached !== undefined) return cached;
   const hostnames: string[] = [];
   const seen = new Set<string>();
-  for (const raw of urls ?? []) {
-    try {
-      const url = new URL(raw);
-      if (url.protocol !== "http:" && url.protocol !== "https:") {
+  for (let i = 0; i < urls.length; i += 1) {
+    const raw = urls[i];
+    const fast = FAST_HTTP_HOST_RE.exec(raw);
+    let hostname = "";
+    if (fast) {
+      hostname = fast[1].toLowerCase();
+    } else {
+      try {
+        const url = new URL(raw);
+        if (url.protocol !== "http:" && url.protocol !== "https:") {
+          continue;
+        }
+        hostname = url.hostname.toLocaleLowerCase("de-DE");
+      } catch {
         continue;
       }
-      const hostname = url.hostname.toLocaleLowerCase("de-DE");
-      if (!hostname || seen.has(hostname)) {
-        continue;
-      }
-      seen.add(hostname);
-      hostnames.push(hostname);
-    } catch {
+    }
+    if (!hostname || seen.has(hostname)) {
       continue;
     }
+    seen.add(hostname);
+    hostnames.push(hostname);
   }
-  return hostnames.length > 0 ? hostnames.join(", ") : "—";
+  const result = hostnames.length > 0 ? hostnames.join(", ") : "\u2014";
+  historyHosterCache.set(urls, result);
+  return result;
 }
 
 export function deriveHistoryStartAt(entry: Pick<HistoryViewEntry, "completedAt" | "durationSeconds" | "startedAt">): number {
@@ -370,8 +395,13 @@ export function deriveHistoryStartAt(entry: Pick<HistoryViewEntry, "completedAt"
 }
 
 function toHistoryRow(entry: HistoryViewEntry, language: HistoryLanguage): HistoryRow {
+  let byLang = historyRowCache.get(entry);
+  if (byLang) {
+    const cached = byLang[language];
+    if (cached) return cached;
+  }
   const hoster = deriveHistoryHoster(entry.urls);
-  const providerLabel = entry.provider ? providerLabels[entry.provider] : "—";
+  const providerLabel = entry.provider ? providerLabels[entry.provider] : "\u2014";
   const startAt = deriveHistoryStartAt(entry);
   const downloadDurationSeconds = Math.max(0, entry.downloadDurationSeconds ?? entry.durationSeconds ?? 0);
   const averageBytesPerSecond = downloadDurationSeconds > 0 ? entry.downloadedBytes / downloadDurationSeconds : 0;
@@ -379,7 +409,7 @@ function toHistoryRow(entry: HistoryViewEntry, language: HistoryLanguage): Histo
     || entry.downloadEndedAt !== undefined
     || entry.postProcessStartedAt !== undefined
     || entry.totalDurationSeconds !== undefined;
-  return {
+  const row: HistoryRow = {
     ...entry,
     language,
     hoster,
@@ -389,7 +419,7 @@ function toHistoryRow(entry: HistoryViewEntry, language: HistoryLanguage): Histo
     startedLabel: formatTimestamp(startAt, language),
     completedLabel: formatTimestamp(entry.completedAt, language),
     durationLabel: formatHistoryDuration(downloadDurationSeconds),
-    averageSpeedLabel: downloadDurationSeconds > 0 ? formatSpeed(averageBytesPerSecond, language === "en" ? "en-US" : "de-DE") : "—",
+    averageSpeedLabel: downloadDurationSeconds > 0 ? formatSpeed(averageBytesPerSecond, language === "en" ? "en-US" : "de-DE") : "\u2014",
     statusLabel: statusLabels[language][entry.status],
     hasStructuredLifecycle,
     downloadEndedLabel: formatTimestamp(entry.downloadEndedAt, language),
@@ -402,6 +432,12 @@ function toHistoryRow(entry: HistoryViewEntry, language: HistoryLanguage): Histo
     failurePhaseLabel: failurePhaseLabel(entry, language),
     failureCountsLabel: failureCountsLabel(entry, language)
   };
+  if (!byLang) {
+    byLang = {};
+    historyRowCache.set(entry, byLang);
+  }
+  byLang[language] = row;
+  return row;
 }
 
 export function filterHistoryRows(
@@ -415,16 +451,16 @@ export function filterHistoryRows(
 }
 
 interface HistoryMatchAnalysis {
-  entries: HistoryViewEntry[];
+  entries: readonly HistoryViewEntry[];
   ids: string[];
-  entriesById: Map<string, HistoryViewEntry>;
+  entriesById: Map<string, HistoryViewEntry> | null;
   pageSource: HistoryPageSource;
 }
 
 interface HistorySourceAnalysis {
   dayStart: number;
   counts: HistoryFilterCounts;
-  searchTexts: string[];
+  allIds: string[];
   matchKey: string;
   match: HistoryMatchAnalysis;
 }
@@ -445,13 +481,24 @@ function createHistoryFilterCounts(): HistoryFilterCounts {
   };
 }
 
-function createHistorySearchText(entry: HistoryViewEntry, language: HistoryLanguage): string {
-  return [
-    entry.name,
-    entry.outputDir,
-    entry.provider ? providerLabels[entry.provider] : "",
-    ...(entry.urls ?? [])
-  ].join("\n").toLocaleLowerCase(locales[language]);
+function getHistorySearchText(entry: HistoryViewEntry, language: HistoryLanguage): string {
+  let byLang = historySearchTextCache.get(entry);
+  if (byLang) {
+    const cached = byLang[language];
+    if (cached !== undefined) return cached;
+  }
+  const provider = entry.provider ? providerLabels[entry.provider] : "";
+  const urls = entry.urls;
+  const raw = urls && urls.length > 0
+    ? `${entry.name}\n${entry.outputDir}\n${provider}\n${urls.join("\n")}`
+    : `${entry.name}\n${entry.outputDir}\n${provider}`;
+  const text = raw.toLocaleLowerCase(locales[language]);
+  if (!byLang) {
+    byLang = {};
+    historySearchTextCache.set(entry, byLang);
+  }
+  byLang[language] = text;
+  return text;
 }
 
 function createHistoryMatchAnalysis(
@@ -460,35 +507,79 @@ function createHistoryMatchAnalysis(
   normalizedQuery: string,
   window: HistoryTimeWindow,
   language: HistoryLanguage,
-  searchTexts: string[],
   counts?: HistoryFilterCounts,
-  populateSearchTexts = false
+  allIdsOut?: string[]
 ): HistoryMatchAnalysis {
+  const isAll = filter === "all";
+  const hasQuery = normalizedQuery.length > 0;
+  if (isAll && !hasQuery) {
+    const ids = allIdsOut ?? new Array<string>(entries.length);
+    if (counts) {
+      counts.all = entries.length;
+      for (let index = 0; index < entries.length; index += 1) {
+        const entry = entries[index];
+        if (!allIdsOut) ids[index] = entry.id;
+        else ids.push(entry.id);
+        const completedAt = entry.completedAt;
+        if (completedAt >= window.weekStart && completedAt < window.tomorrowStart) {
+          counts.week += 1;
+          if (completedAt >= window.todayStart) counts.today += 1;
+        } else if (completedAt < window.weekStart) {
+          counts.older += 1;
+        }
+        counts[entry.status] += 1;
+      }
+    } else if (!allIdsOut) {
+      for (let index = 0; index < entries.length; index += 1) {
+        ids[index] = entries[index].id;
+      }
+    }
+    return {
+      entries,
+      ids,
+      entriesById: null,
+      pageSource: { entries, language }
+    };
+  }
+
   const matchingEntries: HistoryViewEntry[] = [];
   const ids: string[] = [];
-  const entriesById = new Map<string, HistoryViewEntry>();
   for (let index = 0; index < entries.length; index += 1) {
     const entry = entries[index];
-    const searchText = populateSearchTexts ? createHistorySearchText(entry, language) : searchTexts[index];
-    if (populateSearchTexts) searchTexts.push(searchText);
+    if (allIdsOut) allIdsOut.push(entry.id);
     if (counts) {
       counts.all += 1;
-      if (entry.completedAt >= window.todayStart && entry.completedAt < window.tomorrowStart) counts.today += 1;
-      if (entry.completedAt >= window.weekStart && entry.completedAt < window.tomorrowStart) counts.week += 1;
-      if (entry.completedAt < window.weekStart) counts.older += 1;
+      const completedAt = entry.completedAt;
+      if (completedAt >= window.weekStart && completedAt < window.tomorrowStart) {
+        counts.week += 1;
+        if (completedAt >= window.todayStart) counts.today += 1;
+      } else if (completedAt < window.weekStart) {
+        counts.older += 1;
+      }
       counts[entry.status] += 1;
     }
-    if (!matchesTemporalFilter(entry, filter, window) || (normalizedQuery && !searchText.includes(normalizedQuery))) continue;
+    if (!matchesTemporalFilter(entry, filter, window)) continue;
+    if (hasQuery && !getHistorySearchText(entry, language).includes(normalizedQuery)) continue;
     matchingEntries.push(entry);
     ids.push(entry.id);
-    entriesById.set(entry.id, entry);
   }
   return {
     entries: matchingEntries,
     ids,
-    entriesById,
+    entriesById: null,
     pageSource: { entries: matchingEntries, language }
   };
+}
+
+function ensureMatchEntriesById(match: HistoryMatchAnalysis): Map<string, HistoryViewEntry> {
+  if (match.entriesById) return match.entriesById;
+  const map = new Map<string, HistoryViewEntry>();
+  const entries = match.entries;
+  for (let i = 0; i < entries.length; i += 1) {
+    map.set(entries[i].id, entries[i]);
+  }
+  match.entriesById = map;
+  return map;
 }
 
 function getHistoryAnalysis(
@@ -504,22 +595,25 @@ function getHistoryAnalysis(
   const cached = historySourceCache.get(entries);
   if (cached?.dayStart === window.todayStart) {
     if (cached.matchKey === matchKey) return cached;
-    const next = {
+    const match = filter === "all" && normalizedQuery.length === 0
+      ? { entries, ids: cached.allIds, entriesById: null, pageSource: { entries, language } }
+      : createHistoryMatchAnalysis(entries, filter, normalizedQuery, window, language);
+    const next: HistorySourceAnalysis = {
       ...cached,
       matchKey,
-      match: createHistoryMatchAnalysis(entries, filter, normalizedQuery, window, language, cached.searchTexts)
+      match
     };
     historySourceCache.set(entries, next);
     return next;
   }
   const counts = createHistoryFilterCounts();
-  const searchTexts: string[] = [];
-  const analysis = {
+  const allIds: string[] = [];
+  const analysis: HistorySourceAnalysis = {
     dayStart: window.todayStart,
     counts,
-    searchTexts,
+    allIds,
     matchKey,
-    match: createHistoryMatchAnalysis(entries, filter, normalizedQuery, window, language, searchTexts, counts, true)
+    match: createHistoryMatchAnalysis(entries, filter, normalizedQuery, window, language, counts, allIds)
   };
   historySourceCache.set(entries, analysis);
   return analysis;
@@ -541,11 +635,35 @@ export function buildHistoryViewModel(
   const analysis = getHistoryAnalysis(availableEntries, filter, query, now, language);
   const selected: string[] = [];
   let restorableSelected = false;
-  for (const id of selectedIds) {
-    const entry = analysis.match.entriesById.get(id);
-    if (!entry) continue;
-    selected.push(id);
-    if ((entry.urls?.length ?? 0) > 0) restorableSelected = true;
+  const requestedIds = Array.isArray(selectedIds) ? selectedIds : [...selectedIds];
+  if (requestedIds.length > 0) {
+    if (!analysis.match.entriesById && requestedIds.length <= 4) {
+      const remaining = new Set(requestedIds);
+      const matched = new Map<string, HistoryViewEntry>();
+      const matchEntries = analysis.match.entries;
+      for (let i = 0; i < matchEntries.length && remaining.size > 0; i += 1) {
+        const entry = matchEntries[i];
+        if (remaining.delete(entry.id)) {
+          matched.set(entry.id, entry);
+        }
+      }
+      for (let i = 0; i < requestedIds.length; i += 1) {
+        const id = requestedIds[i];
+        const entry = matched.get(id);
+        if (!entry) continue;
+        selected.push(id);
+        if ((entry.urls?.length ?? 0) > 0) restorableSelected = true;
+      }
+    } else {
+      const entriesById = ensureMatchEntriesById(analysis.match);
+      for (let i = 0; i < requestedIds.length; i += 1) {
+        const id = requestedIds[i];
+        const entry = entriesById.get(id);
+        if (!entry) continue;
+        selected.push(id);
+        if ((entry.urls?.length ?? 0) > 0) restorableSelected = true;
+      }
+    }
   }
   return {
     rows: analysis.match.entries,

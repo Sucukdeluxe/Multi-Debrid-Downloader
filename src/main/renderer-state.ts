@@ -50,9 +50,9 @@ function singleAccount(
   };
 }
 
-export function createRendererAccounts(settings: AppSettings): RendererAccount[] {
+export function createRendererAccounts(settings: AppSettings, precomputedRedactions?: readonly string[]): RendererAccount[] {
   const accounts: RendererAccount[] = [];
-  const redactions = collectAccountStatusRedactionValues(settings);
+  const redactions = precomputedRedactions ?? collectAccountStatusRedactionValues(settings);
   const realDebridAccounts = getRealDebridAccounts(settings);
   for (const account of realDebridAccounts) {
     const status = safeStatus(settings.debridAccountStatuses[account.id], redactions);
@@ -159,9 +159,18 @@ export function createRendererAccounts(settings: AppSettings): RendererAccount[]
   return accounts;
 }
 
-export function createRendererSettings(settings: AppSettings): RendererSettings {
-  const configuredProviders = [...new Set(createRendererAccounts(settings).map((account) => account.provider))];
-  const redactions = collectAccountStatusRedactionValues(settings);
+export function createRendererSettings(
+  settings: AppSettings,
+  precomputedAccounts?: readonly RendererAccount[],
+  precomputedRedactions?: readonly string[]
+): RendererSettings {
+  const redactions = precomputedRedactions ?? collectAccountStatusRedactionValues(settings);
+  const resolvedAccounts = precomputedAccounts ?? createRendererAccounts(settings, redactions);
+  const configuredProviders = [...new Set(resolvedAccounts.map((account) => account.provider))];
+  const rawUsageRules = settings.accountUsageRules;
+  const clonedUsageRules = rawUsageRules && Object.keys(rawUsageRules).length > 0
+    ? structuredClone(rawUsageRules)
+    : {};
   return {
     language: settings.language,
     realDebridUseWebLogin: settings.realDebridUseWebLogin,
@@ -178,7 +187,7 @@ export function createRendererSettings(settings: AppSettings): RendererSettings 
     rememberToken: settings.rememberToken,
     configuredProviders,
     providerOrder: [...settings.providerOrder],
-    accountUsageRules: structuredClone(settings.accountUsageRules ?? {}),
+    accountUsageRules: clonedUsageRules,
     providerPrimary: settings.providerPrimary,
     providerSecondary: settings.providerSecondary,
     providerTertiary: settings.providerTertiary,
@@ -287,8 +296,10 @@ export function createRendererSettings(settings: AppSettings): RendererSettings 
 }
 
 export function createRendererState(settings: AppSettings): { settings: RendererSettings; accounts: RendererAccount[] } {
+  const redactions = collectAccountStatusRedactionValues(settings);
+  const accounts = createRendererAccounts(settings, redactions);
   return {
-    settings: createRendererSettings(settings),
-    accounts: createRendererAccounts(settings)
+    settings: createRendererSettings(settings, accounts, redactions),
+    accounts
   };
 }

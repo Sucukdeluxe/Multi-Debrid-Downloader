@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactElement, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useState, type ReactElement, type ReactNode } from "react";
 import type {
   StatisticsMetric,
   StatisticsProviderScope,
@@ -106,7 +106,7 @@ function emptyProviderMessage(model: StatisticsViewModel): string {
   return "In der aktuellen Queue sind noch keine Providerwerte vorhanden.";
 }
 
-function StatisticsMetricCard({
+const StatisticsMetricCard = memo(function StatisticsMetricCard({
   label,
   metric,
   kind
@@ -122,7 +122,14 @@ function StatisticsMetricCard({
       <span className="statistics-kpi-source">{metric.sourceLabel}</span>
     </article>
   );
-}
+}, (prev, next) => (
+  prev.label === next.label
+  && prev.kind === next.kind
+  && prev.metric.value === next.metric.value
+  && prev.metric.available === next.metric.available
+  && prev.metric.sourceLabel === next.metric.sourceLabel
+  && prev.metric.tone === next.metric.tone
+));
 
 export function StatisticsSidebar({ model, actions }: Pick<StatisticsViewProps, "model" | "actions">): ReactElement {
   return (
@@ -165,7 +172,7 @@ export function StatisticsSidebarStatus({ model }: Pick<StatisticsViewProps, "mo
   );
 }
 
-function StatisticsDetailGrid({
+const StatisticsDetailGrid = memo(function StatisticsDetailGrid({
   model,
   chart
 }: Pick<StatisticsViewProps, "model" | "chart">): ReactElement {
@@ -178,9 +185,9 @@ function StatisticsDetailGrid({
   }, [model.range]);
 
   const activeAccountId = pinnedAccountId ?? highlightedAccountId;
-  const togglePinAccount = (accountId: string): void => {
+  const togglePinAccount = useCallback((accountId: string): void => {
     setPinnedAccountId((prev) => (prev === accountId ? null : accountId));
-  };
+  }, []);
 
   const usageHeading = model.usageKind === "accounts" ? "Accounts" : "Provider";
   const usageColumnHeading = model.usageKind === "accounts" ? "Account" : "Provider";
@@ -264,7 +271,9 @@ function StatisticsDetailGrid({
       </section>
     </div>
   );
-}
+}, (prev, next) => (
+  prev.model === next.model && (next.model.chart.kind === "volume" || prev.chart === next.chart)
+));
 
 export function StatisticsContent({ model, actions, chart }: StatisticsViewProps): ReactElement {
   return (

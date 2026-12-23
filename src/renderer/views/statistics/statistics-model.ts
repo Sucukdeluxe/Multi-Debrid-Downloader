@@ -156,8 +156,14 @@ function localHourStart(epochMs: number): number {
 }
 
 function parseDayKeyToLocalDate(dayKey: string): Date {
-  const [year, month, day] = dayKey.split("-").map((part) => Number(part));
+  const year = Number(dayKey.slice(0, 4));
+  const month = Number(dayKey.slice(5, 7));
+  const day = Number(dayKey.slice(8, 10));
   return new Date(year || 1970, Math.max(0, (month || 1) - 1), day || 1, 0, 0, 0, 0);
+}
+
+function formatLocalDayKey(date: Date): string {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
 }
 
 function formatDayShortLabel(date: Date, includeWeekday: boolean): string {
@@ -199,6 +205,20 @@ function assignColorsAndShares(rows: StatisticsProviderRow[]): StatisticsProvide
   }));
 }
 
+const nonEmptyRecordCache = new WeakMap<Record<string, unknown>, boolean>();
+
+function hasAnyRecordKey(record: Record<string, unknown>): boolean {
+  const cached = nonEmptyRecordCache.get(record);
+  if (cached !== undefined) return cached;
+  let hasAny = false;
+  for (const _ in record) {
+    hasAny = true;
+    break;
+  }
+  nonEmptyRecordCache.set(record, hasAny);
+  return hasAny;
+}
+
 function deriveSessionState(snapshot: UiSnapshot): StatisticsSessionState {
   if (snapshot.session.paused) {
     return "paused";
@@ -206,23 +226,60 @@ function deriveSessionState(snapshot: UiSnapshot): StatisticsSessionState {
   if (snapshot.session.running) {
     return "active";
   }
-  const hasItems = Object.keys(snapshot.session.items).length > 0;
+  const hasItems = hasAnyRecordKey(snapshot.session.items);
   const summary = snapshot.summary;
   const hasSummary = Boolean(summary && normalizeCount(summary.success) + normalizeCount(summary.failed) + normalizeCount(summary.cancelled) > 0);
   return hasItems || hasSummary ? "idle" : "empty";
 }
 
-function countQueueResults(items: DownloadItem[]): { completed: number; failed: number } {
+interface SessionItemsProjection {
+  completed: number;
+  failed: number;
+  providers: StatisticsProviderRow[];
+}
+
+const sessionItemsProjectionCache = new WeakMap<Record<string, DownloadItem>, SessionItemsProjection>();
+
+function projectSessionItems(items: Record<string, DownloadItem>): SessionItemsProjection {
+  const cached = sessionItemsProjectionCache.get(items);
+  if (cached) return cached;
   let completed = 0;
   let failed = 0;
-  for (const item of items) {
+  const providers = new Map<DebridProvider, StatisticsProviderRow>();
+  for (const key in items) {
+    const item = items[key];
+    if (!item) continue;
     if (item.status === "completed") {
       completed += 1;
     } else if (item.status === "failed") {
       failed += 1;
     }
+    if (!item.provider) continue;
+    let row = providers.get(item.provider);
+    if (!row) {
+      row = {
+        id: item.provider,
+        label: item.providerLabel?.trim() || providerLabels[item.provider],
+        bytes: 0,
+        completed: 0,
+        failed: 0
+      };
+      providers.set(item.provider, row);
+    }
+    row.bytes += normalizeNonNegative(item.downloadedBytes);
+    if (item.status === "completed") {
+      row.completed = (row.completed ?? 0) + 1;
+    } else if (item.status === "failed") {
+      row.failed = (row.failed ?? 0) + 1;
+    }
   }
-  return { completed, failed };
+  const projection: SessionItemsProjection = {
+    completed,
+    failed,
+    providers: assignColorsAndShares(sortProviderRows([...providers.values()]))
+  };
+  sessionItemsProjectionCache.set(items, projection);
+  return projection;
 }
 
 function countSummaryResults(summary: DownloadSummary): { completed: number; failed: number } {
@@ -237,34 +294,6 @@ function successRateMetric(completed: number, failed: number, sourceLabel: strin
   return terminal > 0
     ? availableMetric((completed / terminal) * 100, sourceLabel)
     : unavailableMetric("Keine abgeschlossenen oder fehlgeschlagenen Ergebnisse");
-}
-
-function deriveQueueProviders(items: DownloadItem[]): StatisticsProviderRow[] {
-  const providers = new Map<DebridProvider, StatisticsProviderRow>();
-  for (const item of items) {
-    if (!item.provider) {
-      continue;
-    }
-    const existing = providers.get(item.provider);
-    const row = existing ?? {
-      id: item.provider,
-      label: item.providerLabel?.trim() || providerLabels[item.provider],
-      bytes: 0,
-      completed: 0,
-      failed: 0
-    };
-    if (!existing && item.providerLabel?.trim()) {
-      row.label = item.providerLabel.trim();
-    }
-    row.bytes += normalizeNonNegative(item.downloadedBytes);
-    if (item.status === "completed") {
-      row.completed = (row.completed ?? 0) + 1;
-    } else if (item.status === "failed") {
-      row.failed = (row.failed ?? 0) + 1;
-    }
-    providers.set(item.provider, row);
-  }
-  return assignColorsAndShares(sortProviderRows([...providers.values()]));
 }
 
 function deriveUsageProviders(
@@ -511,7 +540,7 @@ function buildDailyChart(
     cursor.setHours(0, 0, 0, 0);
     cursor.setDate(cursor.getDate() - (dayCount - 1));
     for (let i = 0; i < dayCount; i += 1) {
-      keys.push(getProviderUsageDayKey(cursor.getTime()));
+      keys.push(formatLocalDayKey(cursor));
       cursor.setDate(cursor.getDate() + 1);
     }
   } else {
@@ -602,7 +631,7 @@ function buildDailyChart(
 
       const cursor = new Date(firstDate.getTime());
       while (cursor.getTime() <= todayDate.getTime()) {
-        keys.push(getProviderUsageDayKey(cursor.getTime()));
+        keys.push(formatLocalDayKey(cursor));
         cursor.setDate(cursor.getDate() + 1);
       }
     }
@@ -696,6 +725,20 @@ function recordedDaysMessage(label: string, coveredDays: number): string {
     : `${label}: ${coveredDays} erfasste Tage werden bis heute zusammengefasst.`;
 }
 
+interface StatisticsViewModelCacheEntry {
+  ledger: StatisticsLedger | null | undefined;
+  rolling: UiSnapshot["stats"]["rolling24Hours"];
+  sessionState: StatisticsSessionState;
+  timeBucket: string | number;
+  extraKey: string;
+  itemsRef: Record<string, DownloadItem> | null;
+  summaryRef: DownloadSummary | null;
+  providerTotalUsageRef: Partial<Record<DebridProvider, number>> | null;
+  result: StatisticsViewModel;
+}
+
+const statisticsViewModelCache: Partial<Record<StatisticsRange, StatisticsViewModelCacheEntry>> = {};
+
 export function buildStatisticsViewModel(
   snapshot: UiSnapshot,
   range: StatisticsRange,
@@ -709,6 +752,23 @@ export function buildStatisticsViewModel(
   if (range === "last24") {
     const rolling = snapshot.stats.rolling24Hours;
     const minuteTrackingStartedAt = ledger?.minuteTrackingStartedAt;
+    const hasFullCoverage = typeof minuteTrackingStartedAt === "number"
+      && Number.isFinite(minuteTrackingStartedAt)
+      && minuteTrackingStartedAt > 0
+      && nowMs - minuteTrackingStartedAt >= 24 * HOUR_MS;
+    const currentHourMs = localHourStart(nowMs);
+    const extraKey = hasFullCoverage ? "1" : "0";
+    const cached = statisticsViewModelCache.last24;
+    if (
+      cached
+      && cached.ledger === ledger
+      && cached.rolling === rolling
+      && cached.sessionState === sessionState
+      && cached.timeBucket === currentHourMs
+      && cached.extraKey === extraKey
+    ) {
+      return cached.result;
+    }
     const rollingPureBytesOnly = (() => {
       const start = getProviderUsageDayKey(nowMs - (24 * HOUR_MS));
       const end = getProviderUsageDayKey(nowMs);
@@ -720,11 +780,6 @@ export function buildStatisticsViewModel(
         return !d || (d.completedFiles === 0 && d.failedFiles === 0 && d.activeDownloadMs === 0);
       }) && (rolling?.downloadedBytes ?? 0) === 0 && ledgerHours.length === 0;
     })();
-    const hasFullCoverage = typeof minuteTrackingStartedAt === "number"
-      && Number.isFinite(minuteTrackingStartedAt)
-      && minuteTrackingStartedAt > 0
-      && nowMs - minuteTrackingStartedAt >= 24 * HOUR_MS;
-    const currentHourMs = localHourStart(nowMs);
     const startHourMs = currentHourMs - (23 * HOUR_MS);
     const hoursAgg = aggregateStatisticsHours(ledgerHours, startHourMs, currentHourMs);
     const mergedAccounts = hoursAgg.accounts.length > 0
@@ -748,7 +803,7 @@ export function buildStatisticsViewModel(
       false
     );
     const hasHourlyMetrics = !rollingPureBytesOnly && (hoursAgg.hasOutcomes || hoursAgg.activeDownloadMs > 0);
-    return {
+    const result: StatisticsViewModel = {
       range,
       coverage: "partial",
       message: hasFullCoverage
@@ -778,9 +833,31 @@ export function buildStatisticsViewModel(
       chart,
       errorResetAvailable: false
     };
+    statisticsViewModelCache.last24 = {
+      ledger,
+      rolling,
+      sessionState,
+      timeBucket: currentHourMs,
+      extraKey,
+      itemsRef: null,
+      summaryRef: null,
+      providerTotalUsageRef: null,
+      result
+    };
+    return result;
   }
 
   if (range === "today" || range === "week" || range === "month") {
+    const timeBucket = range === "today" ? localHourStart(nowMs) : getProviderUsageDayKey(nowMs);
+    const cached = statisticsViewModelCache[range];
+    if (
+      cached
+      && cached.ledger === ledger
+      && cached.sessionState === sessionState
+      && cached.timeBucket === timeBucket
+    ) {
+      return cached.result;
+    }
     const days = range === "today" ? 1 : range === "week" ? 7 : 30;
     const aggregate = aggregateStatisticsRange(ledger, days, nowMs);
     const label = range === "today" ? "Heute" : range === "week" ? "Letzte sieben Tage" : "Letzte 30 Tage";
@@ -821,7 +898,7 @@ export function buildStatisticsViewModel(
       );
     }
 
-    return {
+    const result: StatisticsViewModel = {
       range,
       coverage: "partial",
       message: range === "today"
@@ -835,15 +912,41 @@ export function buildStatisticsViewModel(
       chart,
       errorResetAvailable: false
     };
+    statisticsViewModelCache[range] = {
+      ledger,
+      rolling: undefined,
+      sessionState,
+      timeBucket,
+      extraKey: "",
+      itemsRef: null,
+      summaryRef: null,
+      providerTotalUsageRef: null,
+      result
+    };
+    return result;
   }
 
   if (range === "all") {
+    const dayKey = getProviderUsageDayKey(nowMs);
+    const extraKey = `${snapshot.stats.totalDownloadedAllTime}:${snapshot.stats.totalFilesAllTime}`;
+    const providerTotalUsage = snapshot.settings.providerTotalUsageBytes;
+    const cached = statisticsViewModelCache.all;
+    if (
+      cached
+      && cached.ledger === ledger
+      && cached.sessionState === sessionState
+      && cached.timeBucket === dayKey
+      && cached.extraKey === extraKey
+      && cached.providerTotalUsageRef === providerTotalUsage
+    ) {
+      return cached.result;
+    }
     const aggregate = aggregateStatisticsRange(ledger, null, nowMs);
     const detailsAvailable = !isPureBytesOnlyWindow(ledger, null, aggregate, nowMs);
     const hasAccounts = aggregate.accounts.length > 0;
     const providerRows = hasAccounts
       ? deriveAccountRows(aggregate.accounts, Math.max(aggregate.downloadedBytes, snapshot.stats.totalDownloadedAllTime), aggregate.providers, detailsAvailable)
-      : deriveUsageProviders(snapshot.settings.providerTotalUsageBytes, aggregate.providers, detailsAvailable);
+      : deriveUsageProviders(providerTotalUsage, aggregate.providers, detailsAvailable);
     const colorLookup = buildColorLookup(providerRows);
     const chart = buildDailyChart(
       ledgerDays,
@@ -854,7 +957,7 @@ export function buildStatisticsViewModel(
       colorLookup
     );
     const recordedMetrics = aggregateMetrics(aggregate, "Seit Beginn der Statistikaufzeichnung", detailsAvailable);
-    return {
+    const result: StatisticsViewModel = {
       range,
       coverage: "partial",
       message: "Datenmenge und Dateien stammen aus den Gesamtzählern; Ergebnisse und Durchschnitt seit Beginn der Statistikaufzeichnung.",
@@ -872,13 +975,36 @@ export function buildStatisticsViewModel(
       chart,
       errorResetAvailable: false
     };
+    statisticsViewModelCache.all = {
+      ledger,
+      rolling: undefined,
+      sessionState,
+      timeBucket: dayKey,
+      extraKey,
+      itemsRef: null,
+      summaryRef: null,
+      providerTotalUsageRef: providerTotalUsage,
+      result
+    };
+    return result;
   }
 
-  const items = Object.values(snapshot.session.items);
-  const queueResults = countQueueResults(items);
+  const itemsRef = snapshot.session.items;
   const runInProgress = snapshot.session.running || snapshot.session.paused;
+  const extraKey = `${runInProgress ? 1 : 0}:${snapshot.stats.totalDownloaded}:${snapshot.stats.totalFilesSession}`;
+  const cachedSession = statisticsViewModelCache.session;
+  if (
+    cachedSession
+    && cachedSession.itemsRef === itemsRef
+    && cachedSession.summaryRef === snapshot.summary
+    && cachedSession.sessionState === sessionState
+    && cachedSession.extraKey === extraKey
+  ) {
+    return cachedSession.result;
+  }
+  const projectedItems = projectSessionItems(itemsRef);
   const useSummary = !runInProgress && snapshot.summary !== null;
-  const results = useSummary ? countSummaryResults(snapshot.summary as DownloadSummary) : queueResults;
+  const results = useSummary ? countSummaryResults(snapshot.summary as DownloadSummary) : projectedItems;
   const resultSource = useSummary ? "Letzter beendeter Lauf" : "Aktuelle Queue";
   const failed = results.failed;
   const summaryAverage = useSummary && results.completed + results.failed > 0
@@ -887,7 +1013,7 @@ export function buildStatisticsViewModel(
       ? "Während des laufenden Durchgangs nicht als Gesamtwert verfügbar"
       : "Kein beendeter Lauf mit Ergebnissen verfügbar");
 
-  return {
+  const result: StatisticsViewModel = {
     range,
     coverage: "partial",
     message: useSummary
@@ -903,7 +1029,7 @@ export function buildStatisticsViewModel(
     },
     providerScope: "current-queue",
     usageKind: "providers",
-    providers: deriveQueueProviders(items),
+    providers: projectedItems.providers,
     chart: {
       kind: "bandwidth",
       granularity: "live",
@@ -912,6 +1038,18 @@ export function buildStatisticsViewModel(
       buckets: [],
       maxBucketBytes: 0
     },
-    errorResetAvailable: queueResults.failed > 0
+    errorResetAvailable: projectedItems.failed > 0
   };
+  statisticsViewModelCache.session = {
+    ledger: undefined,
+    rolling: undefined,
+    sessionState,
+    timeBucket: 0,
+    extraKey,
+    itemsRef,
+    summaryRef: snapshot.summary,
+    providerTotalUsageRef: null,
+    result
+  };
+  return result;
 }

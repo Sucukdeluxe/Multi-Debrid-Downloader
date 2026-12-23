@@ -63,7 +63,7 @@ import { flushPackageLogs, getPackageLogPath, initPackageLogs, shutdownPackageLo
 import { flushSessionLog, initSessionLog, getSessionLogPath, shutdownSessionLog } from "./session-log";
 import { flushDiagnosticLogWrites } from "./diagnostic-log-writer";
 import { MegaWebFallback } from "./mega-web-fallback";
-import { acquirePersistenceBarrier, addHistoryEntry, addHistoryEntryForRetentionAsync, cancelPendingAsyncSaves, clearHistory, createFileRollback, createHistoryRollback, createStoragePaths, flushPendingHistorySaves, hasPendingHistorySaves, loadHistory, loadHistoryForRetention, loadSessionWithStatus, loadSettings, normalizeHistoryEntry, normalizeLoadedSession, normalizeLoadedSessionTransientFields, normalizeSettings, removeHistoryEntries, replaceHistory, resetHistoryForRetention, saveHistory, saveSession, saveSettings } from "./storage";
+import { acquirePersistenceBarrier, addHistoryEntry, addHistoryEntryForRetentionAsync, cancelPendingAsyncSaves, clearHistory, createFileRollback, createHistoryRollback, createStoragePaths, flushPendingHistorySaves, hasPendingHistorySaves, loadHistory, loadHistoryForRetention, loadHistoryForRetentionAsync, loadSessionWithStatus, loadSettings, normalizeHistoryEntry, normalizeLoadedSession, normalizeLoadedSessionTransientFields, normalizeSettings, removeHistoryEntries, replaceHistory, resetHistoryForRetention, saveHistory, saveSession, saveSettings } from "./storage";
 import { abortActiveUpdateDownload, checkGitHubUpdate, installLatestUpdate, installVerifiedLocalUpdate } from "./update";
 import { runInstallWithResume } from "./update-install-flow";
 import { rotateDebugToken, startDebugServer, stopDebugServer, restartDebugServer, getDebugServerRuntimeStatus, getActiveDebugToken, getDebugAllowlist, writeDebugServerConfig, clearDebugToken } from "./debug-server";
@@ -80,7 +80,7 @@ import { getRenameLogPath, initRenameLog, shutdownRenameLog } from "./rename-log
 import { getDesktopRenameLogPath, initDesktopRenameLogAt, shutdownDesktopRenameLog } from "./desktop-rename-log";
 import { buildAccountSummary, buildNotificationSupportPayload, diffAccountSummary, type NotificationSupportPayload } from "./support-data";
 import { buildSupportBundle, getSupportBundleDefaultFileName } from "./support-bundle";
-import { getTraceConfig, getTraceLogPath, initTraceLog, logTraceEvent, setTraceEnabled, shutdownTraceLog } from "./trace-log";
+import { flushTraceLog, getTraceConfig, getTraceLogPath, initTraceLog, logTraceEvent, setTraceEnabled, shutdownTraceLog } from "./trace-log";
 import { CollectorStore } from "./collector-store";
 import type { CollectorPersistenceState } from "../shared/collector";
 import type { DebugSetupCheckResult, SupportTraceConfig } from "../shared/types";
@@ -1893,7 +1893,7 @@ export class AppController {
     this.pendingRealDebridWebAccountIds.clear();
     this.allDebridWebFallback.dispose();
     this.bestDebridWebFallback.dispose();
-    this.ddownloadWebSession.closeLoginWindow();
+    this.ddownloadWebSession?.closeLoginWindow();
     await shutdownNetworkProxy();
     if (this.settings.historyRetentionMode === "session") {
       this.runHistoryLifecycleCleanup("Beenden", () => clearHistory(this.storagePaths));
@@ -1955,7 +1955,7 @@ export class AppController {
   }
 
   public async flushLogs(filePath?: string): Promise<void> {
-    await Promise.all([flushSessionLog(filePath), flushPackageLogs(filePath), flushItemLogs(filePath)]);
+    await Promise.all([flushSessionLog(filePath), flushPackageLogs(filePath), flushItemLogs(filePath), flushTraceLog()]);
     await flushDiagnosticLogWrites(filePath);
   }
 
@@ -2035,6 +2035,10 @@ export class AppController {
 
   public getHistory(): HistoryEntry[] {
     return loadHistoryForRetention(this.storagePaths, this.settings.historyRetentionMode, this.historyLimits());
+  }
+
+  public getHistoryAsync(): Promise<HistoryEntry[]> {
+    return loadHistoryForRetentionAsync(this.storagePaths, this.settings.historyRetentionMode, this.historyLimits());
   }
 
   public clearHistory(): void {

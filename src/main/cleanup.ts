@@ -109,6 +109,7 @@ export async function removeDownloadLinkArtifacts(
     return 0;
   }
   let removed = 0;
+  let touched = 0;
   const removedPaths: string[] = [];
   const stack = [extractDir];
   while (stack.length > 0) {
@@ -122,6 +123,10 @@ export async function removeDownloadLinkArtifacts(
       if (isExtractionStagingDirectoryName(entry.name)) continue;
       if (options.shouldAbort?.()) {
         break;
+      }
+      touched += 1;
+      if (touched % 80 === 0) {
+        await yieldToLoop();
       }
       const full = path.join(current, entry.name);
       if (entry.isDirectory() && !entry.isSymbolicLink()) {
@@ -199,16 +204,9 @@ export async function removeSampleArtifacts(
       }
       for (const entry of entries) {
         if (isExtractionStagingDirectoryName(entry.name)) continue;
+        if (entry.isSymbolicLink()) continue;
         const full = path.join(current, entry.name);
         if (entry.isDirectory()) {
-          try {
-            const stat = await fs.promises.lstat(toWindowsLongPathIfNeeded(full));
-            if (stat.isSymbolicLink()) {
-              continue;
-            }
-          } catch {
-            continue;
-          }
           dirs.push(full);
           subDirs.push(full);
         } else if (entry.isFile()) {
@@ -219,6 +217,7 @@ export async function removeSampleArtifacts(
     return { files, dirs: subDirs };
   };
 
+  let touched = 0;
   while (stack.length > 0) {
     if (options.shouldAbort?.()) {
       break;
@@ -230,6 +229,10 @@ export async function removeSampleArtifacts(
       if (isExtractionStagingDirectoryName(entry.name)) continue;
       if (options.shouldAbort?.()) {
         break;
+      }
+      touched += 1;
+      if (touched % 80 === 0) {
+        await yieldToLoop();
       }
       const full = path.join(current, entry.name);
       if (entry.isDirectory() || entry.isSymbolicLink()) {

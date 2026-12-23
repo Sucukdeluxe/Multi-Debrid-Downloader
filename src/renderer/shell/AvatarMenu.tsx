@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactElement } from "react";
+import { memo, useEffect, useRef, type ReactElement } from "react";
 import { restoreFocus } from "../ui/focus";
 
 export interface AvatarMenuAction {
@@ -45,7 +45,7 @@ export function getAvatarMenuKeyboardAction(
   return null;
 }
 
-export function AvatarMenu({ open, accountLabel, actions, onClose }: AvatarMenuProps): ReactElement | null {
+export const AvatarMenu = memo(function AvatarMenu({ open, accountLabel, actions, onClose }: AvatarMenuProps): ReactElement | null {
   const menuRef = useRef<HTMLDivElement>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
@@ -116,4 +116,4 @@ export function AvatarMenu({ open, accountLabel, actions, onClose }: AvatarMenuP
       ))}
     </div>
   );
-}
+});

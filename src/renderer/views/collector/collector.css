@@ -143,7 +143,6 @@
 
 .collector-background-error {
   align-items: center;
-  backdrop-filter: blur(8px);
   border: 1px solid var(--ui-border);
   border-radius: 6px;
   display: flex;
@@ -269,12 +268,14 @@
   background: color-mix(in srgb, var(--ui-active) 34%, var(--ui-surface));
   border-bottom: 1px solid var(--ui-border);
   color: var(--ui-text-secondary);
+  contain: layout style;
   height: 46px;
 }
 
 .collector-file-row {
   border-bottom: 1px solid var(--ui-border);
   color: var(--ui-text-secondary);
+  contain: layout style;
   height: 40px;
 }
 

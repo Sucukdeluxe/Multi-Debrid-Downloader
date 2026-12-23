@@ -331,6 +331,12 @@ function overloadKey(target: URL): string {
 }
 
 function overloadOrigin(key: string): string {
+  const schemeEnd = key.indexOf("://");
+  if (schemeEnd > 0) {
+    const slashAfterHost = key.indexOf("/", schemeEnd + 3);
+    if (slashAfterHost < 0) return key;
+    return key.slice(0, slashAfterHost);
+  }
   try {
     return new URL(key).origin;
   } catch {
@@ -357,12 +363,17 @@ export class SharedProxyCoordinator {
   private cooldownTimer: NodeJS.Timeout | null = null;
   private cooldownWakeAt: number | null = null;
   private readonly groupOrigins = new Map<string, string>();
+  private readonly originGroupCounts = new Map<string, number>();
   private readonly lastOriginByProxy = new Map<string, string>();
   private readonly originThrottle = new Map<string, { limit: number; lastThrottleAt: number; successes: number }>();
   private readonly failureReasons = new Map<string, number>();
   private readonly originResponses = new Map<string, number>();
   private leaseSuccesses = 0;
   private leaseFailures = 0;
+  private fastPeersCacheAt = 0;
+  private fastPeersCacheMinCount = 0;
+  private fastPeersCacheMinBps = 0;
+  private fastPeersCacheValue = false;
 
   public snapshot() {
     return {
@@ -397,14 +408,29 @@ export class SharedProxyCoordinator {
 
   public hasFastHealthyPeers(minCount = SLOW_PROXY_FAST_POOL_MIN_COUNT, minBps = SLOW_PROXY_FAST_POOL_BPS): boolean {
     const now = Date.now();
+    if (
+      now - this.fastPeersCacheAt < 500
+      && this.fastPeersCacheMinCount === minCount
+      && this.fastPeersCacheMinBps === minBps
+    ) {
+      return this.fastPeersCacheValue;
+    }
     let fast = 0;
+    let found = false;
     for (const [key, metric] of this.performance) {
       if (metric.consecutiveFailures === 0 && metric.ewmaBytesPerSecond >= minBps && (this.cooldownUntil.get(key) || 0) <= now) {
         fast += 1;
-        if (fast >= minCount) return true;
+        if (fast >= minCount) {
+          found = true;
+          break;
+        }
       }
     }
-    return false;
+    this.fastPeersCacheAt = now;
+    this.fastPeersCacheMinCount = minCount;
+    this.fastPeersCacheMinBps = minBps;
+    this.fastPeersCacheValue = found;
+    return found;
   }
 
   public setConnectionLimit(limit: number): void {
@@ -422,11 +448,24 @@ export class SharedProxyCoordinator {
   }
 
   public registerGroup(groupId: string, origin?: string): () => void {
+    const now = Date.now();
     for (const [key, state] of this.originThrottle) {
-      if (Date.now() - state.lastThrottleAt > 900_000 && !Array.from(this.groupOrigins.values()).includes(key)) this.originThrottle.delete(key);
+      if (now - state.lastThrottleAt > 900_000 && !(this.originGroupCounts.get(key) || 0)) this.originThrottle.delete(key);
     }
-    if (origin) this.groupOrigins.set(groupId, origin);
-    this.registeredGroups.set(groupId, (this.registeredGroups.get(groupId) || 0) + 1);
+    const existingCount = this.registeredGroups.get(groupId) || 0;
+    if (origin) {
+      const previousOrigin = this.groupOrigins.get(groupId);
+      if (previousOrigin !== origin) {
+        if (previousOrigin) {
+          const prevCount = Math.max(0, (this.originGroupCounts.get(previousOrigin) || 1) - 1);
+          if (prevCount > 0) this.originGroupCounts.set(previousOrigin, prevCount);
+          else this.originGroupCounts.delete(previousOrigin);
+        }
+        this.groupOrigins.set(groupId, origin);
+        this.originGroupCounts.set(origin, (this.originGroupCounts.get(origin) || 0) + 1);
+      }
+    }
+    this.registeredGroups.set(groupId, existingCount + 1);
     this.drain();
     let released = false;
     return () => {
@@ -437,7 +476,13 @@ export class SharedProxyCoordinator {
         this.registeredGroups.set(groupId, remaining);
       } else {
         this.registeredGroups.delete(groupId);
-        this.groupOrigins.delete(groupId);
+        const ownedOrigin = this.groupOrigins.get(groupId);
+        if (ownedOrigin) {
+          this.groupOrigins.delete(groupId);
+          const nextOriginCount = Math.max(0, (this.originGroupCounts.get(ownedOrigin) || 1) - 1);
+          if (nextOriginCount > 0) this.originGroupCounts.set(ownedOrigin, nextOriginCount);
+          else this.originGroupCounts.delete(ownedOrigin);
+        }
         this.lastGrantedSeqByGroup.delete(groupId);
       }
       this.drain();
@@ -452,7 +497,7 @@ export class SharedProxyCoordinator {
       const stale = Boolean(state && requestStartedAt !== undefined && requestStartedAt < state.lastThrottleAt);
       this.countOriginResponse(stale ? "503_before_last_cut" : "503");
       if (stale || (state && now - state.lastThrottleAt < 1_500)) return;
-      const originGroups = Array.from(this.groupOrigins.values()).filter(value => value === origin).length;
+      const originGroups = this.originGroupCounts.get(origin) || 0;
       const share = Math.max(2, Math.ceil(this.adaptiveConnectionLimit * Math.max(1, originGroups) / Math.max(1, this.registeredGroups.size)));
       this.originThrottle.set(origin, { limit: Math.max(2, Math.min(state?.limit ?? share, share) - 2), lastThrottleAt: now, successes: 0 });
       this.drain();
@@ -533,7 +578,7 @@ export class SharedProxyCoordinator {
     const originState = origin ? this.originThrottle.get(origin) : undefined;
     if (origin && originState && this.activeForOrigin(origin) >= originState.limit) return null;
     const groupCount = Math.max(1, this.registeredGroups.size);
-    const originGroupCount = originState ? Array.from(this.groupOrigins.values()).filter(value => value === origin).length : 0;
+    const originGroupCount = originState && origin ? (this.originGroupCounts.get(origin) || 0) : 0;
     const originShare = originState ? Math.ceil(originState.limit / Math.max(1, originGroupCount)) : this.adaptiveConnectionLimit;
     const groupLimit = Math.max(1, Math.min(Math.ceil(this.adaptiveConnectionLimit / groupCount), originShare));
     if (!borrowIdleCapacity && (this.activeConnectionsByGroup.get(waiter.groupId) || 0) >= groupLimit) {
@@ -1073,7 +1118,14 @@ export function selectFixedProxy(proxyListPath: string, requestedIndex: number):
     if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_PROXY_FILE_BYTES) {
       return { status: stat.size <= 0 ? "no_valid_proxies" : "proxy_file_unavailable" };
     }
-    const proxies = parseUniqueProxyEndpoints(fs.readFileSync(normalizedPath, "utf8"));
+    const cached = proxyFileCache.get(normalizedPath);
+    let proxies: ProxyEndpoint[];
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      proxies = cached.proxies;
+    } else {
+      proxies = parseUniqueProxyEndpoints(fs.readFileSync(normalizedPath, "utf8"));
+      proxyFileCache.set(normalizedPath, { mtimeMs: stat.mtimeMs, size: stat.size, proxies });
+    }
     if (proxies.length === 0) return { status: "no_valid_proxies" };
     const selectedIndex = Math.max(1, Math.floor(requestedIndex || 1));
     const proxy = proxies[selectedIndex - 1];
@@ -1760,9 +1812,11 @@ async function downloadSegmentOnce(
   const progressSamples: Array<{ activeMs: number; received: number }> = [{ activeMs: 0, received: 0 }];
   const recentWindowMs = slowGuard ? Math.min(4_000, Math.max(150, slowGuard.graceMs)) : 4_000;
   const sampleStepMs = Math.min(500, Math.max(30, Math.floor(recentWindowMs / 4)));
-  const checkSlowStall = (): boolean => {
+  let lastSlowCheckAt = transferStartedAt;
+  const checkSlowStall = (nowPerf = performance.now()): boolean => {
     if (!slowGuard || slowGuard.isThrottled?.() || suspendedDepth > 0 || response.destroyed) return false;
-    const activeMs = Math.max(0, (performance.now() - transferStartedAt) - suspendedMs);
+    lastSlowCheckAt = nowPerf;
+    const activeMs = Math.max(0, (nowPerf - transferStartedAt) - suspendedMs);
     const lastSample = progressSamples[progressSamples.length - 1];
     if (!lastSample || activeMs - lastSample.activeMs >= sampleStepMs) {
       progressSamples.push({ activeMs, received });
@@ -1875,7 +1929,8 @@ async function downloadSegmentOnce(
         }
       }
       pendingTrafficBytes += chunk.length;
-      if (pendingTrafficBytes >= TRAFFIC_BATCH_BYTES || performance.now() - lastTrafficAt >= TRAFFIC_BATCH_INTERVAL_MS) {
+      const chunkNow = performance.now();
+      if (pendingTrafficBytes >= TRAFFIC_BATCH_BYTES || chunkNow - lastTrafficAt >= TRAFFIC_BATCH_INTERVAL_MS) {
         await settleTraffic();
       }
       if (options.verifyDiskReadback) {
@@ -1891,11 +1946,11 @@ async function downloadSegmentOnce(
         offset += length;
         if (bufferedBytes === writeBuffer.length) await flushBuffered();
       }
-      if (bufferedBytes > 0 && performance.now() - lastFlushAt >= SEGMENT_WRITE_FLUSH_INTERVAL_MS) await flushBuffered();
+      if (bufferedBytes > 0 && chunkNow - lastFlushAt >= SEGMENT_WRITE_FLUSH_INTERVAL_MS) await flushBuffered();
       if (trimmedAtSplit || received >= segment.end - segment.start + 1) {
         break;
       }
-      if (checkSlowStall()) {
+      if (slowGuard && chunkNow - lastSlowCheckAt >= sampleStepMs && checkSlowStall(chunkNow)) {
         throw new Error("proxy_slow_segment_stall");
       }
     }

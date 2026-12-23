@@ -103,7 +103,7 @@ body,
   margin: 0;
   width: 100%;
   height: 100%;
-  background: radial-gradient(circle at 15% 10%, var(--bg-glow) 0, var(--surface) 45%, var(--bg) 100%);
+  background: var(--ui-canvas, var(--bg));
   color: var(--text);
 }
 
@@ -692,6 +692,7 @@ body,
   align-items: center;
   gap: 6px;
   height: 30px;
+  contain: layout style;
 }
 
 .speed-sparkline-graph,
@@ -975,7 +976,7 @@ body,
   height: 100%;
   background: linear-gradient(90deg, #f2942d, #ff7a5c);
   border-radius: 4px;
-  transition: width 0.15s ease;
+  transition: none;
 }
 
 .progress-size-text {
@@ -1038,7 +1039,7 @@ body,
   height: 100%;
   background: linear-gradient(90deg, #22c55e, #4ade80);
   border-radius: 4px;
-  transition: width 0.15s ease;
+  transition: none;
 }
 
 .progress-inline-text {
@@ -3276,7 +3277,7 @@ td {
   font-size: 20px;
   font-weight: 600;
   pointer-events: none;
-  backdrop-filter: blur(2px);
+  backdrop-filter: none;
   z-index: 200;
 }
 

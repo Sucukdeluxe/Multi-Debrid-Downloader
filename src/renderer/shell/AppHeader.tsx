@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, type ReactElement, type ReactNode } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, type ReactElement, type ReactNode } from "react";
 import appIconUrl from "../../../assets/app_icon.png";
 import { Icon } from "../ui/Icon";
 import { buildMainNavigation, type MainView } from "./shell-model";
@@ -11,14 +11,18 @@ export interface AppHeaderProps {
 
 const useHeaderLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
 
-export function AppHeader({ activeView, onViewChange, actions }: AppHeaderProps): ReactElement {
-  const navigation = buildMainNavigation(activeView);
+export const AppHeader = memo(function AppHeader({ activeView, onViewChange, actions }: AppHeaderProps): ReactElement {
+  const navigation = useMemo(() => buildMainNavigation(activeView), [activeView]);
   const navigationRef = useRef<HTMLElement>(null);
 
   useHeaderLayoutEffect(() => {
     const element = navigationRef.current;
     if (!element) return;
     let frame = 0;
+    let lastX = Number.NaN;
+    let lastY = Number.NaN;
+    let lastW = Number.NaN;
+    let lastH = Number.NaN;
     const sync = (): void => {
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
@@ -26,10 +30,20 @@ export function AppHeader({ activeView, onViewChange, actions }: AppHeaderProps)
         if (!activeItem) return;
         const navigationRect = element.getBoundingClientRect();
         const itemRect = activeItem.getBoundingClientRect();
-        element.style.setProperty("--md-navigation-active-x", `${itemRect.left - navigationRect.left}px`);
-        element.style.setProperty("--md-navigation-active-y", `${itemRect.top - navigationRect.top}px`);
-        element.style.setProperty("--md-navigation-active-width", `${itemRect.width}px`);
-        element.style.setProperty("--md-navigation-active-height", `${itemRect.height}px`);
+        const nextX = itemRect.left - navigationRect.left;
+        const nextY = itemRect.top - navigationRect.top;
+        const nextW = itemRect.width;
+        const nextH = itemRect.height;
+        if (nextX !== lastX || nextY !== lastY || nextW !== lastW || nextH !== lastH) {
+          lastX = nextX;
+          lastY = nextY;
+          lastW = nextW;
+          lastH = nextH;
+          element.style.setProperty("--md-navigation-active-x", `${nextX}px`);
+          element.style.setProperty("--md-navigation-active-y", `${nextY}px`);
+          element.style.setProperty("--md-navigation-active-width", `${nextW}px`);
+          element.style.setProperty("--md-navigation-active-height", `${nextH}px`);
+        }
         element.classList.add("has-active-indicator");
       });
     };
@@ -69,4 +83,4 @@ export function AppHeader({ activeView, onViewChange, actions }: AppHeaderProps)
       {actions ? <div aria-label="Globale Aktionen" className="md-shell-header-actions" role="group">{actions}</div> : null}
     </header>
   );
-}
+});
