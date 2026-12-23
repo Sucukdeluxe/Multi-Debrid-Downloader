@@ -1,5 +1,4 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactElement } from "react";
-import { flushSync } from "react-dom";
 import type { DownloadItem } from "../../../shared/types";
 import { buildDownloadLogicalRows, type DownloadDisplayMode, type DownloadLogicalRow } from "./downloads-model";
 import {
@@ -26,6 +25,7 @@ import {
 import type { DownloadsViewActions, DownloadsViewModel } from "./DownloadsView";
 import { ItemRow, PackageCard } from "./DownloadsTable";
 import { calculateDownloadVirtualWindow, getDownloadViewportOverscanRows, shouldAdvanceDownloadRenderWindow, DOWNLOAD_VIRTUAL_DEFAULT_VIEWPORT_HEIGHT, DOWNLOAD_VIRTUAL_OVERSCAN_ROWS } from "./download-virtualizer";
+import { calculateStickyPackageHeader, type StickyPackageHeaderState } from "./sticky-package-header";
 
 const useRendererLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
 
@@ -34,38 +34,69 @@ interface DownloadViewportState {
   viewportHeight: number;
 }
 
-function useDownloadViewport(bodyRef: React.RefObject<HTMLDivElement>): DownloadViewportState {
+interface StickyPackageSnapshot {
+  packageId: string | null;
+  packageTop: number;
+  pushOffsetY: number;
+}
+
+function useDownloadViewport(
+  bodyRef: React.RefObject<HTMLDivElement>,
+  renderedRowsRef: React.RefObject<readonly DownloadDisclosureRow[]>,
+  stickyEnabled: boolean
+): { viewport: DownloadViewportState; stickySnapshot: StickyPackageSnapshot } {
   const [viewport, setViewport] = useState<DownloadViewportState>({ scrollTop: 0, viewportHeight: DOWNLOAD_VIRTUAL_DEFAULT_VIEWPORT_HEIGHT });
+  const [stickySnapshot, setStickySnapshot] = useState<StickyPackageSnapshot>({ packageId: null, packageTop: 0, pushOffsetY: 0 });
   const renderedViewport = useRef(viewport);
+  const renderedSticky = useRef(stickySnapshot);
+  const stickyEnabledRef = useRef(stickyEnabled);
+  stickyEnabledRef.current = stickyEnabled;
 
   useEffect(() => {
     const body = bodyRef.current;
     const scrollport = body?.closest<HTMLElement>(".downloads-table");
     if (!body || !scrollport) return;
-    const measure = (synchronous = false): void => {
+    let rafId = 0;
+    const syncSticky = (scrollTop: number): void => {
+      const nextSticky = stickyEnabledRef.current
+        ? calculateStickyPackageHeader(renderedRowsRef.current ?? [], scrollTop)
+        : null;
+      const nextSnapshot: StickyPackageSnapshot = nextSticky
+        ? { packageId: nextSticky.packageId, packageTop: nextSticky.packageTop, pushOffsetY: nextSticky.pushOffsetY }
+        : { packageId: null, packageTop: 0, pushOffsetY: 0 };
+      const prev = renderedSticky.current;
+      if (prev.packageId === nextSnapshot.packageId && prev.pushOffsetY === nextSnapshot.pushOffsetY && prev.packageTop === nextSnapshot.packageTop) {
+        return;
+      }
+      renderedSticky.current = nextSnapshot;
+      setStickySnapshot(nextSnapshot);
+    };
+    const measure = (): void => {
+      rafId = 0;
       const next = {
         scrollTop: scrollport.scrollTop,
         viewportHeight: scrollport.clientHeight || DOWNLOAD_VIRTUAL_DEFAULT_VIEWPORT_HEIGHT
       };
+      syncSticky(next.scrollTop);
       if (!shouldAdvanceDownloadRenderWindow(renderedViewport.current, next)) return;
       renderedViewport.current = next;
-      const update = () => setViewport(next);
-      if (synchronous) flushSync(update);
-      else update();
+      setViewport(next);
     };
     const schedule = (): void => {
-      measure(true);
+      if (rafId !== 0) return;
+      rafId = window.requestAnimationFrame(measure);
     };
     measure();
     scrollport.addEventListener("scroll", schedule, { passive: true });
     window.addEventListener("resize", schedule);
     return () => {
+      if (rafId !== 0) window.cancelAnimationFrame(rafId);
       scrollport.removeEventListener("scroll", schedule);
       window.removeEventListener("resize", schedule);
     };
-  }, [bodyRef]);
+  }, [bodyRef, renderedRowsRef]);
 
-  return viewport;
+  return { viewport, stickySnapshot };
 }
 
 function rowStyle(top: number, height: number, opacity: number): CSSProperties {
@@ -125,7 +156,9 @@ function renderVirtualRow(row: DownloadLogicalRow | DownloadDisclosureRow, model
 
 export function VirtualizedDownloadsBody({ actions, model, state }: { actions: DownloadsViewActions; model: DownloadsViewModel; state: ReactElement | null }): ReactElement {
   const bodyRef = useRef<HTMLDivElement>(null);
-  const viewport = useDownloadViewport(bodyRef);
+  const renderedRowsRef = useRef<readonly DownloadDisclosureRow[]>([]);
+  const stickyEnabled = !state && model.displayMode === "packages";
+  const { viewport, stickySnapshot } = useDownloadViewport(bodyRef, renderedRowsRef, stickyEnabled);
   const viewportOverscanRows = getDownloadViewportOverscanRows(viewport.viewportHeight);
   const desiredRows = useMemo(() => model.logicalRows ?? buildDownloadLogicalRows(model), [model]);
   const desiredRowsRef = useRef(desiredRows);
@@ -208,6 +241,23 @@ export function VirtualizedDownloadsBody({ actions, model, state }: { actions: D
   }, [itemsRemoved, model.animationsEnabled, model.disclosureRevision, model.displayMode]);
 
   const renderedRows = useMemo<DownloadDisclosureRow[]>(() => transitionRows && !itemsRemoved ? mergeDownloadDisclosureRows(transitionRows, desiredRows) : stableDownloadDisclosureRows(desiredRows), [desiredRows, itemsRemoved, transitionRows]);
+  renderedRowsRef.current = renderedRows;
+  const stickyHeader: StickyPackageHeaderState | null = useMemo(() => {
+    if (!stickyEnabled) return null;
+    const scrollport = bodyRef.current?.closest<HTMLElement>(".downloads-table");
+    const liveScrollTop = scrollport ? scrollport.scrollTop : viewport.scrollTop;
+    return calculateStickyPackageHeader(renderedRows, liveScrollTop);
+  }, [renderedRows, stickyEnabled, stickySnapshot.packageId, stickySnapshot.pushOffsetY, stickySnapshot.packageTop, viewport.scrollTop]);
+  const stickyActions = useMemo<DownloadsViewActions>(() => ({
+    ...actions,
+    onTogglePackageCollapse: (packageId: string) => {
+      const scrollport = bodyRef.current?.closest<HTMLElement>(".downloads-table");
+      if (scrollport && stickyHeader && stickyHeader.packageId === packageId && scrollport.scrollTop > stickyHeader.packageTop) {
+        scrollport.scrollTop = stickyHeader.packageTop;
+      }
+      actions.onTogglePackageCollapse(packageId);
+    }
+  }), [actions, stickyHeader]);
   const virtualWindow = useMemo(() => calculateDownloadVirtualWindow(renderedRows, {
     scrollTop: viewport.scrollTop,
     viewportHeight: viewport.viewportHeight,
@@ -266,10 +316,33 @@ export function VirtualizedDownloadsBody({ actions, model, state }: { actions: D
     for (const animation of orderAnimationsRef.current) animation.cancel();
   }, []);
   const spacerStyle = { "--downloads-virtual-total-height": `${virtualWindow.totalHeight}px` } as CSSProperties;
+  const stickySlotStyle = stickyHeader
+    ? { "--downloads-sticky-offset": `${stickyHeader.pushOffsetY}px` } as CSSProperties
+    : undefined;
 
   return (
     <div className={`downloads-table-body${orderAnimationsEnabled ? "" : " is-download-motion-disabled"}`} data-visual-region="downloads-table-body" ref={bodyRef} role="rowgroup">
       {state}
+      {!state && stickyHeader ? (
+        <div className="downloads-sticky-package-anchor" data-sticky-package-id={stickyHeader.packageId}>
+          <div className="downloads-sticky-package-clip">
+            <div className="downloads-sticky-package-slot" style={stickySlotStyle}>
+              <PackageCard
+                actions={stickyActions}
+                columnOrder={model.columnOrder}
+                editing={model.editingPackageId === stickyHeader.packageId}
+                editingName={model.editingName}
+                gridTemplate={model.gridTemplate}
+                packageSpeedBps={model.packageSpeedBps[stickyHeader.packageId] ?? 0}
+                row={stickyHeader.packageRow}
+                selectedIds={model.selectedIds}
+                selectedVersion={model.actionableSelectedIds.length}
+                sessionRunning={model.running}
+              />
+            </div>
+          </div>
+        </div>
+      ) : null}
       {!state ? (
         <div className="downloads-virtual-spacer" style={spacerStyle}>
           {virtualWindow.rows.map((entry) => (

@@ -4761,6 +4761,7 @@ export class DownloadManager extends EventEmitter {
     this.hybridExtractedPaths.clear();
     this.hybridFailedArchives.clear();
     this.extractionDiskNeededBytesByPackage.clear();
+    this.invalidateReadyOuterFloorCache();
     this.packageDiskRetryAfterByPackage.clear();
     this.failedAudioStripPathsByPackage.clear();
     this.providerFailures.clear();
@@ -10574,6 +10575,7 @@ export class DownloadManager extends EventEmitter {
       this.hybridExtractedPaths.delete(packageId);
       this.hybridFailedArchives.delete(packageId);
       this.extractionDiskNeededBytesByPackage.delete(packageId);
+      this.invalidateReadyOuterFloorCache();
       this.packageDiskRetryAfterByPackage.delete(packageId);
       for (const key of this.autoRecoveredForRedownload) {
         if (key.startsWith(`${packageId}::`)) this.autoRecoveredForRedownload.delete(key);
@@ -12129,9 +12131,21 @@ export class DownloadManager extends EventEmitter {
     return Number.isFinite(minRequiredBytes) ? minRequiredBytes : 0;
   }
 
+  private readyOuterFloorCache = new Map<string, { value: number; expiresAt: number }>();
+
+  private invalidateReadyOuterFloorCache(): void {
+    this.readyOuterFloorCache.clear();
+  }
+
   private estimateReadyOuterArchiveFloorBytesSync(targetVolumeKey?: string): number {
     if (!this.settings.autoExtract) {
       return 0;
+    }
+    const cacheKey = targetVolumeKey || "*";
+    const now = nowMs();
+    const cached = this.readyOuterFloorCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.value;
     }
     let maxNeeded = 0;
     for (const packageId of this.session.packageOrder) {
@@ -12150,10 +12164,12 @@ export class DownloadManager extends EventEmitter {
         maxNeeded = needed;
       }
     }
+    this.readyOuterFloorCache.set(cacheKey, { value: maxNeeded, expiresAt: now + 1500 });
     return maxNeeded;
   }
 
   private refreshExtractionDiskFloorForPackage(packageId: string, pkg: PackageEntry): number {
+    this.invalidateReadyOuterFloorCache();
     const remaining = this.estimatePackageReadyOuterArchiveFloorBytesSync(pkg);
     if (remaining > 0) {
       this.extractionDiskNeededBytesByPackage.set(packageId, remaining);
@@ -12191,6 +12207,7 @@ export class DownloadManager extends EventEmitter {
       const pkg = this.session.packages[packageId];
       if (!pkg || pkg.cancelled || !pkg.enabled) {
         this.extractionDiskNeededBytesByPackage.delete(packageId);
+      this.invalidateReadyOuterFloorCache();
         continue;
       }
       if (targetVolumeKey) {
@@ -18414,6 +18431,7 @@ export class DownloadManager extends EventEmitter {
       .reduce((maxTs, item) => Math.max(maxTs, Number(item.updatedAt || 0)), 0);
 
     const allDownloaded = completedItems.length >= items.length;
+    const readyHybridItemIds = new Set<string>();
     let labelsChanged = false;
     for (const entry of completedItems) {
       if (isExtractedLabel(entry.fullStatus)) {
@@ -18422,6 +18440,9 @@ export class DownloadManager extends EventEmitter {
       const belongsToReady = allDownloaded
         || hybridFileNames.has((entry.fileName || "").toLowerCase())
         || (entry.targetPath && hybridFileNames.has(path.basename(entry.targetPath).toLowerCase()));
+      if (belongsToReady) {
+        readyHybridItemIds.add(entry.id);
+      }
       if (isExtractErrorLabel(entry.fullStatus)) {
         if (!belongsToReady || !isRecoverableBareExtractError(entry)) {
           continue;
@@ -18432,8 +18453,15 @@ export class DownloadManager extends EventEmitter {
       if (entry.fullStatus !== targetLabel) {
         entry.fullStatus = targetLabel;
         entry.updatedAt = nowMs();
+        this.markItemDirty(entry.id, entry.packageId);
         labelsChanged = true;
       }
+    }
+    if (allDownloaded && pkg.status !== "extracting") {
+      pkg.status = "extracting";
+      pkg.updatedAt = nowMs();
+      this.markPackageDirty(packageId);
+      labelsChanged = true;
     }
     if (labelsChanged) {
       this.emitState();
@@ -18534,16 +18562,27 @@ export class DownloadManager extends EventEmitter {
 
           const currentCount = Math.max(0, Number(progress.current ?? 0));
           const archiveFinished = progress.archiveDone === true;
+          const isNestedProgress = Boolean(progress.archiveName && progress.archiveName.startsWith("nested:"));
+          const displayArchiveName = isNestedProgress
+            ? progress.archiveName.replace(/^nested:\s*/i, "")
+            : progress.archiveName;
+          const nestedStepTag = progress.nestedTotal && progress.nestedTotal > 0
+            ? ` (${Math.max(1, Math.min(progress.nestedTotal, Number(progress.nestedCurrent ?? 1)))}/${progress.nestedTotal})`
+            : "";
 
           if (progress.archiveName) {
-            if (!hybridResolvedItems.has(progress.archiveName)) {
-              const isNestedProgress = progress.archiveName.startsWith("nested:");
-              const resolved = isNestedProgress ? [] : resolveArchiveItems(progress.archiveName);
-              hybridResolvedItems.set(progress.archiveName, resolved);
-              hybridStartTimes.set(progress.archiveName, nowMs());
+            const resolveKey = isNestedProgress && progress.parentArchiveName
+              ? progress.parentArchiveName
+              : progress.archiveName;
+            if (!hybridResolvedItems.has(resolveKey)) {
+              const resolved = isNestedProgress && !progress.parentArchiveName ? [] : resolveArchiveItems(resolveKey);
+              hybridResolvedItems.set(resolveKey, resolved);
+              if (!hybridStartTimes.has(resolveKey)) {
+                hybridStartTimes.set(resolveKey, nowMs());
+              }
               if (resolved.length === 0 && !isNestedProgress) {
                 logger.warn(`resolveArchiveItems (hybrid): KEINE Items gefunden für archiveName="${progress.archiveName}", items.length=${items.length}, itemNames=[${items.map((i) => path.basename(i.targetPath || i.fileName || "?")).join(", ")}]`);
-              } else if (resolved.length > 0) {
+              } else if (resolved.length > 0 && !isNestedProgress) {
                 logger.info(`resolveArchiveItems (hybrid): ${resolved.length} Items für archiveName="${progress.archiveName}"`);
                 const initLabel = `Entpacken 0% · ${progress.archiveName}`;
                 const initAt = nowMs();
@@ -18561,12 +18600,12 @@ export class DownloadManager extends EventEmitter {
                 this.emitState(true);
               }
             }
-            const archItems = hybridResolvedItems.get(progress.archiveName) || [];
+            const archItems = hybridResolvedItems.get(resolveKey) || [];
             const archiveNameLower = progress.archiveName.toLowerCase();
             const isDiskSpaceFailure = archiveFinished
               && progress.archiveSuccess === false
               && (diskSpaceArchives.has(archiveNameLower) || isDiskSpaceExtractError(failedArchiveCategories.get(archiveNameLower)));
-            if (!isDiskSpaceFailure) {
+            if (!isDiskSpaceFailure && !isNestedProgress) {
               this.recordArchiveOperation(
                 pkg,
                 progress,
@@ -18580,7 +18619,7 @@ export class DownloadManager extends EventEmitter {
 
             if (archiveFinished) {
               const doneAt = nowMs();
-              const startedAt = hybridStartTimes.get(progress.archiveName) || doneAt;
+              const startedAt = hybridStartTimes.get(resolveKey) || doneAt;
               const replacementQueued = progress.archiveSuccess === false && autoRecoveredArchives.has(progress.archiveName);
               const doneLabel = progress.archiveSuccess === false
                 ? (isDiskSpaceFailure ? DISK_SPACE_EXTRACT_WAIT_LABEL : "Entpacken - Error")
@@ -18603,30 +18642,33 @@ export class DownloadManager extends EventEmitter {
                 entry.updatedAt = doneAt;
                 this.markItemDirty(entry.id, entry.packageId);
               }
-              hybridResolvedItems.delete(progress.archiveName);
-              hybridStartTimes.delete(progress.archiveName);
+              hybridResolvedItems.delete(resolveKey);
+              hybridStartTimes.delete(resolveKey);
               if (progress.archiveSuccess === true) this.queueExtractedArchiveCleanup(packageId);
               const done = currentCount;
               if (done < progress.total) {
                 pkg.postProcessLabel = `Entpacken (${done}/${progress.total}) - Nächstes Archiv...`;
+                pkg.updatedAt = doneAt;
                 this.markPackageDirty(packageId);
                 this.emitState();
               }
             } else {
-              const archiveLabel = ` · ${progress.archiveName}`;
+              const archiveLabel = displayArchiveName ? ` · ${displayArchiveName}` : "";
               const elapsed = progress.elapsedMs && progress.elapsedMs >= 1000
                 ? ` · ${Math.floor(progress.elapsedMs / 1000)}s`
                 : "";
               const archivePct = Math.max(0, Math.min(100, Math.floor(Number(progress.archivePercent ?? 0))));
-              const isFinalizing = archivePct >= 99;
+              const isFinalizing = !isNestedProgress && archivePct >= 99;
               let label: string;
               if (progress.passwordFound) {
-                label = `Passwort gefunden · ${progress.archiveName}`;
+                label = `Passwort gefunden · ${displayArchiveName}`;
+              } else if (isNestedProgress) {
+                label = `Entpacken ${archivePct}%${nestedStepTag}${archiveLabel}${elapsed}`;
               } else if (extractionActivityLabel(progress)) {
                 label = `${extractionActivityLabel(progress)}${archiveLabel}${elapsed}`;
               } else if (progress.passwordAttempt && progress.passwordTotal && progress.passwordTotal > 1) {
                 const pwPct = Math.round((progress.passwordAttempt / progress.passwordTotal) * 100);
-                label = `Passwort knacken: ${pwPct}% (${progress.passwordAttempt}/${progress.passwordTotal}) · ${progress.archiveName}`;
+                label = `Passwort knacken: ${pwPct}% (${progress.passwordAttempt}/${progress.passwordTotal}) · ${displayArchiveName}`;
               } else if (isFinalizing) {
                 label = `Finalisieren${archiveLabel}${elapsed}`;
               } else {
@@ -18644,15 +18686,20 @@ export class DownloadManager extends EventEmitter {
 
           const activeArchive = !archiveFinished && Number(progress.archivePercent ?? 0) > 0 ? 1 : 0;
           const currentDisplay = Math.max(0, Math.min(progress.total, progress.current + activeArchive));
+          const pkgPct = Math.max(0, Math.min(100, Math.floor(Number(progress.archivePercent ?? 0))));
+          const nowLabelAt = nowMs();
           if (progress.passwordFound) {
             pkg.postProcessLabel = "Passwort gefunden";
+          } else if (isNestedProgress) {
+            pkg.postProcessLabel = `Entpacken ${pkgPct}%${nestedStepTag}${displayArchiveName ? ` · ${displayArchiveName}` : ""}`;
           } else if (extractionActivityLabel(progress)) {
-            pkg.postProcessLabel = `${extractionActivityLabel(progress)} · ${progress.archiveName}`;
+            const countTag = progress.total > 1 ? ` (${currentDisplay}/${progress.total})` : "";
+            pkg.postProcessLabel = `${extractionActivityLabel(progress)}${countTag} · ${displayArchiveName}`;
           } else if (progress.passwordAttempt && progress.passwordTotal && progress.passwordTotal > 1) {
             const pwPct = Math.round((progress.passwordAttempt / progress.passwordTotal) * 100);
             pkg.postProcessLabel = `Passwort knacken: ${pwPct}%`;
           } else if (Number(progress.archivePercent ?? 0) >= 99) {
-            const archive = progress.archiveName ? ` · ${progress.archiveName}` : "";
+            const archive = displayArchiveName ? ` · ${displayArchiveName}` : "";
             const elapsed = progress.elapsedMs && progress.elapsedMs >= 1000
               ? ` · ${Math.floor(progress.elapsedMs / 1000)}s`
               : "";
@@ -18660,15 +18707,18 @@ export class DownloadManager extends EventEmitter {
           } else {
             pkg.postProcessLabel = `Entpacken ${progress.percent}% (${currentDisplay}/${progress.total})`;
           }
+          if (items.every((entry) => entry.status === "completed" || entry.status === "failed" || entry.status === "cancelled")) {
+            pkg.status = "extracting";
+          }
+          pkg.updatedAt = nowLabelAt;
           this.markPackageDirty(packageId);
 
-          const now = nowMs();
-          if (now - hybridLastEmitAt >= EXTRACT_PROGRESS_EMIT_INTERVAL_MS) {
-            hybridLastEmitAt = now;
+          if (nowLabelAt - hybridLastEmitAt >= EXTRACT_PROGRESS_EMIT_INTERVAL_MS) {
+            hybridLastEmitAt = nowLabelAt;
             for (const entry of items) {
-              if (entry.status === "completed" && entry.fullStatus === "Entpacken - Warten auf Parts") {
+              if (entry.status === "completed" && readyHybridItemIds.has(entry.id) && entry.fullStatus === "Entpacken - Warten auf Parts") {
                 entry.fullStatus = "Entpacken - Ausstehend";
-                entry.updatedAt = now;
+                entry.updatedAt = nowLabelAt;
                 this.markItemDirty(entry.id, entry.packageId);
               }
             }
@@ -19308,16 +19358,27 @@ export class DownloadManager extends EventEmitter {
 
             const currentCount = Math.max(0, Number(progress.current ?? 0));
             const archiveFinished = progress.archiveDone === true;
+            const isNestedProgress = Boolean(progress.archiveName && progress.archiveName.startsWith("nested:"));
+            const displayArchiveName = isNestedProgress
+              ? progress.archiveName.replace(/^nested:\s*/i, "")
+              : progress.archiveName;
+            const nestedStepTag = progress.nestedTotal && progress.nestedTotal > 0
+              ? ` (${Math.max(1, Math.min(progress.nestedTotal, Number(progress.nestedCurrent ?? 1)))}/${progress.nestedTotal})`
+              : "";
 
             if (progress.archiveName) {
-              if (!fullResolvedItems.has(progress.archiveName)) {
-                const isNestedProgress = progress.archiveName.startsWith("nested:");
-                const resolved = isNestedProgress ? [] : resolveArchiveItems(progress.archiveName);
-                fullResolvedItems.set(progress.archiveName, resolved);
-                fullStartTimes.set(progress.archiveName, nowMs());
+              const resolveKey = isNestedProgress && progress.parentArchiveName
+                ? progress.parentArchiveName
+                : progress.archiveName;
+              if (!fullResolvedItems.has(resolveKey)) {
+                const resolved = isNestedProgress && !progress.parentArchiveName ? [] : resolveArchiveItems(resolveKey);
+                fullResolvedItems.set(resolveKey, resolved);
+                if (!fullStartTimes.has(resolveKey)) {
+                  fullStartTimes.set(resolveKey, nowMs());
+                }
                 if (resolved.length === 0 && !isNestedProgress) {
                   logger.warn(`resolveArchiveItems (full): KEINE Items für archiveName="${progress.archiveName}", completedItems=${completedItems.length}, names=[${completedItems.map((i) => path.basename(i.targetPath || i.fileName || "?")).join(", ")}]`);
-                } else if (resolved.length > 0) {
+                } else if (resolved.length > 0 && !isNestedProgress) {
                   logger.info(`resolveArchiveItems (full): ${resolved.length} Items für archiveName="${progress.archiveName}"`);
                   const initLabel = `Entpacken 0% · ${progress.archiveName}`;
                   const initAt = nowMs();
@@ -19325,16 +19386,17 @@ export class DownloadManager extends EventEmitter {
                     if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus)) continue;
                     entry.fullStatus = initLabel;
                     entry.updatedAt = initAt;
+                    this.markItemDirty(entry.id, entry.packageId);
                   }
                   emitExtractStatus(`Entpacken ${progress.percent}% · ${progress.archiveName}`, true);
                 }
               }
-              const archiveItems = fullResolvedItems.get(progress.archiveName) || [];
+              const archiveItems = fullResolvedItems.get(resolveKey) || [];
               const archiveNameLower = progress.archiveName.toLowerCase();
               const isDiskSpaceFailure = archiveFinished
                 && progress.archiveSuccess === false
                 && (fullDiskSpaceArchives.has(archiveNameLower) || isDiskSpaceExtractError(fullFailedArchiveCategories.get(archiveNameLower)));
-              if (!isDiskSpaceFailure) {
+              if (!isDiskSpaceFailure && !isNestedProgress) {
                 this.recordArchiveOperation(
                   pkg,
                   progress,
@@ -19348,7 +19410,7 @@ export class DownloadManager extends EventEmitter {
 
               if (archiveFinished) {
                 const doneAt = nowMs();
-                const startedAt = fullStartTimes.get(progress.archiveName) || doneAt;
+                const startedAt = fullStartTimes.get(resolveKey) || doneAt;
                 const replacementQueued = progress.archiveSuccess === false && autoRecoveredArchives.has(progress.archiveName);
                 const doneLabel = progress.archiveSuccess === false
                   ? (isDiskSpaceFailure ? DISK_SPACE_EXTRACT_WAIT_LABEL : "Entpacken - Error")
@@ -19360,27 +19422,29 @@ export class DownloadManager extends EventEmitter {
                   entry.updatedAt = doneAt;
                   this.markItemDirty(entry.id, entry.packageId);
                 }
-                fullResolvedItems.delete(progress.archiveName);
-                fullStartTimes.delete(progress.archiveName);
+                fullResolvedItems.delete(resolveKey);
+                fullStartTimes.delete(resolveKey);
                 const done = currentCount;
                 if (done < progress.total) {
                   emitExtractStatus(`Entpacken (${done}/${progress.total}) - Nächstes Archiv...`, true);
                 }
               } else {
-                const archiveTag = progress.archiveName ? ` · ${progress.archiveName}` : "";
+                const archiveTag = displayArchiveName ? ` · ${displayArchiveName}` : "";
                 const elapsed = progress.elapsedMs && progress.elapsedMs >= 1000
                   ? ` · ${Math.floor(progress.elapsedMs / 1000)}s`
                   : "";
                 const archivePct = Math.max(0, Math.min(100, Math.floor(Number(progress.archivePercent ?? 0))));
-                const isFinalizing = archivePct >= 99;
+                const isFinalizing = !isNestedProgress && archivePct >= 99;
                 let label: string;
                 if (progress.passwordFound) {
-                  label = `Passwort gefunden · ${progress.archiveName}`;
+                  label = `Passwort gefunden · ${displayArchiveName}`;
+                } else if (isNestedProgress) {
+                  label = `Entpacken ${archivePct}%${nestedStepTag}${archiveTag}${elapsed}`;
                 } else if (extractionActivityLabel(progress)) {
                   label = `${extractionActivityLabel(progress)}${archiveTag}${elapsed}`;
                 } else if (progress.passwordAttempt && progress.passwordTotal && progress.passwordTotal > 1) {
                   const pwPct = Math.round((progress.passwordAttempt / progress.passwordTotal) * 100);
-                  label = `Passwort knacken: ${pwPct}% (${progress.passwordAttempt}/${progress.passwordTotal}) · ${progress.archiveName}`;
+                  label = `Passwort knacken: ${pwPct}% (${progress.passwordAttempt}/${progress.passwordTotal}) · ${displayArchiveName}`;
                 } else if (isFinalizing) {
                   label = `Finalisieren${archiveTag}${elapsed}`;
                 } else {
@@ -19396,20 +19460,24 @@ export class DownloadManager extends EventEmitter {
               }
             }
 
-            const archive = progress.archiveName ? ` · ${progress.archiveName}` : "";
+            const archive = displayArchiveName ? ` · ${displayArchiveName}` : "";
             const elapsed = progress.elapsedMs && progress.elapsedMs >= 1000
               ? ` · ${Math.floor(progress.elapsedMs / 1000)}s`
               : "";
             const activeArchive = !archiveFinished && Number(progress.archivePercent ?? 0) > 0 ? 1 : 0;
             const currentDisplay = Math.max(0, Math.min(progress.total, progress.current + activeArchive));
+            const pkgPct = Math.max(0, Math.min(100, Math.floor(Number(progress.archivePercent ?? 0))));
             let overallLabel: string;
             if (progress.passwordFound) {
-              overallLabel = `Passwort gefunden · ${progress.archiveName || ""}`;
+              overallLabel = `Passwort gefunden · ${displayArchiveName || ""}`;
+            } else if (isNestedProgress) {
+              overallLabel = `Entpacken ${pkgPct}%${nestedStepTag}${archive}`;
             } else if (extractionActivityLabel(progress)) {
-              overallLabel = `${extractionActivityLabel(progress)}${archive}${elapsed}`;
+              const countTag = progress.total > 1 ? ` (${currentDisplay}/${progress.total})` : "";
+              overallLabel = `${extractionActivityLabel(progress)}${countTag}${archive}${elapsed}`;
             } else if (progress.passwordAttempt && progress.passwordTotal && progress.passwordTotal > 1) {
               const pwPct = Math.round((progress.passwordAttempt / progress.passwordTotal) * 100);
-              overallLabel = `Passwort knacken: ${pwPct}% (${progress.passwordAttempt}/${progress.passwordTotal}) · ${progress.archiveName || ""}`;
+              overallLabel = `Passwort knacken: ${pwPct}% (${progress.passwordAttempt}/${progress.passwordTotal}) · ${displayArchiveName || ""}`;
             } else if (Number(progress.archivePercent ?? 0) >= 99) {
               overallLabel = `Finalisieren (${currentDisplay}/${progress.total})${archive}${elapsed}`;
             } else {

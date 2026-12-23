@@ -96,6 +96,9 @@ export interface ExtractProgressUpdate {
   percent: number;
   archiveName: string;
   archivePath?: string;
+  parentArchiveName?: string;
+  nestedCurrent?: number;
+  nestedTotal?: number;
   archivePercent?: number;
   elapsedMs?: number;
   phase: "extracting" | "done" | "preparing";
@@ -2355,8 +2358,9 @@ function shouldUseExtractorPerformanceFlags(): boolean {
 function extractCpuBudgetFromPriority(priority?: string): number {
   switch (priority) {
     case "low": return 25;
-    case "middle": return 50;
-    default: return 80;
+    case "middle":
+    case "below_normal": return 50;
+    default: return 75;
   }
 }
 
@@ -2375,10 +2379,12 @@ function extractCpuBudgetPercent(priority?: string): number {
   return extractCpuBudgetFromPriority(priority);
 }
 
+let activeNestedExtractorCount = 0;
+
 function activeExtractorDivisor(): number {
   const snapshot = extractionLimiter.snapshot();
-  const concurrent = Math.max(snapshot.active, Math.min(snapshot.limit, snapshot.active + snapshot.waiting));
-  return Math.max(1, concurrent);
+  const outerConcurrent = Math.max(snapshot.active, Math.min(snapshot.limit, snapshot.active + snapshot.waiting));
+  return Math.max(1, outerConcurrent + activeNestedExtractorCount, activeNestedExtractorCount);
 }
 
 export function computeExtractorThreadCount(
@@ -2393,9 +2399,9 @@ export function computeExtractorThreadCount(
   if (Number.isFinite(envValue) && envValue >= 1 && envValue <= 32) {
     return Math.max(1, Math.floor(Math.floor(envValue) / divisor));
   }
-  const totalBudget = hybridMode
-    ? Math.max(1, Math.min(12, Math.floor(cores * 0.75)))
-    : Math.max(1, Math.min(16, Math.floor((cores * extractCpuBudgetPercent(priority)) / 100)));
+  const budgetPct = extractCpuBudgetPercent(priority);
+  const effectivePct = hybridMode ? Math.min(budgetPct, 50) : budgetPct;
+  const totalBudget = Math.max(1, Math.min(hybridMode ? 8 : 16, Math.floor((cores * effectivePct) / 100)));
   return Math.max(1, Math.floor(totalBudget / divisor));
 }
 
@@ -4540,7 +4546,14 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     archivePercent?: number,
     elapsedMs?: number,
     pwInfo?: Pick<ExtractProgressUpdate, "passwordAttempt" | "passwordTotal" | "passwordFound" | "activity">,
-    archiveInfo?: { archiveDone?: boolean; archiveSuccess?: boolean; archiveSkipped?: boolean },
+    archiveInfo?: {
+      archiveDone?: boolean;
+      archiveSuccess?: boolean;
+      archiveSkipped?: boolean;
+      parentArchiveName?: string;
+      nestedCurrent?: number;
+      nestedTotal?: number;
+    },
     archivePath?: string
   ): void => {
     if (!options.onProgress) {
@@ -4611,13 +4624,23 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     return { nestedName, safeNestedRelDir, nestedKey };
   };
   const inFlightNestedKeys = new Set<string>();
-  const extractOneNestedArchive = async (nestedArchive: string, depth: number): Promise<boolean> => {
+  interface NestedProgressContext {
+    parentArchiveName?: string;
+    total: number;
+    completed: number;
+  }
+  const extractOneNestedArchive = async (
+    nestedArchive: string,
+    depth: number,
+    nestedContext?: NestedProgressContext
+  ): Promise<boolean> => {
     if (depth >= 5 || options.signal?.aborted) return false;
     const { nestedName, safeNestedRelDir, nestedKey } = nestedKeyForPath(nestedArchive);
     if (resumeCompleted.has(nestedKey) || inFlightNestedKeys.has(nestedKey)) {
       return false;
     }
     inFlightNestedKeys.add(nestedKey);
+    activeNestedExtractorCount += 1;
     let nestedPulse: ReturnType<typeof setInterval> | null = null;
     try {
       if (options.cleanupMode === "delete") {
@@ -4633,7 +4656,28 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       let nestedActiveStagingDir: string | null = null;
       let nestedProbeInFlight = false;
       const nestedExpectedBytes = await computeArchiveSetBytesAsync(nestedArchive);
-      emitProgress(extracted + failed, `nested: ${nestedName}`, "extracting", nestedPercent, 0, { activity: "extracting" }, undefined, nestedArchive);
+      const emitNestedProgress = (elapsed: number): void => {
+        const totalItems = nestedContext?.total || 0;
+        const completedItems = nestedContext?.completed || 0;
+        const currentItem = totalItems > 0 ? Math.min(totalItems, completedItems + 1) : undefined;
+        const overallPct = totalItems > 0
+          ? Math.max(1, Math.min(99, Math.floor(((completedItems + (nestedPercent / 100)) / totalItems) * 100)))
+          : nestedPercent;
+        emitProgress(
+          extracted + failed,
+          `nested: ${nestedName}`,
+          "extracting",
+          overallPct,
+          elapsed,
+          { activity: "extracting" },
+          {
+            ...(nestedContext?.parentArchiveName ? { parentArchiveName: nestedContext.parentArchiveName } : {}),
+            ...(totalItems > 0 ? { nestedCurrent: currentItem, nestedTotal: totalItems } : {})
+          },
+          nestedArchive
+        );
+      };
+      emitNestedProgress(0);
       nestedPulse = setInterval(() => {
         if (nestedActiveStagingDir && !nestedProbeInFlight) {
           const probeDir = nestedActiveStagingDir;
@@ -4646,7 +4690,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
             nestedProbeInFlight = false;
           });
         }
-        emitProgress(extracted + failed, `nested: ${nestedName}`, "extracting", nestedPercent, Date.now() - nestedStartedAt, { activity: "extracting" }, undefined, nestedArchive);
+        emitNestedProgress(Date.now() - nestedStartedAt);
       }, 1100);
       const hybrid = Boolean(options.hybridMode);
       logger.info(`Nested-Entpacke (Ebene ${depth + 1}): ${nestedName} -> ${options.targetDir}${hybrid ? " (hybrid)" : ""}`);
@@ -4701,12 +4745,15 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       if (afterChildren.length > 0 && depth + 1 < 5) {
         for (const childArchive of afterChildren) {
           if (options.signal?.aborted) throw new Error("aborted:extract");
-          const childOk = await extractOneNestedArchive(childArchive, depth + 1);
+          const childOk = await extractOneNestedArchive(childArchive, depth + 1, nestedContext);
           if (childOk) descendedChild = true;
         }
       }
       if (!descendedChild && options.onNestedArchiveExtracted) {
         await options.onNestedArchiveExtracted(nestedArchive);
+      }
+      if (depth === 0 && nestedContext) {
+        nestedContext.completed += 1;
       }
       return true;
     } catch (nestedErr) {
@@ -4725,9 +4772,10 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     } finally {
       if (nestedPulse) clearInterval(nestedPulse);
       inFlightNestedKeys.delete(nestedKey);
+      activeNestedExtractorCount = Math.max(0, activeNestedExtractorCount - 1);
     }
   };
-  const runNestedExtractionPass = (): Promise<number> => {
+  const runNestedExtractionPass = (parentArchiveName?: string): Promise<number> => {
     const run = async (): Promise<number> => {
       if (options.extractNested === false || options.signal?.aborted) return 0;
       let totalPassExtracted = 0;
@@ -4756,12 +4804,17 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
             : { effectiveMaxParallel: 1, freeBytes: null, totalBytes: 0 };
           const nestedWorkerCount = Math.min(nestedParallelPlan.effectiveMaxParallel, nestedCandidates.length);
           logger.info(`Nested-Extraction (Runde ${round + 1}): ${nestedCandidates.length} Archive im Output gefunden${nestedWorkerCount > 1 ? ` (parallel=${nestedWorkerCount})` : ""}`);
+          const nestedContext: NestedProgressContext = {
+            parentArchiveName,
+            total: nestedCandidates.length,
+            completed: 0
+          };
           let roundExtracted = 0;
           if (nestedWorkerCount <= 1) {
             for (const nestedArchive of nestedCandidates) {
               if (options.signal?.aborted || noExtractorEncountered) break;
               if (!fs.existsSync(nestedArchive)) continue;
-              const ok = await extractOneNestedArchive(nestedArchive, 0);
+              const ok = await extractOneNestedArchive(nestedArchive, 0, nestedContext);
               if (ok) roundExtracted += 1;
             }
           } else {
@@ -4769,7 +4822,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
             if (passwordCandidates.length > 1 && !learnedPassword && nestedCandidates.length > 1) {
               const firstNested = nestedCandidates[0];
               if (fs.existsSync(firstNested)) {
-                const ok = await extractOneNestedArchive(firstNested, 0);
+                const ok = await extractOneNestedArchive(firstNested, 0, nestedContext);
                 if (ok) roundExtracted += 1;
               }
               parallelNestedQueue = nestedCandidates.slice(1);
@@ -4785,7 +4838,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
                   const candidate = parallelNestedQueue[idx];
                   if (!fs.existsSync(candidate)) continue;
                   try {
-                    const ok = await extractOneNestedArchive(candidate, 0);
+                    const ok = await extractOneNestedArchive(candidate, 0, nestedContext);
                     if (ok) roundExtracted += 1;
                   } catch (err) {
                     const errText = String(err);
@@ -5140,7 +5193,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
           if (options.extractNested !== false) {
             chunkInNestedDrain = true;
             try {
-              nestedExtractedInBatch = await runNestedExtractionPass();
+              nestedExtractedInBatch = await runNestedExtractionPass(archiveName);
             } finally {
               chunkInNestedDrain = false;
             }
@@ -5234,12 +5287,6 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       const tailAfter99Ms = reached99At ? (successAt - reached99At) : -1;
       logger.info(`Extract-Trace Archiv Erfolg: archive=${archiveName}, totalMs=${successAt - archiveStartedAt}, tailAfter99Ms=${tailAfter99Ms >= 0 ? tailAfter99Ms : "n/a"}, pwCandidates=${archivePasswordCandidates.length}`);
       lastArchiveFinishedAt = successAt;
-      archivePercent = 100;
-      if (hasManyPasswords) {
-        emitProgress(extracted + failed, archiveName, "extracting", archivePercent, Date.now() - archiveStartedAt, { passwordFound: true }, { archiveDone: true, archiveSuccess: true }, archivePath);
-      } else {
-        emitProgress(extracted + failed, archiveName, "extracting", archivePercent, Date.now() - archiveStartedAt, undefined, { archiveDone: true, archiveSuccess: true }, archivePath);
-      }
     } catch (error) {
       const hintedError = error as ExtractionErrorWithHints;
       const errorCategory = classifyExtractionError(error);
@@ -5300,7 +5347,13 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
         cleanedOuterArchives.add(pathSetKey(archivePath));
       }
       if (options.extractNested !== false) {
-        await runNestedExtractionPass();
+        await runNestedExtractionPass(archiveName);
+      }
+      archivePercent = 100;
+      if (hasManyPasswords) {
+        emitProgress(extracted + failed, archiveName, "extracting", archivePercent, Date.now() - archiveStartedAt, { passwordFound: true }, { archiveDone: true, archiveSuccess: true }, archivePath);
+      } else {
+        emitProgress(extracted + failed, archiveName, "extracting", archivePercent, Date.now() - archiveStartedAt, undefined, { archiveDone: true, archiveSuccess: true }, archivePath);
       }
     }
   };

@@ -184,10 +184,10 @@ export function compactDownloadStatus(value: string): string {
   if (/^Extraction error\b/i.test(status)) return "Extraction error";
   const extractionPending = status.match(/^(Entpacken|Extracting)\s*-\s*(Ausstehend|Pending|Warten auf Parts|Waiting for parts)/i);
   if (extractionPending) return `${extractionPending[1]} - ${extractionPending[2]}`;
-  const extracting = status.match(/Entpacken\s+(\d+)%/i);
-  if (extracting) return `Entpacken - ${extracting[1]}%`;
-  const extractingEnglish = status.match(/Extracting\s+(\d+)%/i);
-  if (extractingEnglish) return `Extracting - ${extractingEnglish[1]}%`;
+  const extracting = status.match(/Entpacken\s+(\d+)%(?:\s*(\(\d+\/\d+\)))?/i);
+  if (extracting) return `Entpacken - ${extracting[1]}%${extracting[2] ? ` ${extracting[2]}` : ""}`;
+  const extractingEnglish = status.match(/Extracting\s+(\d+)%(?:\s*(\(\d+\/\d+\)))?/i);
+  if (extractingEnglish) return `Extracting - ${extractingEnglish[1]}%${extractingEnglish[2] ? ` ${extractingEnglish[2]}` : ""}`;
   const finalizing = status.match(/^(Finalisieren|Finalizing)\b/i);
   if (finalizing) {
     const fraction = status.match(/\(([^)]*)\)/);
@@ -475,7 +475,7 @@ function packageCell(
     const waitsForExtractionQueue = allItemsFinished && !extractFailure && !waitsForDisk
       && row.allItems.some((item) => item.status === "completed" && /^Entpacken\s*-\s*Ausstehend\b/i.test(item.fullStatus || ""));
     const downloading = !allItemsFinished && (entry.status === "downloading" || entry.status === "validating" || hasActiveDownloadItems);
-    const status = postProcessLabel && (/Entpacken\s+\d+%/i.test(postProcessLabel) || entry.status === "extracting" || entry.status === "completed" || allItemsFinished)
+    const status = postProcessLabel && (/Entpacken(?:\s*-\s*|\s+)\d+%/i.test(postProcessLabel) || entry.status === "extracting" || entry.status === "completed" || allItemsFinished)
       ? postProcessLabel
       : extractFailure ? (row.allItems.every((item) => !/^Entpack-Fehler\b/i.test(item.fullStatus || "") || /^Entpack-Fehler - gelöscht\b/i.test(item.fullStatus || "")) ? "Entpack-Fehler - gelöscht" : "Entpack-Fehler")
         : waitsForDisk ? "Warte auf Festplatte"
@@ -560,7 +560,17 @@ export function PackageCardContent({ row, selectedIds, editing, editingName, pac
 export function arePackageCardPropsEqual(previous: PackageCardProps, next: PackageCardProps): boolean {
   const a = previous.row.package;
   const b = next.row.package;
-  if (a.id !== b.id || a.updatedAt !== b.updatedAt || a.status !== b.status || a.enabled !== b.enabled || a.name !== b.name || a.priority !== b.priority || a.createdAt !== b.createdAt) return false;
+  if (
+    a.id !== b.id
+    || a.updatedAt !== b.updatedAt
+    || a.status !== b.status
+    || a.enabled !== b.enabled
+    || a.name !== b.name
+    || a.priority !== b.priority
+    || a.createdAt !== b.createdAt
+    || a.postProcessLabel !== b.postProcessLabel
+    || a.audioStripSummary !== b.audioStripSummary
+  ) return false;
   if (previous.packageSpeedBps !== next.packageSpeedBps || previous.editing !== next.editing || previous.editingName !== next.editingName || previous.row.collapsed !== next.row.collapsed || previous.sessionRunning !== next.sessionRunning || previous.columnOrder !== next.columnOrder || previous.gridTemplate !== next.gridTemplate || previous.actions !== next.actions) return false;
   const sameSelectedSet = previous.selectedVersion === next.selectedVersion && previous.selectedIds === next.selectedIds;
   if (!sameSelectedSet) {
