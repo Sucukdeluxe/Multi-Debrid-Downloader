@@ -662,6 +662,7 @@ export interface PackageEntry {
   cleanupErrorCategory?: string;
   postProcessErrorCategory?: string;
   resultGeneration?: number;
+  realDebridLockedUntil?: number;
   createdAt: number;
   updatedAt: number;
 }

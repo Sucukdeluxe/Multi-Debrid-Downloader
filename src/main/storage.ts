@@ -1119,6 +1119,7 @@ export function normalizeLoadedSession(raw: unknown): SessionState {
       cleanupErrorCategory: normalizeFailureCategory("cleanup", pkg.cleanupErrorCategory),
       postProcessErrorCategory: normalizeFailureCategory("postprocess", pkg.postProcessErrorCategory),
       resultGeneration: clampNumber(pkg.resultGeneration, 1, 1, Number.MAX_SAFE_INTEGER),
+      realDebridLockedUntil: clampNumber(pkg.realDebridLockedUntil, 0, 0, Number.MAX_SAFE_INTEGER) || undefined,
       createdAt: clampNumber(pkg.createdAt, now, 0, Number.MAX_SAFE_INTEGER),
       updatedAt: clampNumber(pkg.updatedAt, now, 0, Number.MAX_SAFE_INTEGER)
     };
