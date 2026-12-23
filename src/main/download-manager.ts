@@ -17805,6 +17805,7 @@ export class DownloadManager extends EventEmitter {
                 entry.fullStatus = replacementQueued ? `Fertig (${humanSize(entry.downloadedBytes)})` : doneLabel;
                 if (progress.archiveSuccess === true) entry.lastError = "";
                 entry.updatedAt = doneAt;
+                this.markItemDirty(entry.id, entry.packageId);
               }
               hybridResolvedItems.delete(progress.archiveName);
               hybridStartTimes.delete(progress.archiveName);
@@ -17812,6 +17813,7 @@ export class DownloadManager extends EventEmitter {
               const done = currentCount;
               if (done < progress.total) {
                 pkg.postProcessLabel = `Entpacken (${done}/${progress.total}) - Nächstes Archiv...`;
+                this.markPackageDirty(packageId);
                 this.emitState();
               }
             } else {
@@ -17839,6 +17841,7 @@ export class DownloadManager extends EventEmitter {
                 if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus) || entry.fullStatus === label) continue;
                 entry.fullStatus = label;
                 entry.updatedAt = updatedAt;
+                this.markItemDirty(entry.id, entry.packageId);
               }
             }
           }
@@ -17861,6 +17864,7 @@ export class DownloadManager extends EventEmitter {
           } else {
             pkg.postProcessLabel = `Entpacken ${progress.percent}% (${currentDisplay}/${progress.total})`;
           }
+          this.markPackageDirty(packageId);
 
           const now = nowMs();
           if (now - hybridLastEmitAt >= EXTRACT_PROGRESS_EMIT_INTERVAL_MS) {
@@ -17869,6 +17873,7 @@ export class DownloadManager extends EventEmitter {
               if (entry.status === "completed" && entry.fullStatus === "Entpacken - Warten auf Parts") {
                 entry.fullStatus = "Entpacken - Ausstehend";
                 entry.updatedAt = now;
+                this.markItemDirty(entry.id, entry.packageId);
               }
             }
             this.emitState();
@@ -18433,6 +18438,7 @@ export class DownloadManager extends EventEmitter {
                   entry.fullStatus = replacementQueued ? `Fertig (${humanSize(entry.downloadedBytes)})` : doneLabel;
                   if (progress.archiveSuccess === true) entry.lastError = "";
                   entry.updatedAt = doneAt;
+                  this.markItemDirty(entry.id, entry.packageId);
                 }
                 fullResolvedItems.delete(progress.archiveName);
                 fullStartTimes.delete(progress.archiveName);
@@ -18465,6 +18471,7 @@ export class DownloadManager extends EventEmitter {
                   if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus) || entry.fullStatus === label) continue;
                   entry.fullStatus = label;
                   entry.updatedAt = updatedAt;
+                  this.markItemDirty(entry.id, entry.packageId);
                 }
               }
             }

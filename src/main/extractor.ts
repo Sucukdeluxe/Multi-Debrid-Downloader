@@ -109,14 +109,17 @@ export interface ExtractArchiveFailureInfo {
 
 export function extractionActivityLabel(progress: ExtractProgressUpdate): string | undefined {
   if (progress.archiveDone || progress.phase === "done") return undefined;
+  const pct = Math.max(0, Math.min(100, Math.floor(Number(progress.archivePercent ?? 0))));
   switch (progress.activity) {
-    case "password": return `Passwort prüfen (${progress.passwordAttempt}/${progress.passwordTotal})`;
+    case "password":
+      if (pct > 0) return pct >= 99 ? undefined : `Entpacken ${pct}%`;
+      return `Passwort prüfen (${progress.passwordAttempt}/${progress.passwordTotal})`;
     case "checking": return "Alternativen Entpacker prüfen";
     case "integrity": return "Archivintegrität prüfen";
     case "repairing": return "Archiv reparieren";
     case "retrying": return "Entpackversuch wiederholen";
     case "publishing": return "Entpackte Dateien verschieben";
-    case "extracting": return `Entpacken ${Math.floor(progress.archivePercent ?? 0)}%`;
+    case "extracting": return pct >= 99 ? undefined : `Entpacken ${pct}%`;
     default: return undefined;
   }
 }
@@ -3554,7 +3557,7 @@ async function shouldPreferExternalZip(archivePath: string): Promise<boolean> {
   }
 }
 
-async function computeExtractTimeoutMs(archivePath: string): Promise<number> {
+async function computeArchiveSetBytesAsync(archivePath: string): Promise<number> {
   try {
     const relatedFiles = await collectArchiveCleanupTargetsAsync(archivePath);
     let totalBytes = 0;
@@ -3567,12 +3570,48 @@ async function computeExtractTimeoutMs(archivePath: string): Promise<number> {
     if (totalBytes <= 0) {
       totalBytes = (await fs.promises.stat(archivePath)).size;
     }
-    const gib = totalBytes / (1024 * 1024 * 1024);
-    const dynamicMs = EXTRACT_BASE_TIMEOUT_MS + Math.floor(gib * EXTRACT_PER_GIB_TIMEOUT_MS);
-    return Math.max(EXTRACT_BASE_TIMEOUT_MS, Math.min(EXTRACT_MAX_TIMEOUT_MS, dynamicMs));
+    return totalBytes;
   } catch {
-    return EXTRACT_BASE_TIMEOUT_MS;
+    return 0;
   }
+}
+
+async function measureDirectoryBytesAsync(rootDir: string, maxEntries = 2000): Promise<number> {
+  let total = 0;
+  let seen = 0;
+  const stack = [rootDir];
+  while (stack.length > 0 && seen < maxEntries) {
+    const dir = stack.pop();
+    if (!dir) continue;
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      seen += 1;
+      if (seen > maxEntries) break;
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(fullPath);
+      } else if (entry.isFile()) {
+        try {
+          total += (await fs.promises.stat(fullPath)).size;
+        } catch {
+        }
+      }
+    }
+  }
+  return total;
+}
+
+async function computeExtractTimeoutMs(archivePath: string): Promise<number> {
+  const totalBytes = await computeArchiveSetBytesAsync(archivePath);
+  if (totalBytes <= 0) return EXTRACT_BASE_TIMEOUT_MS;
+  const gib = totalBytes / (1024 * 1024 * 1024);
+  const dynamicMs = EXTRACT_BASE_TIMEOUT_MS + Math.floor(gib * EXTRACT_PER_GIB_TIMEOUT_MS);
+  return Math.max(EXTRACT_BASE_TIMEOUT_MS, Math.min(EXTRACT_MAX_TIMEOUT_MS, dynamicMs));
 }
 
 function extractProgressFilePath(packageDir: string, packageId?: string): string {
@@ -3874,6 +3913,10 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     }
     let archivePercent = 0;
     let activityInfo: Pick<ExtractProgressUpdate, "activity" | "passwordAttempt" | "passwordTotal"> = { activity: "extracting" };
+    let activeStagingDir: string | null = null;
+    let stagingProbeInFlight = false;
+    let stagingProbeGeneration = 0;
+    const archiveExpectedBytes = await computeArchiveSetBytesAsync(archivePath);
     const onActivity = (activity: ExtractProgressUpdate["activity"]): void => {
       activityInfo = { activity };
       if (activity !== "publishing") archivePercent = 0;
@@ -3883,6 +3926,25 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     let archiveOutcome: "success" | "failed" | "skipped" = "failed";
     emitProgress(extracted + failed, archiveName, "extracting", archivePercent, 0, undefined, undefined, archivePath);
     const pulseTimer = setInterval(() => {
+      if (activeStagingDir && !stagingProbeInFlight && (activityInfo.activity === "extracting" || activityInfo.activity === "password")) {
+        const probeDir = activeStagingDir;
+        const probeGen = stagingProbeGeneration;
+        stagingProbeInFlight = true;
+        void measureDirectoryBytesAsync(probeDir).then((stagedBytes) => {
+          if (probeGen !== stagingProbeGeneration || activeStagingDir !== probeDir) return;
+          if (stagedBytes > 0) {
+            if (activityInfo.activity === "password") {
+              activityInfo = { activity: "extracting" };
+            }
+            if (archiveExpectedBytes > 0) {
+              const inferredPct = Math.max(1, Math.min(98, Math.floor((stagedBytes / archiveExpectedBytes) * 100)));
+              archivePercent = nextArchivePercent(archivePercent, inferredPct);
+            }
+          }
+        }).finally(() => {
+          stagingProbeInFlight = false;
+        });
+      }
       emitProgress(extracted + failed, archiveName, "extracting", archivePercent, Date.now() - archiveStartedAt, activityInfo, undefined, archivePath);
     }, 1100);
     const hybrid = Boolean(options.hybridMode);
@@ -3896,6 +3958,9 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       : Array.from(new Set(["", ...orderedNonEmpty]));
     const reportArchiveProgress = (value: number): void => {
       archivePercent = nextArchivePercent(archivePercent, value);
+      if (archivePercent > 0 && activityInfo.activity === "password") {
+        activityInfo = { activity: "extracting" };
+      }
       if (reached99At === null && archivePercent >= 99) {
         reached99At = Date.now();
         logger.info(`Extract-Trace 99%: archive=${archiveName}, elapsedMs=${reached99At - archiveStartedAt}`);
@@ -3933,6 +3998,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     }
     const onPwAttempt = hasManyPasswords
       ? (attempt: number, total: number) => {
+        stagingProbeGeneration += 1;
         archivePercent = 0;
         activityInfo = { activity: "password", passwordAttempt: attempt, passwordTotal: total };
         emitProgress(extracted + failed, archiveName, "extracting", archivePercent, Date.now() - archiveStartedAt, activityInfo, undefined, archivePath);
@@ -3959,10 +4025,13 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
         };
         await prepareExtractStaging();
         const resetExtractStage = async (): Promise<void> => {
+          stagingProbeGeneration += 1;
           await resetStage();
           await prepareExtractStaging();
         };
-        if (ext === ".zip") {
+        activeStagingDir = extractStagingDir;
+        try {
+          if (ext === ".zip") {
           const preferExternal = await shouldPreferExternalZip(archivePath);
           if (preferExternal) {
             try {
@@ -4003,6 +4072,10 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
           }, options.signal, hybrid, onPwAttempt, packageNeedsFlatMode, flatResult, options.onLog, resetExtractStage, { packageId: options.packageId }, onActivity), options.signal);
           rememberLearnedPassword(usedPassword);
           if (flatResult.needed) packageNeedsFlatMode = true;
+        }
+        } finally {
+          activeStagingDir = null;
+          stagingProbeGeneration += 1;
         }
         onActivity("publishing");
       }, options.signal, options.publishOutput);
