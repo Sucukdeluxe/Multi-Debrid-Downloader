@@ -78,6 +78,8 @@ export interface ExtractOptions {
   onLog?: (level: "INFO" | "WARN" | "ERROR", message: string) => void;
   publishOutput?: (commit: () => Promise<void>) => Promise<void>;
   outputSubdir?: string;
+  extractNested?: boolean;
+  onNestedArchiveExtracted?: (archivePath: string) => Promise<void> | void;
 }
 
 export interface ExtractProgressUpdate {
@@ -4269,18 +4271,32 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     }
   }
 
-  if (extracted > 0 && failed === 0 && !options.skipPostCleanup && !options.onlyArchives) {
+  if (extracted > 0 && failed === 0 && options.extractNested !== false) {
     try {
-      const nestedCandidates = await findNestedArchiveCandidates(options.targetDir);
-      if (nestedCandidates.length > 0) {
-        logger.info(`Nested-Extraction: ${nestedCandidates.length} Archive im Output gefunden`);
+      for (let nestedDepth = 0; nestedDepth < 3; nestedDepth += 1) {
+        const allNestedCandidates = await findNestedArchiveCandidates(options.targetDir);
+        const nestedCandidates = allNestedCandidates.filter((nestedArchive) => {
+          const nestedName = path.basename(nestedArchive);
+          const rawNestedRelDir = path.relative(options.targetDir, path.dirname(nestedArchive));
+          const safeNestedRelDir = rawNestedRelDir && rawNestedRelDir !== "." && !rawNestedRelDir.startsWith("..") && !path.isAbsolute(rawNestedRelDir)
+            ? rawNestedRelDir
+            : "";
+          const nestedKey = archiveNameKey(safeNestedRelDir ? `nested:${safeNestedRelDir}/${nestedName}` : `nested:${nestedName}`);
+          return !resumeCompleted.has(nestedKey);
+        });
+        if (nestedCandidates.length === 0) {
+          break;
+        }
+        logger.info(`Nested-Extraction (Ebene ${nestedDepth + 1}): ${nestedCandidates.length} Archive im Output gefunden`);
         let nestedExtracted = 0;
         let nestedFailed = 0;
-        try {
-          await checkDiskSpaceForExtraction(options.targetDir, nestedCandidates);
-        } catch (spaceError) {
-          logger.warn(`Nested-Extraction Disk-Space-Check fehlgeschlagen: ${String(spaceError)}`);
-          nestedCandidates.length = 0;
+        if (options.cleanupMode !== "delete") {
+          try {
+            await checkDiskSpaceForExtraction(options.targetDir, nestedCandidates);
+          } catch (spaceError) {
+            logger.warn(`Nested-Extraction Disk-Space-Check fehlgeschlagen: ${String(spaceError)}`);
+            break;
+          }
         }
         for (const nestedArchive of nestedCandidates) {
           if (options.signal?.aborted) throw new Error("aborted:extract");
@@ -4294,11 +4310,34 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
             logger.info(`Nested-Extraction übersprungen (bereits entpackt): ${nestedName}`);
             continue;
           }
+          if (options.cleanupMode === "delete") {
+            try {
+              await checkDiskSpaceForExtraction(options.targetDir, [nestedArchive]);
+            } catch (spaceError) {
+              logger.warn(`Nested-Extraction Disk-Space-Check fehlgeschlagen (${nestedName}): ${String(spaceError)}`);
+              nestedFailed += 1;
+              continue;
+            }
+          }
           const nestedStartedAt = Date.now();
           let nestedPercent = 0;
-          emitProgress(extracted + failed, `nested: ${nestedName}`, "extracting", nestedPercent, 0, undefined, undefined, nestedArchive);
+          let nestedActiveStagingDir: string | null = null;
+          let nestedProbeInFlight = false;
+          const nestedExpectedBytes = await computeArchiveSetBytesAsync(nestedArchive);
+          emitProgress(extracted + failed, `nested: ${nestedName}`, "extracting", nestedPercent, 0, { activity: "extracting" }, undefined, nestedArchive);
           const nestedPulse = setInterval(() => {
-            emitProgress(extracted + failed, `nested: ${nestedName}`, "extracting", nestedPercent, Date.now() - nestedStartedAt, undefined, undefined, nestedArchive);
+            if (nestedActiveStagingDir && !nestedProbeInFlight) {
+              const probeDir = nestedActiveStagingDir;
+              nestedProbeInFlight = true;
+              void measureDirectoryBytesAsync(probeDir).then((stagedBytes) => {
+                if (nestedActiveStagingDir !== probeDir || stagedBytes <= 0 || nestedExpectedBytes <= 0) return;
+                const inferredPct = Math.max(1, Math.min(98, Math.floor((stagedBytes / nestedExpectedBytes) * 100)));
+                nestedPercent = nextArchivePercent(nestedPercent, inferredPct);
+              }).finally(() => {
+                nestedProbeInFlight = false;
+              });
+            }
+            emitProgress(extracted + failed, `nested: ${nestedName}`, "extracting", nestedPercent, Date.now() - nestedStartedAt, { activity: "extracting" }, undefined, nestedArchive);
           }, 1100);
           const hybrid = Boolean(options.hybridMode);
           logger.info(`Nested-Entpacke: ${nestedName} -> ${options.targetDir}${hybrid ? " (hybrid)" : ""}`);
@@ -4316,18 +4355,23 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
                 await resetStage();
                 await prepareNestedStaging();
               };
-              if (ext === ".zip" && !(await shouldPreferExternalZip(nestedArchive))) {
-                try {
-                  await extractZipArchive(nestedArchive, nestedStagingDir, "overwrite", options.signal);
-                  nestedPercent = 100;
-                } catch (zipErr) {
-                  if (!shouldFallbackToExternalZip(zipErr)) throw zipErr;
-                  const usedPw = await runExternalExtract(nestedArchive, nestedStagingDir, "overwrite", passwordCandidates, (v) => { nestedPercent = Math.max(nestedPercent, v); }, options.signal, hybrid, undefined, false, undefined, options.onLog, resetNestedStage, { packageId: options.packageId });
+              nestedActiveStagingDir = nestedStagingDir;
+              try {
+                if (ext === ".zip" && !(await shouldPreferExternalZip(nestedArchive))) {
+                  try {
+                    await extractZipArchive(nestedArchive, nestedStagingDir, "overwrite", options.signal);
+                    nestedPercent = 100;
+                  } catch (zipErr) {
+                    if (!shouldFallbackToExternalZip(zipErr)) throw zipErr;
+                    const usedPw = await runExternalExtract(nestedArchive, nestedStagingDir, "overwrite", passwordCandidates, (v) => { nestedPercent = nextArchivePercent(nestedPercent, v); }, options.signal, hybrid, undefined, false, undefined, options.onLog, resetNestedStage, { packageId: options.packageId });
+                    rememberLearnedPassword(usedPw);
+                  }
+                } else {
+                  const usedPw = await runExternalExtract(nestedArchive, nestedStagingDir, "overwrite", passwordCandidates, (v) => { nestedPercent = nextArchivePercent(nestedPercent, v); }, options.signal, hybrid, undefined, false, undefined, options.onLog, resetNestedStage, { packageId: options.packageId });
                   rememberLearnedPassword(usedPw);
                 }
-              } else {
-                const usedPw = await runExternalExtract(nestedArchive, nestedStagingDir, "overwrite", passwordCandidates, (v) => { nestedPercent = Math.max(nestedPercent, v); }, options.signal, hybrid, undefined, false, undefined, options.onLog, resetNestedStage, { packageId: options.packageId });
-                rememberLearnedPassword(usedPw);
+              } finally {
+                nestedActiveStagingDir = null;
               }
             }, options.signal, options.publishOutput);
             extracted += 1;
@@ -4339,11 +4383,14 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
             if (options.cleanupMode !== "none") {
               await cleanupArchives([nestedArchive], options.cleanupMode);
             }
+            if (options.onNestedArchiveExtracted) {
+              await options.onNestedArchiveExtracted(nestedArchive);
+            }
           } catch (nestedErr) {
             const errText = String(nestedErr);
             if (isExtractAbortError(errText)) throw new Error("aborted:extract");
             if (isNoExtractorError(errText)) {
-              logger.warn(`Nested-Extraction: Kein Extractor, überspringe restliche`);
+              logger.warn(`Nested-Extraction: Kein Extractor, übersprungen`);
               break;
             }
             failed += 1;
@@ -4355,7 +4402,10 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
             clearInterval(nestedPulse);
           }
         }
-        logger.info(`Nested-Extraction abgeschlossen: ${nestedExtracted} entpackt, ${nestedFailed} fehlgeschlagen von ${nestedCandidates.length} Kandidaten`);
+        logger.info(`Nested-Extraction (Ebene ${nestedDepth + 1}) abgeschlossen: ${nestedExtracted} entpackt, ${nestedFailed} fehlgeschlagen von ${nestedCandidates.length} Kandidaten`);
+        if (nestedExtracted === 0) {
+          break;
+        }
       }
     } catch (nestedError) {
       const errText = String(nestedError);

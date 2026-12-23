@@ -17724,6 +17724,17 @@ export class DownloadManager extends EventEmitter {
         extractCpuPriority: this.settings.extractCpuPriority || "below_normal",
         onLog: (level, message) => this.logExtractionForItems(pkg, items, "Hybrid-Extractor", level, message),
         publishOutput: (commit) => this.chainPackageFileOp(packageId, commit),
+        onNestedArchiveExtracted: async () => {
+          const shouldAbortNested = (): boolean => Boolean(signal?.aborted || this.session.packages[packageId] !== pkg);
+          if (shouldAbortNested()) return;
+          await this.chainPackageFileOp(packageId, async () => {
+            await this.autoRenameExtractedVideoFilesImpl(pkg.extractDir, pkg, shouldAbortNested);
+            if (!this.settings.keepGermanAudioOnly && this.settings.collectMkvToLibrary && !shouldAbortNested()) {
+              await this.runHybridArtifactCleanup(pkg, shouldAbortNested);
+              await this.collectMkvFilesToLibrary(packageId, pkg, shouldAbortNested, true);
+            }
+          });
+        },
         onArchiveFailure: async (failure) => {
           failedArchiveCategories.set(String(failure.archiveName || "").toLowerCase(), failure.category);
           const failedArchiveKey = readyArchiveKeyByName.get(String(failure.archiveName || "").toLowerCase());
@@ -17756,12 +17767,13 @@ export class DownloadManager extends EventEmitter {
 
           if (progress.archiveName) {
             if (!hybridResolvedItems.has(progress.archiveName)) {
-              const resolved = resolveArchiveItems(progress.archiveName);
+              const isNestedProgress = progress.archiveName.startsWith("nested:");
+              const resolved = isNestedProgress ? [] : resolveArchiveItems(progress.archiveName);
               hybridResolvedItems.set(progress.archiveName, resolved);
               hybridStartTimes.set(progress.archiveName, nowMs());
-              if (resolved.length === 0) {
+              if (resolved.length === 0 && !isNestedProgress) {
                 logger.warn(`resolveArchiveItems (hybrid): KEINE Items gefunden für archiveName="${progress.archiveName}", items.length=${items.length}, itemNames=[${items.map((i) => path.basename(i.targetPath || i.fileName || "?")).join(", ")}]`);
-              } else {
+              } else if (resolved.length > 0) {
                 logger.info(`resolveArchiveItems (hybrid): ${resolved.length} Items für archiveName="${progress.archiveName}"`);
                 const initLabel = `Entpacken 0% · ${progress.archiveName}`;
                 const initAt = nowMs();
@@ -17772,6 +17784,7 @@ export class DownloadManager extends EventEmitter {
                   if (!isExtractedLabel(entry.fullStatus)) {
                     entry.fullStatus = initLabel;
                     entry.updatedAt = initAt;
+                    this.markItemDirty(entry.id, entry.packageId);
                   }
                 }
                 hybridLastEmitAt = initAt;
