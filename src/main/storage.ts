@@ -1208,7 +1208,7 @@ export function normalizeLoadedSession(raw: unknown): SessionState {
   };
 }
 
-export function loadSettings(paths: StoragePaths): AppSettings {
+export function loadSettings(paths: StoragePaths, options: { repair?: boolean } = {}): AppSettings {
   ensureBaseDir(paths.baseDir);
   const primaryExists = fs.existsSync(paths.configFile);
   const backupFile = `${paths.configFile}.bak`;
@@ -1218,7 +1218,7 @@ export function loadSettings(paths: StoragePaths): AppSettings {
     const backupNeedsCredentialRewrite = backupExists
       ? needsSettingsFileCredentialRewrite(backupFile)
       : false;
-    if (loaded.needsCredentialRewrite || backupNeedsCredentialRewrite) {
+    if (options.repair !== false && (loaded.needsCredentialRewrite || backupNeedsCredentialRewrite)) {
       rewriteProtectedSettings(paths, loaded.settings);
     }
     return loaded.settings;
@@ -1229,7 +1229,7 @@ export function loadSettings(paths: StoragePaths): AppSettings {
     logger.warn(primaryExists
       ? "Konfiguration defekt, Backup-Datei wird verwendet"
       : "Konfiguration fehlt, Backup-Datei wird verwendet");
-    rewriteProtectedSettings(paths, backupLoaded.settings);
+    if (options.repair !== false) rewriteProtectedSettings(paths, backupLoaded.settings);
     return backupLoaded.settings;
   }
 

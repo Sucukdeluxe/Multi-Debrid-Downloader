@@ -300,7 +300,7 @@ export function getDebugSetupCheck(baseDir: string): DebugSetupCheckResult {
   const port = readPort(baseDir);
   const token = readToken(baseDir);
   const storagePaths = createStoragePaths(baseDir);
-  const settings = loadSettings(storagePaths);
+  const settings = loadSettings(storagePaths, { repair: false });
   const tokenPath = path.join(baseDir, "debug_token.txt");
   const supportManifestPath = path.join(baseDir, SUPPORT_MANIFEST_FILE);
   const traceConfigPath = path.join(baseDir, "trace_config.json");

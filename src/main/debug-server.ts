@@ -94,7 +94,7 @@ function getStoragePaths() {
 }
 
 function readSupportSettings() {
-  return loadSettings(getStoragePaths());
+  return loadSettings(getStoragePaths(), { repair: false });
 }
 
 function readSupportHistory() {

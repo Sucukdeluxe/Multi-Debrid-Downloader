@@ -142,7 +142,7 @@ export async function buildSupportBundle(manager: DownloadManager, baseDir: stri
   const zip = new AdmZip();
   const hostDiagnosticsMode = options.hostDiagnosticsMode || "full";
   const storagePaths = createStoragePaths(baseDir);
-  const settings = loadSettings(storagePaths);
+  const settings = loadSettings(storagePaths, { repair: false });
   const history = loadHistory(storagePaths);
   const snapshot = manager.getSnapshot();
   const packageIds = Object.keys(snapshot.session.packages);

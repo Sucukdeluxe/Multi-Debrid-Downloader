@@ -14565,7 +14565,7 @@ describe("download manager", () => {
       internal.persistNow();
       await vi.waitFor(() => {
         expect(failed).toBe(true);
-        expect(loadSettings(paths).providerDailyUsageBytes.realdebrid).toBe(5_120);
+        expect(loadSettings(paths, { repair: false }).providerDailyUsageBytes.realdebrid).toBe(5_120);
       }, { timeout: 15_000 });
     } finally {
       rename.mockRestore();
