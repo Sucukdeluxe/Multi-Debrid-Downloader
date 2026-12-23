@@ -630,12 +630,21 @@ async function inspectRarArchiveEncryption(filePath: string, signal?: AbortSigna
   }
 }
 
+async function fileExistsAsync(targetPath: string): Promise<boolean> {
+  try {
+    await fs.promises.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function isUnencryptedRarArchive(archivePath: string, signal?: AbortSignal): Promise<boolean> {
   if (!isRarArchivePath(archivePath)) return false;
   const primary = await inspectRarArchiveEncryption(archivePath, signal);
   if (primary !== "unencrypted") return false;
   const primaryKey = pathSetKey(archivePath);
-  const companions = collectArchiveCleanupTargets(archivePath).filter(
+  const companions = (await collectArchiveCleanupTargetsAsync(archivePath)).filter(
     (file) => /\.(rar|r\d{2,3})$/i.test(file) && pathSetKey(file) !== primaryKey
   );
   for (const volume of companions) {
@@ -1667,7 +1676,7 @@ async function resolveExtractorCommandInternal(archivePath = ""): Promise<string
 
   const candidates = nativeExtractorCandidates(archivePath);
   for (const command of candidates) {
-    if (isAbsoluteCommand(command) && !fs.existsSync(command)) {
+    if (isAbsoluteCommand(command) && !(await fileExistsAsync(command))) {
       continue;
     }
     const probeArgs = extractorProbeArgs(command);
@@ -1707,13 +1716,13 @@ async function resolveExtractorCommand(archivePath = ""): Promise<string> {
 
 async function resolveRarNativeCommand(archivePath = ""): Promise<string | null> {
   if (resolvedExtractorCommand && isRarNativeCommand(resolvedExtractorCommand)) {
-    if (!isAbsoluteCommand(resolvedExtractorCommand) || fs.existsSync(resolvedExtractorCommand)) {
+    if (!isAbsoluteCommand(resolvedExtractorCommand) || await fileExistsAsync(resolvedExtractorCommand)) {
       return resolvedExtractorCommand;
     }
   }
   const candidates = nativeExtractorCandidates(archivePath).filter((candidate) => isRarNativeCommand(candidate));
   for (const command of candidates) {
-    if (isAbsoluteCommand(command) && !fs.existsSync(command)) {
+    if (isAbsoluteCommand(command) && !(await fileExistsAsync(command))) {
       continue;
     }
     const probe = await runExtractCommand(command, extractorProbeArgs(command), undefined, undefined, EXTRACTOR_PROBE_TIMEOUT_MS);
@@ -2336,7 +2345,7 @@ async function findAlternativeExtractor(currentCommand: string, archivePath = ""
     for (const candidate of candidates) {
       if (candidate === currentCommand) continue;
       if (extractorCommandKind(candidate) !== kind) continue;
-      if (isAbsoluteCommand(candidate) && !fs.existsSync(candidate)) continue;
+      if (isAbsoluteCommand(candidate) && !(await fileExistsAsync(candidate))) continue;
       const probe = await runExtractCommand(candidate, extractorProbeArgs(candidate), undefined, undefined, EXTRACTOR_PROBE_TIMEOUT_MS);
       if (probe.ok || (!probe.missingCommand && !probe.timedOut)) {
         return candidate;
@@ -2657,7 +2666,7 @@ function resolveJvmExtractorRootCandidates(): string[] {
   return Array.from(new Set(candidates));
 }
 
-function resolveJvmExtractorLayout(): JvmExtractorLayout | null {
+async function resolveJvmExtractorLayout(): Promise<JvmExtractorLayout | null> {
   if (cachedJvmLayout !== undefined) {
     if (cachedJvmLayout === null && Date.now() - cachedJvmLayoutNullSince > JVM_LAYOUT_NULL_TTL_MS) {
       cachedJvmLayout = undefined;
@@ -2666,15 +2675,16 @@ function resolveJvmExtractorLayout(): JvmExtractorLayout | null {
     }
   }
   const javaCandidates = resolveJavaCommandCandidates();
-  const javaCommand = javaCandidates.find((candidate) => {
+  let javaCommand = "";
+  for (const candidate of javaCandidates) {
     if (!candidate) {
-      return false;
+      continue;
     }
-    if (!isAbsoluteCommand(candidate)) {
-      return true;
+    if (!isAbsoluteCommand(candidate) || await fileExistsAsync(candidate)) {
+      javaCommand = candidate;
+      break;
     }
-    return fs.existsSync(candidate);
-  }) || "";
+  }
 
   if (!javaCommand) {
     cachedJvmLayout = null;
@@ -2684,11 +2694,12 @@ function resolveJvmExtractorLayout(): JvmExtractorLayout | null {
 
   for (const rootDir of resolveJvmExtractorRootCandidates()) {
     const classesDir = path.join(rootDir, JVM_EXTRACTOR_CLASSES_SUBDIR);
-    if (!fs.existsSync(classesDir)) {
+    if (!(await fileExistsAsync(classesDir))) {
       continue;
     }
     const libs = JVM_EXTRACTOR_REQUIRED_LIBS.map((name) => path.join(rootDir, JVM_EXTRACTOR_LIB_SUBDIR, name));
-    if (libs.some((filePath) => !fs.existsSync(filePath))) {
+    const libChecks = await Promise.all(libs.map((filePath) => fileExistsAsync(filePath)));
+    if (libChecks.some((exists) => !exists)) {
       continue;
     }
     const classPath = [classesDir, ...libs].join(path.delimiter);
@@ -2889,13 +2900,13 @@ function handleDaemonLine(line: string): void {
   }
 }
 
-function startDaemon(layout: JvmExtractorLayout): boolean {
+async function startDaemon(layout: JvmExtractorLayout): Promise<boolean> {
   if (daemonProcess && daemonReady) return true;
   if (daemonProcess) return false;
   shutdownDaemon();
 
   const jvmTmpDir = path.join(os.tmpdir(), `rd-extract-daemon-${crypto.randomUUID()}`);
-  fs.mkdirSync(jvmTmpDir, { recursive: true });
+  await fs.promises.mkdir(jvmTmpDir, { recursive: true });
 
   const args = [
     "-Dfile.encoding=UTF-8",
@@ -2984,9 +2995,9 @@ function startDaemon(layout: JvmExtractorLayout): boolean {
   }
 }
 
-function isDaemonAvailable(layout: JvmExtractorLayout): boolean {
+async function isDaemonAvailable(layout: JvmExtractorLayout): Promise<boolean> {
   if (!daemonProcess || !daemonReady) {
-    startDaemon(layout);
+    await startDaemon(layout);
   }
   return Boolean(daemonProcess && daemonReady && !daemonBusy);
 }
@@ -3105,7 +3116,7 @@ async function runJvmExtractCommand(
     });
   }
 
-  if (isDaemonAvailable(layout)) {
+  if (await isDaemonAvailable(layout)) {
     lowerExtractProcessPriority(daemonProcess?.pid, currentExtractCpuPriority);
     logger.info(`JVM Daemon: Sofort verfügbar, sende Request für ${path.basename(archivePath)} (pwCandidates=${passwordCandidates.length})`);
     return sendDaemonRequest(archivePath, targetDir, conflictMode, passwordCandidates, onArchiveProgress, signal, timeoutMs, diagnosticContext);
@@ -3129,7 +3140,7 @@ async function runJvmExtractCommand(
 
   const mode = effectiveConflictMode(conflictMode);
   const jvmTmpDir = path.join(os.tmpdir(), `rd-extract-${crypto.randomUUID()}`);
-  fs.mkdirSync(jvmTmpDir, { recursive: true });
+  await fs.promises.mkdir(jvmTmpDir, { recursive: true });
   const args = [
     "-Dfile.encoding=UTF-8",
     `-Djava.io.tmpdir=${jvmTmpDir}`,
@@ -3625,15 +3636,19 @@ async function runExternalExtract(
     return await extract(archivePath);
   } catch (originalError) {
     if (signal?.aborted || !["crc_error", "wrong_password"].includes(classifyExtractionError(originalError)) || !isRarArchivePath(archivePath)) throw originalError;
-    const volumes = collectArchiveCleanupTargets(archivePath).filter(file => /\.(rar|r\d{2,3})$/i.test(file));
+    const volumes = (await collectArchiveCleanupTargetsAsync(archivePath)).filter(file => /\.(rar|r\d{2,3})$/i.test(file));
     let recoverable = false;
     const intactVolumes = (originalError as ExtractionErrorWithHints).intactVolumes || [];
     const damagedVolumes = excludeIntactVolumes(volumes, intactVolumes);
     for (const volume of damagedVolumes) if (await hasRarRecoveryRecord(volume, passwordCandidates, signal)) recoverable = true;
     if (!recoverable) throw originalError;
-    const command = nativeExtractorCandidates(archivePath).find(candidate =>
-      /^rar(?:\.exe)?$/i.test(path.basename(candidate)) && isAbsoluteCommand(candidate) && fs.existsSync(candidate)
-    );
+    let command: string | undefined;
+    for (const candidate of nativeExtractorCandidates(archivePath)) {
+      if (/^rar(?:\.exe)?$/i.test(path.basename(candidate)) && isAbsoluteCommand(candidate) && await fileExistsAsync(candidate)) {
+        command = candidate;
+        break;
+      }
+    }
     if (!command) throw originalError;
     if (await isRarSetUnrecoverable(volumes)) {
       onLog?.("INFO", `RAR-Wiederherstellung übersprungen, unveränderte Dateien waren bereits nicht reparierbar: archive=${path.basename(archivePath)}`);
@@ -3704,7 +3719,7 @@ async function runExternalExtractUnrepaired(
   const checkDamage = (): Promise<Error | undefined> => damageCheck ??= (async () => {
     if (!isRarArchivePath(archivePath)) return;
     onActivity?.("integrity");
-    const volumes = collectArchiveCleanupTargets(archivePath).filter(file => /\.(rar|r\d{2,3})$/i.test(file));
+    const volumes = (await collectArchiveCleanupTargetsAsync(archivePath)).filter(file => /\.(rar|r\d{2,3})$/i.test(file));
     const intactVolumes: string[] = [];
     let damageMessage = "";
     for (const volume of volumes.reverse()) {
@@ -3735,7 +3750,7 @@ async function runExternalExtractUnrepaired(
   try {
     if (backendMode !== "legacy") {
       onActivity?.("checking");
-      const layout = resolveJvmExtractorLayout();
+      const layout = await resolveJvmExtractorLayout();
       if (!layout) {
         jvmFailureReason = NO_JVM_EXTRACTOR_MESSAGE;
         if (backendMode === "jvm") {
@@ -3929,7 +3944,7 @@ async function runExternalExtractUnrepaired(
         : initialLegacyBestPercent;
 
       if (!signal?.aborted && shouldFallbackLegacyRarToJvm(archivePath, configuredBackendMode, backendMode, finalLegacyText, finalLegacyBestPercent)) {
-        const layout = resolveJvmExtractorLayout();
+        const layout = await resolveJvmExtractorLayout();
         if (layout) {
           onActivity?.("checking");
           logger.warn(`Legacy->JVM-Fallback: archive=${archiveName}, bestPercent=${finalLegacyBestPercent}, reason=${cleanErrorText(finalLegacyText)}`);
@@ -4632,6 +4647,8 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     parentArchiveName?: string;
     total: number;
     completed: number;
+    activePercents: Map<string, number>;
+    maxOverallPct: number;
   }
   const extractOneNestedArchive = async (
     nestedArchive: string,
@@ -4665,9 +4682,22 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
         const completedItems = nestedContext?.completed || 0;
         const currentItem = totalItems > 0 ? Math.min(totalItems, completedItems + 1) : undefined;
         const itemPct = Math.max(0, Math.min(99, Math.floor(nestedPercent)));
-        const overallPct = totalItems > 0
-          ? Math.max(1, Math.min(99, Math.floor(((completedItems + (nestedPercent / 100)) / totalItems) * 100)))
-          : itemPct;
+        let leadItemPct = itemPct;
+        let overallPct = itemPct;
+        if (depth === 0 && nestedContext && totalItems > 0) {
+          nestedContext.activePercents.set(nestedKey, itemPct);
+          let activeSum = 0;
+          leadItemPct = itemPct;
+          for (const pct of nestedContext.activePercents.values()) {
+            activeSum += pct;
+            if (pct > leadItemPct) leadItemPct = pct;
+          }
+          const rawOverall = Math.max(1, Math.min(99, Math.floor(((completedItems + (activeSum / 100)) / totalItems) * 100)));
+          nestedContext.maxOverallPct = Math.max(nestedContext.maxOverallPct, rawOverall);
+          overallPct = nestedContext.maxOverallPct;
+        } else if (totalItems > 0) {
+          overallPct = Math.max(1, Math.min(99, Math.floor(((completedItems + (nestedPercent / 100)) / totalItems) * 100)));
+        }
         emitProgress(
           extracted + failed,
           `nested: ${nestedName}`,
@@ -4677,7 +4707,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
           { activity: "extracting" },
           {
             ...(nestedContext?.parentArchiveName ? { parentArchiveName: nestedContext.parentArchiveName } : {}),
-            ...(totalItems > 0 ? { nestedCurrent: currentItem, nestedTotal: totalItems, nestedItemPercent: itemPct } : {})
+            ...(totalItems > 0 ? { nestedCurrent: currentItem, nestedTotal: totalItems, nestedItemPercent: leadItemPct } : {})
           },
           nestedArchive
         );
@@ -4758,6 +4788,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
         await options.onNestedArchiveExtracted(nestedArchive);
       }
       if (depth === 0 && nestedContext) {
+        nestedContext.activePercents.delete(nestedKey);
         nestedContext.completed += 1;
       }
       return true;
@@ -4776,6 +4807,9 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       return false;
     } finally {
       if (nestedPulse) clearInterval(nestedPulse);
+      if (depth === 0 && nestedContext) {
+        nestedContext.activePercents.delete(nestedKey);
+      }
       inFlightNestedKeys.delete(nestedKey);
       activeNestedExtractorCount = Math.max(0, activeNestedExtractorCount - 1);
     }
@@ -4812,13 +4846,15 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
           const nestedContext: NestedProgressContext = {
             parentArchiveName,
             total: nestedCandidates.length,
-            completed: 0
+            completed: 0,
+            activePercents: new Map(),
+            maxOverallPct: 0
           };
           let roundExtracted = 0;
           if (nestedWorkerCount <= 1) {
             for (const nestedArchive of nestedCandidates) {
               if (options.signal?.aborted || noExtractorEncountered) break;
-              if (!fs.existsSync(nestedArchive)) continue;
+              if (!(await fileExistsAsync(nestedArchive))) continue;
               const ok = await extractOneNestedArchive(nestedArchive, 0, nestedContext);
               if (ok) roundExtracted += 1;
             }
@@ -4826,7 +4862,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
             let parallelNestedQueue = nestedCandidates;
             if (passwordCandidates.length > 1 && !learnedPassword && nestedCandidates.length > 1) {
               const firstNested = nestedCandidates[0];
-              if (fs.existsSync(firstNested)) {
+              if (await fileExistsAsync(firstNested)) {
                 const ok = await extractOneNestedArchive(firstNested, 0, nestedContext);
                 if (ok) roundExtracted += 1;
               }
@@ -4841,7 +4877,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
                   const idx = nextIdx;
                   nextIdx += 1;
                   const candidate = parallelNestedQueue[idx];
-                  if (!fs.existsSync(candidate)) continue;
+                  if (!(await fileExistsAsync(candidate))) continue;
                   try {
                     const ok = await extractOneNestedArchive(candidate, 0, nestedContext);
                     if (ok) roundExtracted += 1;

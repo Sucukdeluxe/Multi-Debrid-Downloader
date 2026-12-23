@@ -6,7 +6,9 @@ import type { SupportTraceConfig } from "../shared/types";
 
 type TraceLevel = "INFO" | "WARN" | "ERROR";
 
-const TRACE_LOG_FLUSH_INTERVAL_MS = 200;
+const TRACE_LOG_FLUSH_INTERVAL_MS = 120;
+const TRACE_ROTATE_CHECK_INTERVAL_MS = 60_000;
+const TRACE_BUFFER_LIMIT_CHARS = 1_000_000;
 const TRACE_CONFIG_FILE = "trace_config.json";
 const TRACE_LOG_MAX_FILE_BYTES = Number(process.env.RD_TRACE_LOG_MAX_BYTES || 10 * 1024 * 1024);
 const TRACE_LOG_RETENTION_DAYS = Number(process.env.RD_TRACE_LOG_RETENTION_DAYS || 30);
@@ -25,7 +27,11 @@ let traceLogPath: string | null = null;
 let traceConfigPath: string | null = null;
 let traceConfig: SupportTraceConfig = { ...DEFAULT_TRACE_CONFIG };
 let pendingLines: string[] = [];
+let pendingChars = 0;
 let flushTimer: NodeJS.Timeout | null = null;
+let flushInFlight: Promise<void> | null = null;
+let configWriteChain: Promise<void> = Promise.resolve();
+let lastRotateCheckAt = 0;
 let autoDisableTimer: NodeJS.Timeout | null = null;
 
 function sanitizeFieldValue(value: unknown): string {
@@ -55,19 +61,20 @@ function formatFields(fields?: Record<string, unknown>): string {
   return parts.length > 0 ? ` | ${parts.join(" | ")}` : "";
 }
 
-function flushPending(): void {
+function flushPendingSync(): void {
   if (!traceLogPath || pendingLines.length === 0) {
     return;
   }
   const chunk = pendingLines.join("");
   pendingLines = [];
+  pendingChars = 0;
   try {
     fs.appendFileSync(traceLogPath, chunk, "utf8");
   } catch {
   }
 }
 
-function rotateIfNeeded(filePath: string): void {
+function rotateIfNeededSync(filePath: string): void {
   try {
     const stat = fs.statSync(filePath);
     if (stat.size < TRACE_LOG_MAX_FILE_BYTES) {
@@ -79,6 +86,24 @@ function rotateIfNeeded(filePath: string): void {
     } catch {
     }
     fs.renameSync(filePath, backup);
+  } catch {
+  }
+}
+
+async function rotateIfNeededAsync(filePath: string): Promise<void> {
+  const now = Date.now();
+  if (now - lastRotateCheckAt < TRACE_ROTATE_CHECK_INTERVAL_MS) {
+    return;
+  }
+  lastRotateCheckAt = now;
+  try {
+    const stat = await fs.promises.stat(filePath);
+    if (stat.size < TRACE_LOG_MAX_FILE_BYTES) {
+      return;
+    }
+    const backup = `${filePath}.old`;
+    await fs.promises.rm(backup, { force: true }).catch(() => {});
+    await fs.promises.rename(filePath, backup);
   } catch {
   }
 }
@@ -95,30 +120,78 @@ function cleanupOldBackup(filePath: string): void {
   }
 }
 
+async function flushAsync(): Promise<void> {
+  if (flushInFlight || !traceLogPath || pendingLines.length === 0) {
+    return;
+  }
+  const targetPath = traceLogPath;
+  const linesSnapshot = pendingLines;
+  pendingLines = [];
+  pendingChars = 0;
+  const chunk = linesSnapshot.join("");
+  const run = (async () => {
+    try {
+      await rotateIfNeededAsync(targetPath);
+      try {
+        await fs.promises.appendFile(targetPath, chunk, "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
+          await fs.promises.appendFile(targetPath, chunk, "utf8");
+        }
+      }
+    } catch {
+    }
+  })().finally(() => {
+    if (flushInFlight === run) {
+      flushInFlight = null;
+    }
+    if (pendingLines.length > 0 && traceLogPath) {
+      scheduleFlush();
+    }
+  });
+  flushInFlight = run;
+  await run;
+}
+
 function scheduleFlush(): void {
-  if (flushTimer) {
+  if (flushTimer || flushInFlight) {
     return;
   }
   flushTimer = setTimeout(() => {
     flushTimer = null;
-    flushPending();
+    void flushAsync();
   }, TRACE_LOG_FLUSH_INTERVAL_MS);
+  flushTimer.unref?.();
 }
 
 function appendTraceLine(line: string): void {
   if (!traceLogPath) {
     return;
   }
-  rotateIfNeeded(traceLogPath);
-  if (!fs.existsSync(traceLogPath)) {
-    try {
-      fs.writeFileSync(traceLogPath, "", "utf8");
-    } catch {
-      return;
+  pendingLines.push(line);
+  pendingChars += line.length;
+  while (pendingChars > TRACE_BUFFER_LIMIT_CHARS && pendingLines.length > 1) {
+    const removed = pendingLines.shift();
+    if (!removed) break;
+    pendingChars = Math.max(0, pendingChars - removed.length);
+  }
+  scheduleFlush();
+}
+
+export async function flushTraceLog(): Promise<void> {
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  await configWriteChain;
+  while (flushInFlight || (traceLogPath && pendingLines.length > 0)) {
+    if (flushInFlight) {
+      await flushInFlight;
+    } else {
+      await flushAsync();
     }
   }
-  pendingLines.push(line);
-  scheduleFlush();
 }
 
 function normalizeTraceConfig(raw: unknown): SupportTraceConfig {
@@ -152,7 +225,7 @@ function loadTraceConfig(): SupportTraceConfig {
   }
 }
 
-function persistTraceConfig(): void {
+function persistTraceConfigSync(): void {
   if (!traceConfigPath) {
     return;
   }
@@ -160,6 +233,20 @@ function persistTraceConfig(): void {
     fs.writeFileSync(traceConfigPath, `${JSON.stringify(traceConfig, null, 2)}\n`, "utf8");
   } catch {
   }
+}
+
+function persistTraceConfigAsync(): void {
+  const targetPath = traceConfigPath;
+  if (!targetPath) {
+    return;
+  }
+  const payload = `${JSON.stringify(traceConfig, null, 2)}\n`;
+  configWriteChain = configWriteChain
+    .then(async () => {
+      if (traceConfigPath !== targetPath) return;
+      await fs.promises.writeFile(targetPath, payload, "utf8");
+    })
+    .catch(() => {});
 }
 
 const mainLogListener = (line: string): void => {
@@ -187,7 +274,7 @@ function disableTraceDueToExpiry(): void {
     autoDisableAt: null,
     updatedAt: logTimestamp()
   });
-  persistTraceConfig();
+  persistTraceConfigAsync();
   appendTraceLine(`${logTimestamp()} [INFO] [trace] Support-Trace automatisch deaktiviert | reason=expired\n`);
 }
 
@@ -214,18 +301,19 @@ function scheduleAutoDisable(): void {
 export function initTraceLog(baseDir: string): void {
   traceLogPath = path.join(baseDir, "trace.log");
   traceConfigPath = path.join(baseDir, TRACE_CONFIG_FILE);
+  lastRotateCheckAt = 0;
   try {
     fs.mkdirSync(baseDir, { recursive: true });
     cleanupOldBackup(traceLogPath);
     if (!fs.existsSync(traceLogPath)) {
       fs.writeFileSync(traceLogPath, "", "utf8");
     }
-    rotateIfNeeded(traceLogPath);
+    rotateIfNeededSync(traceLogPath);
     if (!fs.existsSync(traceLogPath)) {
       fs.writeFileSync(traceLogPath, "", "utf8");
     }
     traceConfig = loadTraceConfig();
-    persistTraceConfig();
+    persistTraceConfigSync();
     fs.appendFileSync(traceLogPath, `=== Trace-Log Start: ${logTimestamp()} ===\n`, "utf8");
   } catch {
     traceLogPath = null;
@@ -241,14 +329,14 @@ export function getTraceLogPath(): string | null {
   if (!traceLogPath) {
     return null;
   }
-  return fs.existsSync(traceLogPath) ? traceLogPath : null;
+  return traceLogPath;
 }
 
 export function getTraceConfigPath(): string | null {
   if (!traceConfigPath) {
     return null;
   }
-  return fs.existsSync(traceConfigPath) ? traceConfigPath : null;
+  return traceConfigPath;
 }
 
 export function getTraceConfig(): SupportTraceConfig {
@@ -261,7 +349,7 @@ export function updateTraceConfig(patch: Partial<SupportTraceConfig>): SupportTr
     ...patch,
     updatedAt: logTimestamp()
   });
-  persistTraceConfig();
+  persistTraceConfigAsync();
   scheduleAutoDisable();
   appendTraceLine(`${logTimestamp()} [INFO] [trace] Konfiguration aktualisiert${formatFields(traceConfig as unknown as Record<string, unknown>)}\n`);
   return getTraceConfig();
@@ -301,12 +389,16 @@ export function shutdownTraceLog(): void {
     clearTimeout(flushTimer);
     flushTimer = null;
   }
-  flushPending();
+  flushPendingSync();
+  persistTraceConfigSync();
   try {
     fs.appendFileSync(traceLogPath, `=== Trace-Log Ende: ${logTimestamp()} ===\n`, "utf8");
   } catch {
   }
   traceLogPath = null;
   traceConfigPath = null;
+  lastRotateCheckAt = 0;
+  pendingLines = [];
+  pendingChars = 0;
   traceConfig = { ...DEFAULT_TRACE_CONFIG };
 }

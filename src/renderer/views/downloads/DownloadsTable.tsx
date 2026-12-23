@@ -34,7 +34,7 @@ type HosterLabel = ReturnType<typeof formatHosterLabel>;
 
 function HosterLabelContent({ label }: { label: HosterLabel }): ReactElement {
   const [iconFailed, setIconFailed] = useState(false);
-  if (label.iconSrc && !iconFailed) return <img alt="" className="downloads-hoster-icon" data-hoster={label.title.toLowerCase()} onError={() => setIconFailed(true)} src={label.iconSrc} />;
+  if (label.iconSrc && !iconFailed) return <img alt="" className="downloads-hoster-icon" data-hoster={label.title.toLowerCase()} decoding="sync" loading="eager" onError={() => setIconFailed(true)} src={label.iconSrc} />;
   return <span>{label.compact}</span>;
 }
 
@@ -50,8 +50,14 @@ export function downloadGridTemplate(gridTemplate: string): string {
   return `${DOWNLOAD_SELECTION_COLUMN_WIDTH} ${gridTemplate} ${DOWNLOAD_ACTION_COLUMN_WIDTH}`;
 }
 
+const gridTemplateOrderCache = new WeakMap<readonly string[], string>();
+
 export function downloadGridTemplateForOrder(columnOrder: readonly string[]): string {
-  return downloadGridTemplate(columnOrder.map((column) => downloadColumnDefinitions[column]?.width ?? "100px").join(" "));
+  const cached = gridTemplateOrderCache.get(columnOrder);
+  if (cached !== undefined) return cached;
+  const computed = downloadGridTemplate(columnOrder.map((column) => downloadColumnDefinitions[column]?.width ?? "100px").join(" "));
+  gridTemplateOrderCache.set(columnOrder, computed);
+  return computed;
 }
 
 function isPackageRowDisclosureExcluded(target: EventTarget | null): boolean {
@@ -383,7 +389,7 @@ export function getPackageProgress(
       extracted += 1;
     } else if (fullStatus.startsWith("Entpacken")) {
       extracting = true;
-      const match = fullStatus.match(/^Entpacken\s+(\d+)%/);
+      const match = fullStatus.match(/^Entpacken(?:\s*-\s*|\s+)(\d+)%/);
       if (match) extractingProgress += Number(match[1]) / 100;
     }
     if (item.status === "downloading" || (item.status === "queued" && (item.progressPercent || 0) > 0)) {

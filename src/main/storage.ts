@@ -2790,6 +2790,17 @@ export function loadHistoryForRetention(paths: StoragePaths, retentionMode: Hist
   return retentionMode === "never" ? [] : loadHistory(paths, limits);
 }
 
+export async function loadHistoryForRetentionAsync(
+  paths: StoragePaths,
+  retentionMode: HistoryRetentionMode,
+  limits?: HistoryLimits
+): Promise<HistoryEntry[]> {
+  if (retentionMode === "never") {
+    return [];
+  }
+  return loadHistoryAsync(paths, limits, syncHistorySaveGeneration);
+}
+
 export function addHistoryEntryForRetention(paths: StoragePaths, retentionMode: HistoryRetentionMode, entry: HistoryEntry, limits?: HistoryLimits): HistoryEntry[] {
   if (retentionMode === "never") {
     return [];

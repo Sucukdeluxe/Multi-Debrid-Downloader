@@ -204,8 +204,11 @@ export class CollectorStore {
       const backupCurrent = await this.writeFile(`${this.filePath}.bak`, payload, isCurrent);
       if (!backupCurrent) return;
       const primaryCurrent = await this.writeFile(this.filePath, payload, isCurrent);
-      if (!primaryCurrent) this.writeSync();
-      else this.retryAttempt = 0;
+      if (!primaryCurrent) {
+        this.scheduleWrite(0);
+      } else {
+        this.retryAttempt = 0;
+      }
     }).catch((error) => {
       if (revision === this.revision) {
         this.retryAttempt += 1;
@@ -216,9 +219,7 @@ export class CollectorStore {
     }).finally(() => {
       if (this.activeWrite === write) this.activeWrite = null;
       if (revision !== this.revision && !this.timer) {
-        try {
-          this.writeSync();
-        } catch {}
+        this.scheduleWrite(0);
       }
     });
     this.activeWrite = write;

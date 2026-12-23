@@ -940,7 +940,7 @@ function registerIpcHandlers(): void {
     validateStringArray(itemIds ?? [], "itemIds");
     return controller.resetItems(itemIds ?? []);
   });
-  handleTrusted(IPC_CHANNELS.GET_HISTORY, () => controller.getHistory());
+  handleTrusted(IPC_CHANNELS.GET_HISTORY, () => controller.getHistoryAsync());
   handleTrusted(IPC_CHANNELS.CLEAR_HISTORY, () => controller.clearHistory());
   handleTrusted(IPC_CHANNELS.REMOVE_HISTORY_ENTRY, (_event: IpcMainInvokeEvent, entryId: string) => {
     validateString(entryId, "entryId");
@@ -1116,6 +1116,7 @@ function registerIpcHandlers(): void {
   handleTrusted(IPC_CHANNELS.OPEN_TRACE_LOG, async () => {
     const logPath = controller.getTraceLogPath();
     if (logPath) {
+      await controller.flushLogs(logPath);
       await shell.openPath(logPath);
     }
   });

@@ -212,15 +212,32 @@ export function mergeSnapshotWireState(master: UiSnapshot, wireState: UiSnapshot
   if (wireState.payloadKind !== "delta") {
     return preserveMasterSettings ? { ...wireState, ...settingsOverride } : wireState;
   }
-  const items: Record<string, DownloadItem> = { ...master.session.items, ...wireState.session.items };
-  for (const id of wireState.removedItemIds ?? []) delete items[id];
-  const packages: Record<string, PackageEntry> = { ...master.session.packages, ...wireState.session.packages };
-  for (const id of wireState.removedPackageIds ?? []) delete packages[id];
+  const hasChangedItems = Object.keys(wireState.session.items).length > 0;
+  const removedItemIds = wireState.removedItemIds ?? [];
+  const items = !hasChangedItems && removedItemIds.length === 0
+    ? master.session.items
+    : (() => {
+      const next: Record<string, DownloadItem> = { ...master.session.items, ...wireState.session.items };
+      for (const id of removedItemIds) delete next[id];
+      return next;
+    })();
+  const hasChangedPackages = Object.keys(wireState.session.packages).length > 0;
+  const removedPackageIds = wireState.removedPackageIds ?? [];
+  const packages = !hasChangedPackages && removedPackageIds.length === 0
+    ? master.session.packages
+    : (() => {
+      const next: Record<string, PackageEntry> = { ...master.session.packages, ...wireState.session.packages };
+      for (const id of removedPackageIds) delete next[id];
+      return next;
+    })();
+  const samePackageOrder = wireState.session.packageOrder.length === master.session.packageOrder.length
+    && wireState.session.packageOrder.every((id, index) => id === master.session.packageOrder[index]);
   return {
     ...wireState,
     ...settingsOverride,
     session: {
       ...wireState.session,
+      packageOrder: samePackageOrder ? master.session.packageOrder : wireState.session.packageOrder,
       items,
       packages
     }
@@ -2591,6 +2608,7 @@ export function App(): ReactElement {
     let unsubUpdateInstallProgress: (() => void) | null = null;
     let snapshotRequestGeneration = 0;
     let authoritativeSnapshotApplied = false;
+    let lastCheckedSettingsVersion: number | undefined;
     const snapshotCoordinator = createSnapshotBootstrapCoordinator();
     snapshotCoordinatorRef.current = snapshotCoordinator;
     const applyStreamSnapshot = (rawMerged: UiSnapshot): void => {
@@ -2609,9 +2627,11 @@ export function App(): ReactElement {
         const next = latestStateRef.current;
         const packageOrder = packageOrderStateRef.current.accept(next.session.packageOrder);
         setSnapshot(packageOrder === next.session.packageOrder ? next : { ...next, session: { ...next.session, packageOrder } });
-        if (!settingsDirtyRef.current && (activeTabRef.current === "settings" || haveEditableSettingsChanged(settingsDraftRef.current, next.settings))) {
+        const settingsVersionChanged = next.settingsVersion === undefined || next.settingsVersion !== lastCheckedSettingsVersion;
+        if (!settingsDirtyRef.current && (activeTabRef.current === "settings" || (settingsVersionChanged && haveEditableSettingsChanged(settingsDraftRef.current, next.settings)))) {
           setSettingsDraft((current) => createSettingsDraft(next.settings, current));
         }
+        lastCheckedSettingsVersion = next.settingsVersion;
         latestStateRef.current = null;
       }, flushDelay);
     };
@@ -2623,6 +2643,7 @@ export function App(): ReactElement {
         return;
       }
       authoritativeSnapshotApplied = true;
+      lastCheckedSettingsVersion = rawState.settingsVersion;
       const state = pendingDeleteCountsRef.current.size > 0
         ? removeSelectionFromSnapshot(rawState, pendingDeleteCountsRef.current.keys()).snapshot
         : rawState;
