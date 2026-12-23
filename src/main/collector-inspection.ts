@@ -272,7 +272,7 @@ export async function enrichCollectorPackages(
     if (result.fileSizeBytes !== null && result.fileSizeBytes >= 0) link.fileSizeBytes = result.fileSizeBytes;
     progress.queue(url);
   });
-  const ddownloadPromise = runWithConcurrency(ddownloadLinks, 4, async (url) => {
+  const ddownloadPromise = runWithConcurrency(ddownloadLinks, 8, async (url) => {
     const result = await checkDdownload(url).catch(() => null);
     const link = linksByUrl.get(url);
     if (!link || !result) return;
