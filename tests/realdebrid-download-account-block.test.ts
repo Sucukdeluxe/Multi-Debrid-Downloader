@@ -9,7 +9,8 @@ import {
   isRealDebridDownloadAccountPaused,
   refusesRealDebridDownload,
   noteRealDebridDownloadRejection,
-  noteRealDebridDownloadSuccess
+  noteRealDebridDownloadSuccess,
+  noteRealDebridDownloadWithoutData
 } from "../src/main/realdebrid-download-rejections";
 import { createStoragePaths, emptySession } from "../src/main/storage";
 import { serializeRealDebridApiAccounts } from "../src/shared/real-debrid-accounts";
@@ -125,6 +126,22 @@ describe("Real-Debrid account whose downloads are rejected", () => {
     expect((await service.unrestrictLink(link(1))).sourceAccountId).not.toBe("rda_one");
     expect((await service.unrestrictLink(link(1))).sourceAccountId).not.toBe("rda_one");
     expect(refusesRealDebridDownload("rda_one", link(1), now + 5 * minute)).toBe(false);
+  });
+
+  it("remembers every account that already failed for a file", async () => {
+    serveLinks();
+    const service = new DebridService(settings());
+    const now = Date.now();
+    noteRealDebridDownloadWithoutData("rda_one", link(1), now);
+    noteRealDebridDownloadWithoutData("rda_two", link(1), now);
+    expect(refusesRealDebridDownload("rda_one", link(1), now)).toBe(true);
+    expect(refusesRealDebridDownload("rda_two", link(1), now)).toBe(true);
+    expect(refusesRealDebridDownload("rda_one", link(1), now + 15 * minute)).toBe(true);
+    expect(refusesRealDebridDownload("rda_one", link(1), now + 20 * minute)).toBe(false);
+    expect(isRealDebridDownloadAccountPaused("rda_one", now)).toBe(false);
+    expect((await service.unrestrictLink(link(1))).sourceAccountId).toBe("rda_three");
+    noteRealDebridDownloadSuccess("rda_three", link(1), now);
+    expect(refusesRealDebridDownload("rda_one", link(1), now)).toBe(false);
   });
 
   it("skips the paused account in priority order as well", async () => {
@@ -259,6 +276,34 @@ describe("Real-Debrid account whose downloads are rejected", () => {
     active.abortReason = "stop";
     active.abortController.abort("stop");
     await running;
+  });
+
+  it("fetches the link from another account when the download server never sends any data", async () => {
+    const { internal, items, start } = fixture();
+    const payload = Buffer.alloc(65536, 47);
+    const accounts: string[] = [];
+    internal.debridService.unrestrictLink = vi.fn(async (url: string) => {
+      const accountId = ids.map((id) => `rda_${id}`).find((id) => !refusesRealDebridDownload(id, url)) || "rda_one";
+      accounts.push(accountId);
+      return { fileName: path.basename(url), directUrl: `https://download.example.test/${accountId}/${path.basename(url)}`, fileSize: payload.length, retriesUsed: 0, provider: "realdebrid", providerLabel: "Real-Debrid", sourceAccountId: accountId, sourceAccountLabel: accountId };
+    });
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => String(url).includes("rda_three")
+      ? new Response(payload, { headers: { "Content-Length": String(payload.length), "Accept-Ranges": "bytes" } })
+      : new Promise<Response>((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("aborted:stall")), { once: true }))));
+    const item = items[0];
+    for (let round = 0; round < 2; round += 1) {
+      const calls = vi.mocked(globalThis.fetch).mock.calls.length;
+      const running = start(item);
+      await vi.waitFor(() => expect(vi.mocked(globalThis.fetch).mock.calls.length).toBeGreaterThan(calls));
+      const active = internal.activeTasks.get(item.id);
+      active.abortReason = "stall";
+      active.abortController.abort("stall");
+      await running;
+      expect(item.status).toBe("queued");
+    }
+    await start(item);
+    expect(item.status).toBe("completed");
+    expect(accounts).toEqual(["rda_one", "rda_two", "rda_three"]);
   });
 
   it("keeps the link while no other account can take over", async () => {

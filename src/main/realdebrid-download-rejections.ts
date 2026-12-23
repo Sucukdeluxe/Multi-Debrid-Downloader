@@ -2,6 +2,7 @@ const REJECTION_WINDOW_MS = 60_000;
 const REJECTIONS_BEFORE_PAUSE = 3;
 const LINK_REJECTIONS_BEFORE_SWITCH = 2;
 const LINK_AVOID_MS = 5 * 60_000;
+const LINK_WITHOUT_DATA_AVOID_MS = 20 * 60_000;
 const PAUSE_STEPS_MS = [2, 4, 8, 10].map((minutes) => minutes * 60_000);
 
 interface AccountRejections {
@@ -12,7 +13,7 @@ interface AccountRejections {
 }
 
 const rejectionsByAccount = new Map<string, AccountRejections>();
-const rejectionsByLink = new Map<string, { accountId: string; count: number; at: number }>();
+const rejectionsByLink = new Map<string, Map<string, { count: number; until: number }>>();
 
 export function isRealDebridDownloadAccountPaused(accountId: string, now = Date.now()): boolean {
   return (rejectionsByAccount.get(accountId)?.pausedUntil || 0) > now;
@@ -20,21 +21,30 @@ export function isRealDebridDownloadAccountPaused(accountId: string, now = Date.
 
 export function refusesRealDebridDownload(accountId: string, link: string, now = Date.now()): boolean {
   if (isRealDebridDownloadAccountPaused(accountId, now)) return true;
-  const rejected = rejectionsByLink.get(link);
-  return Boolean(rejected && rejected.accountId === accountId && rejected.count >= LINK_REJECTIONS_BEFORE_SWITCH && now - rejected.at < LINK_AVOID_MS);
+  const rejected = rejectionsByLink.get(link)?.get(accountId);
+  return Boolean(rejected && rejected.count >= LINK_REJECTIONS_BEFORE_SWITCH && rejected.until > now);
 }
 
-function noteLinkRejection(accountId: string, link: string, now: number): void {
-  for (const [key, entry] of rejectionsByLink) {
-    if (now - entry.at >= LINK_AVOID_MS) rejectionsByLink.delete(key);
+function noteLinkRejection(accountId: string, link: string, now: number, count: number, avoidMs: number): void {
+  for (const [key, accounts] of rejectionsByLink) {
+    for (const [id, entry] of accounts) {
+      if (entry.until <= now) accounts.delete(id);
+    }
+    if (accounts.size === 0) rejectionsByLink.delete(key);
   }
-  const previous = rejectionsByLink.get(link);
-  rejectionsByLink.set(link, { accountId, count: previous?.accountId === accountId ? previous.count + 1 : 1, at: now });
+  const accounts = rejectionsByLink.get(link) || new Map<string, { count: number; until: number }>();
+  rejectionsByLink.set(link, accounts);
+  const previous = accounts.get(accountId);
+  accounts.set(accountId, { count: (previous?.count || 0) + count, until: Math.max(previous?.until || 0, now + avoidMs) });
+}
+
+export function noteRealDebridDownloadWithoutData(accountId: string, link: string, now = Date.now()): void {
+  if (accountId) noteLinkRejection(accountId, link, now, LINK_REJECTIONS_BEFORE_SWITCH, LINK_WITHOUT_DATA_AVOID_MS);
 }
 
 export function noteRealDebridDownloadRejection(accountId: string, link: string, startedAt: number, now = Date.now()): number {
   if (!accountId) return 0;
-  noteLinkRejection(accountId, link, now);
+  noteLinkRejection(accountId, link, now, 1, LINK_AVOID_MS);
   const state = rejectionsByAccount.get(accountId) || { recent: [], lastAt: 0, pausedUntil: 0, pauses: 0 };
   rejectionsByAccount.set(accountId, state);
   state.lastAt = Math.max(state.lastAt, now);

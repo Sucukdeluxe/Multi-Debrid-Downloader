@@ -51,7 +51,7 @@ import {
 import { REQUEST_RETRIES, SAMPLE_VIDEO_EXTENSIONS, SPEED_WINDOW_SECONDS, WRITE_BUFFER_SIZE, WRITE_FLUSH_TIMEOUT_MS, ALLOCATION_UNIT_SIZE, STREAM_HIGH_WATER_MARK, DISK_BUSY_THRESHOLD_MS, DISK_BUSY_STATUS_THRESHOLD_MS } from "./constants";
 import { parseCollectorInput } from "./link-parser";
 import { chooseFocusedPackageCandidate, choosePackageCandidate, type PackageFocusCandidate } from "./package-spread";
-import { noteRealDebridDownloadRejection, noteRealDebridDownloadSuccess, refusesRealDebridDownload } from "./realdebrid-download-rejections";
+import { noteRealDebridDownloadRejection, noteRealDebridDownloadSuccess, noteRealDebridDownloadWithoutData, refusesRealDebridDownload } from "./realdebrid-download-rejections";
 import { RealDebridDownloadBackoffError, RealDebridRepresentationChangedError, getRealDebridDownloadRetryDelay, shouldRelinkAfterRepresentationChange } from "./download-server-backoff";
 import { getProcessingBudget } from "./processing-budget";
 
@@ -2393,11 +2393,15 @@ export class DownloadManager extends EventEmitter {
     return count;
   }
 
+  private hasOtherRealDebridAccount(item: DownloadItem, accountId: string, now = nowMs()): boolean {
+    return getAvailableRealDebridAccounts(this.settings, now).some((account) => account.id !== accountId && !refusesRealDebridDownload(account.id, item.url, now));
+  }
+
   private shouldReplaceRealDebridLink(item: DownloadItem, accountId: string | undefined, now = nowMs()): boolean {
     return Boolean(accountId)
       && refusesRealDebridDownload(accountId!, item.url, now)
       && !isRealDebridSustainedFairUse()
-      && getAvailableRealDebridAccounts(this.settings, now).some((account) => account.id !== accountId && !refusesRealDebridDownload(account.id, item.url, now));
+      && this.hasOtherRealDebridAccount(item, accountId!, now);
   }
 
   private switchSlowDownloadsFromPausedAccounts(now: number): void {
@@ -14035,6 +14039,10 @@ export class DownloadManager extends EventEmitter {
           });
           const isSlowThroughput = stallErrorText.includes("slow_throughput");
           const wasValidating = item.status === "validating";
+          if (!wasValidating && item.downloadedBytes <= 0 && item.provider === "realdebrid") {
+            noteRealDebridDownloadWithoutData(item.providerAccountId || "", item.url);
+            if (this.hasOtherRealDebridAccount(item, item.providerAccountId || "")) this.cachedDirectLinkByItem.delete(item.id);
+          }
           active.stallRetries += 1;
           logger.warn(`Stall erkannt: item=${item.fileName || item.id}, phase=${wasValidating ? "validating" : "downloading"}, retry=${active.stallRetries}/${retryDisplayLimit}, bytes=${item.downloadedBytes}, error=${stallErrorText || "none"}, provider=${item.provider || "?"}`);
           const totalFailures = (active.stallRetries || 0) + (active.unrestrictRetries || 0) + (active.genericErrorRetries || 0);
