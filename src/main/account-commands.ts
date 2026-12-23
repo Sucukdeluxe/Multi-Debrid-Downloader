@@ -13,6 +13,7 @@ import {
   type MegaDebridAccountMode
 } from "../shared/mega-debrid-accounts";
 import { getRealDebridAccounts, isRealDebridWebAccountId, parseRealDebridApiAccounts, serializeRealDebridApiAccounts } from "../shared/real-debrid-accounts";
+import { parseDdownloadCookieInput } from "./ddownload-web";
 import type { AccountCommand, AccountCredentialCheckInput, AccountSecretRequest, AppSettings, DebridProvider, RendererAccountKind } from "../shared/types";
 
 export interface AppliedAccountCommand {
@@ -131,9 +132,11 @@ export function validateAccountCredentialCheckInput(value: unknown): AccountCred
     && raw.kind !== "megadebrid-api"
     && raw.kind !== "megadebrid-web"
     && raw.kind !== "debridlink-api"
-    && raw.kind !== "deepbrid-api") invalid();
+    && raw.kind !== "deepbrid-api"
+    && raw.kind !== "ddownload-login") invalid();
   const accountId = optionalString(raw.accountId, 256);
   if (raw.kind === "deepbrid-api" && accountId !== undefined && accountId !== "svc-deepbrid") invalid();
+  if (raw.kind === "ddownload-login" && accountId !== undefined && accountId !== "svc-ddownload") invalid();
   return {
     kind: raw.kind,
     accountId,
@@ -550,6 +553,22 @@ function singleConfigured(settings: AppSettings, kind: RendererAccountKind): boo
   return false;
 }
 
+function normalizeDdownloadCredentials(identity: string | undefined, secret: string | undefined): { login: string; password: string } {
+  const parsedCookie = parseDdownloadCookieInput(secret || "");
+  if (parsedCookie) {
+    const cookieLogin = parsedCookie.match(/(?:^|;\s*)login=([^;\s]+)/i)?.[1]?.trim() || "";
+    const resolvedIdentity = (identity || "").trim() || cookieLogin || "Browser-Login";
+    return {
+      login: validateIdentity(resolvedIdentity),
+      password: validateSecret(parsedCookie)
+    };
+  }
+  return {
+    login: validateIdentity(identity || ""),
+    password: validateSecret(secret || "")
+  };
+}
+
 function setSingle(settings: AppSettings, kind: RendererAccountKind, identity: string | undefined, secret: string | undefined): AppSettings {
   if (kind === "realdebrid-api") return { ...settings, token: validateSecret(secret || ""), realDebridUseWebLogin: false };
   if (kind === "realdebrid-web") return { ...settings, token: "", realDebridUseWebLogin: true };
@@ -558,7 +577,10 @@ function setSingle(settings: AppSettings, kind: RendererAccountKind, identity: s
   if (kind === "alldebrid-api") return { ...settings, allDebridToken: validateSecret(secret || ""), allDebridUseWebLogin: false };
   if (kind === "alldebrid-web") return { ...settings, allDebridToken: "", allDebridUseWebLogin: true };
   if (kind === "deepbrid-api") return { ...settings, deepbridApiKey: validateSecret(secret || "") };
-  if (kind === "ddownload-login") return { ...settings, ddownloadLogin: validateIdentity(identity || ""), ddownloadPassword: validateSecret(secret || "") };
+  if (kind === "ddownload-login") {
+    const normalized = normalizeDdownloadCredentials(identity, secret);
+    return { ...settings, ddownloadLogin: normalized.login, ddownloadPassword: normalized.password };
+  }
   if (kind === "onefichier-api") return { ...settings, oneFichierApiKey: validateSecret(secret || "") };
   if (kind === "linksnappy-login") return { ...settings, linkSnappyLogin: validateIdentity(identity || ""), linkSnappyPassword: validateSecret(secret || "") };
   invalid();

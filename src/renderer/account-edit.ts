@@ -78,7 +78,8 @@ export function validateAccountEdit(state: AccountEditState, accounts: readonly 
   }
   if (state.target.type === "single" && (state.target.kind === "ddownload-login" || state.target.kind === "linksnappy-login")) {
     if (!state.login.trim()) return "Der Login wird benötigt.";
-    if (/[\r\n]/.test(state.password)) return "Das Passwort darf keinen Zeilenumbruch enthalten.";
+    const isJsonCookie = state.target.kind === "ddownload-login" && /^[\[{]/.test(state.password.trim());
+    if (!isJsonCookie && /[\r\n]/.test(state.password)) return "Das Passwort darf keinen Zeilenumbruch enthalten.";
   }
   return null;
 }

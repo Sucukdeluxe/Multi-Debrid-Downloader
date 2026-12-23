@@ -157,6 +157,7 @@ export interface ElectronApi {
   rotateRemoteDiagnosticsToken: () => Promise<RemoteDiagnosticsInfo>;
   openRealDebridLogin: (request?: RealDebridLoginRequest) => Promise<void>;
   openAllDebridLogin: () => Promise<void>;
+  openDdownloadLogin: () => Promise<void>;
   importBestDebridCookies: () => Promise<number>;
   getAllDebridHostInfo: () => Promise<AllDebridHostInfo>;
   getDebridLinkHostLimits: () => Promise<DebridLinkHostLimitInfo[]>;

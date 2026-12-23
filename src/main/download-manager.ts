@@ -559,6 +559,7 @@ type DownloadManagerOptions = {
   allDebridWebUnrestrict?: AllDebridWebUnrestrictor;
   realDebridWebUnrestrict?: RealDebridWebUnrestrictor;
   bestDebridWebUnrestrict?: BestDebridWebUnrestrictor;
+  ddownloadWebCookieProvider?: () => Promise<string>;
   invalidateMegaSession?: () => void;
   onHistoryEntry?: HistoryEntryCallback;
   enqueueNotification?: (event: NotificationEvent) => Promise<void>;
@@ -2328,7 +2329,7 @@ export class DownloadManager extends EventEmitter {
 
   private backgroundAvailabilityAbortController: AbortController | null = null;
 
-  private backgroundAvailabilityItemIds = new Set<string>();
+  private backgroundAvailabilityItemIds = new Map<string, DownloadItem["onlineStatus"]>();
 
   private readonly backgroundAvailabilityChecksEnabled: boolean;
 
@@ -2518,6 +2519,7 @@ export class DownloadManager extends EventEmitter {
       allDebridWebUnrestrict: options.allDebridWebUnrestrict,
       realDebridWebUnrestrict: options.realDebridWebUnrestrict,
       bestDebridWebUnrestrict: options.bestDebridWebUnrestrict,
+      ddownloadWebCookieProvider: options.ddownloadWebCookieProvider,
       realDebridActiveDownloads: (accountId) => this.countRealDebridDownloads(accountId)
     });
     this.invalidateMegaSessionFn = options.invalidateMegaSession;
@@ -2943,6 +2945,11 @@ export class DownloadManager extends EventEmitter {
 
     if (!opts?.settingsOnlyImport) {
       this.resolveExistingQueuedOpaqueFilenames();
+      if (previous.proxyDownloadEnabled !== next.proxyDownloadEnabled || previous.proxyListPath !== next.proxyListPath) {
+        this.checkExistingRapidgatorLinks();
+        this.checkExistingDdownloadLinks();
+        this.checkExistingOneFichierLinks();
+      }
       this.drainPostProcessWaiters();
       void this.cleanupExistingExtractedArchives().catch((err) => logger.warn(`cleanupExistingExtractedArchives Fehler (setSettings): ${compactErrorText(err)}`));
       if (!opts?.suppressRetroactiveCleanup && next.completedCleanupPolicy !== "never") {
@@ -5155,9 +5162,9 @@ export class DownloadManager extends EventEmitter {
       clearTimeout(this.backgroundAvailabilityTimer);
       this.backgroundAvailabilityTimer = null;
     }
-    for (const itemId of this.backgroundAvailabilityItemIds) {
+    for (const [itemId, previousOnlineStatus] of this.backgroundAvailabilityItemIds) {
       const item = this.session.items[itemId];
-      if (item?.onlineStatus === "checking") item.onlineStatus = "online";
+      if (item?.onlineStatus === "checking") item.onlineStatus = previousOnlineStatus;
     }
     this.backgroundAvailabilityItemIds.clear();
     this.backgroundAvailabilityAbortController?.abort("shutdown");
@@ -5188,13 +5195,18 @@ export class DownloadManager extends EventEmitter {
       if (!pkg || pkg.cancelled || !pkg.enabled) continue;
       for (const itemId of pkg.itemIds) {
         const item = this.session.items[itemId];
-        if (!item || item.onlineStatus !== "online" || !this.isBackgroundAvailabilityPending(item)) continue;
+        if (!item || (item.onlineStatus !== "online" && item.onlineStatus !== undefined) || !this.isBackgroundAvailabilityPending(item)) continue;
         if (Number(item.onlineCheckedAt || 0) > staleBefore) continue;
         candidates.push(item);
       }
     }
     return candidates
-      .sort((left, right) => Number(left.onlineCheckedAt || 0) - Number(right.onlineCheckedAt || 0))
+      .sort((left, right) => {
+        const leftUnchecked = left.onlineStatus === undefined ? 0 : 1;
+        const rightUnchecked = right.onlineStatus === undefined ? 0 : 1;
+        if (leftUnchecked !== rightUnchecked) return leftUnchecked - rightUnchecked;
+        return Number(left.onlineCheckedAt || 0) - Number(right.onlineCheckedAt || 0);
+      })
       .slice(0, BACKGROUND_AVAILABILITY_BATCH_SIZE);
   }
 
@@ -5219,17 +5231,20 @@ export class DownloadManager extends EventEmitter {
 
   private applyBackgroundAvailabilityResult(
     itemId: string,
-    result: BackgroundAvailabilityResult | null
+    result: BackgroundAvailabilityResult | null,
+    previousOnlineStatus: DownloadItem["onlineStatus"]
   ): void {
     const item = this.session.items[itemId];
     if (!item) return;
     if (!this.isBackgroundAvailabilityPending(item)) {
-      if (item.onlineStatus === "checking") item.onlineStatus = "online";
+      if (item.onlineStatus === "checking") item.onlineStatus = previousOnlineStatus;
       return;
     }
     if (!result) {
-      item.onlineCheckedAt = nowMs();
-      if (item.onlineStatus === "checking") item.onlineStatus = "online";
+      item.onlineCheckedAt = previousOnlineStatus === undefined
+        ? nowMs() - BACKGROUND_AVAILABILITY_STALE_MS + 60_000
+        : nowMs();
+      if (item.onlineStatus === "checking") item.onlineStatus = previousOnlineStatus;
       return;
     }
     if (result.value.online) {
@@ -5258,9 +5273,11 @@ export class DownloadManager extends EventEmitter {
     const controller = new AbortController();
     this.backgroundAvailabilityAbortController = controller;
     const pendingByUrl = new Map<string, Promise<BackgroundAvailabilityResult | null>>();
+    const previousOnlineStatusById = new Map<string, DownloadItem["onlineStatus"]>();
     for (const item of candidates) {
+      previousOnlineStatusById.set(item.id, item.onlineStatus);
+      this.backgroundAvailabilityItemIds.set(item.id, item.onlineStatus);
       item.onlineStatus = "checking";
-      this.backgroundAvailabilityItemIds.add(item.id);
     }
     this.emitState();
 
@@ -5285,7 +5302,7 @@ export class DownloadManager extends EventEmitter {
           }
         }
         if (!this.metadataChecksActive || controller.signal.aborted) return;
-        this.applyBackgroundAvailabilityResult(candidate.id, result);
+        this.applyBackgroundAvailabilityResult(candidate.id, result, previousOnlineStatusById.get(candidate.id));
         this.persistSoon();
         this.emitState();
       });
@@ -5295,7 +5312,7 @@ export class DownloadManager extends EventEmitter {
       }
       for (const candidate of candidates) {
         const item = this.session.items[candidate.id];
-        if (item?.onlineStatus === "checking") item.onlineStatus = "online";
+        if (item?.onlineStatus === "checking") item.onlineStatus = previousOnlineStatusById.get(candidate.id);
         this.backgroundAvailabilityItemIds.delete(candidate.id);
       }
       this.persistSoon();
@@ -5347,13 +5364,27 @@ export class DownloadManager extends EventEmitter {
       }
       if (isDdownloadLink(item.url)) {
         const result = await checkDdownloadOnline(item.url, checkSignal);
-        if (result) item.onlineCheckedAt = checkedAt;
-        return result && !result.online ? "hoster" : null;
+        if (result) {
+          if (result.online) {
+            this.applyDdownloadCheckResult(item, result);
+            return null;
+          }
+          item.onlineCheckedAt = checkedAt;
+          return "hoster";
+        }
+        return null;
       }
       const results = await checkOneFichierLinks([item.url], checkSignal);
       const result = results.get(item.url);
-      if (result) item.onlineCheckedAt = checkedAt;
-      return result && !result.online ? "hoster" : null;
+      if (result) {
+        if (result.online) {
+          this.applyOneFichierCheckResult(item, result);
+          return null;
+        }
+        item.onlineCheckedAt = checkedAt;
+        return "hoster";
+      }
+      return null;
     } catch (error) {
       if (signal.aborted) {
         throw error;
@@ -5446,7 +5477,7 @@ export class DownloadManager extends EventEmitter {
     for (const itemId of itemIds) {
       const item = this.session.items[itemId];
       if (!item || !isDdownloadLink(item.url)) continue;
-      if (item.status !== "queued" && item.status !== "reconnect_wait" && item.status !== "completed") continue;
+      if (item.status !== "queued" && item.status !== "reconnect_wait" && item.status !== "completed" && item.status !== "failed") continue;
       item.onlineStatus = "checking";
       itemsToCheck.push({ itemId, url: item.url });
     }
@@ -5486,7 +5517,7 @@ export class DownloadManager extends EventEmitter {
     if (!result.online) {
       item.onlineStatus = "offline";
       item.updatedAt = nowMs();
-      if (item.status === "queued" || item.status === "reconnect_wait") {
+      if (item.status === "queued" || item.status === "reconnect_wait" || item.status === "failed") {
         item.status = "failed";
         item.fullStatus = "Offline";
         item.lastError = "Datei nicht gefunden auf DDownload";
@@ -12232,10 +12263,24 @@ export class DownloadManager extends EventEmitter {
     }
   }
 
+  public onDdownloadSessionUpdated(): void {
+    this.debridService.clearDdownloadSessionCache();
+    for (const key of [...this.providerFailures.keys()]) {
+      if (key === "ddownload" || key.startsWith("ddownload:")) {
+        this.providerFailures.delete(key);
+      }
+    }
+    for (const [itemId, cached] of [...this.cachedDirectLinkByItem.entries()]) {
+      if (isDdownloadLink(cached.url)) {
+        this.cachedDirectLinkByItem.delete(itemId);
+      }
+    }
+  }
+
   private checkExistingDdownloadLinks(): void {
     const uncheckedIds: string[] = [];
     for (const item of Object.values(this.session.items)) {
-      if (item.status !== "queued" && item.status !== "reconnect_wait" && item.status !== "completed") continue;
+      if (item.status !== "queued" && item.status !== "reconnect_wait" && item.status !== "completed" && item.status !== "failed") continue;
       if (!isDdownloadLink(item.url) || item.onlineStatus === "offline") continue;
       const unresolvedFileName = looksLikeOpaqueFilename(item.fileName)
         || (!filenameFromDdownloadUrlPath(item.url) && item.fileName === filenameFromUrl(item.url));
@@ -12273,6 +12318,12 @@ export class DownloadManager extends EventEmitter {
 
   private findFallbackProviderNotInCooldown(item: DownloadItem): DebridProvider | null {
     const hosterKey = extractHosterKey(item.url);
+    if (isOneFichierLink(item.url) && this.isProviderConfigured("onefichier") && this.getProviderCooldownRemaining("onefichier") === 0) {
+      return "onefichier";
+    }
+    if (isDdownloadLink(item.url) && this.isProviderConfigured("ddownload") && this.getProviderCooldownRemaining("ddownload") === 0) {
+      return "ddownload";
+    }
     for (const provider of this.getProviderOrder()) {
       if (!this.isProviderConfigured(provider)) continue;
       const key = hosterKey && provider === "alldebrid" ? `${provider}:${hosterKey}` : provider;
@@ -12294,6 +12345,13 @@ export class DownloadManager extends EventEmitter {
     const routedProvider = hosterKey ? routing[hosterKey] : undefined;
     if (routedProvider && this.isProviderConfigured(routedProvider)) {
       return routedProvider;
+    }
+
+    if (isOneFichierLink(item.url) && this.isProviderConfigured("onefichier")) {
+      return "onefichier";
+    }
+    if (isDdownloadLink(item.url) && this.isProviderConfigured("ddownload")) {
+      return "ddownload";
     }
 
     const seen = new Set<DebridProvider>();
@@ -12993,6 +13051,12 @@ export class DownloadManager extends EventEmitter {
         if (routed && isProviderUsableNow(routed)) {
           expectedProvider = routed;
         }
+      }
+      if (!expectedProvider && isOneFichierLink(item.url) && isProviderUsableNow("onefichier")) {
+        expectedProvider = "onefichier";
+      }
+      if (!expectedProvider && isDdownloadLink(item.url) && isProviderUsableNow("ddownload")) {
+        expectedProvider = "ddownload";
       }
       if (!expectedProvider) {
         expectedProvider = defaultOrderedProvider;

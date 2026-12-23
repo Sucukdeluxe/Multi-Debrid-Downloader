@@ -8,6 +8,7 @@ import { isDebridLinkApiKeyDailyLimitReached, isMegaDebridAccountDisabled, isMeg
 import { isMegaDebridResolveFailure, germanMegaDebridResolveReason } from "../shared/mega-debrid-errors";
 import { APP_VERSION, REQUEST_RETRIES } from "./constants";
 import { DEEPBRID_ACCOUNT_ID, DeepbridClient } from "./deepbrid";
+import { parseDdownloadCookieInput } from "./ddownload-web";
 import { pruneAccountRuntimeSession, recordAccountRuntimeAttempt, recordAccountRuntimeFailure, recordAccountRuntimeSuccess, resetAccountRuntimeSessionForProvider } from "./account-runtime";
 import { logger } from "./logger";
 import { pruneRealDebridDownloadRejections, refusesRealDebridDownload, resetRealDebridDownloadRejections } from "./realdebrid-download-rejections";
@@ -623,6 +624,7 @@ interface DebridServiceOptions {
   allDebridWebUnrestrict?: AllDebridWebUnrestrictor;
   realDebridWebUnrestrict?: RealDebridWebUnrestrictor;
   bestDebridWebUnrestrict?: BestDebridWebUnrestrictor;
+  ddownloadWebCookieProvider?: () => Promise<string>;
   realDebridActiveDownloads?: (accountId: string) => number;
 }
 
@@ -4332,13 +4334,12 @@ export async function checkDdownloadOnline(link: string, signal?: AbortSignal): 
         attempt -= 1;
         continue;
       }
-      if (response.status === 404) {
+      if (response.status === 404 || response.status === 410) {
         try { await response.body?.cancel(); } catch { }
         return { online: false, fileName: "", fileSizeBytes: null };
       }
       if (!response.ok) {
         try { await response.body?.cancel(); } catch { }
-        if (response.status === 429) return null;
         if (shouldRetryStatus(response.status) && attempt <= REQUEST_RETRIES) {
           await sleepWithSignal(retryDelayForResponse(response, attempt), signal);
           continue;
@@ -4376,11 +4377,32 @@ export async function checkDdownloadOnline(link: string, signal?: AbortSignal): 
 class DdownloadClient {
   private login: string;
   private password: string;
+  private cookieProvider?: () => Promise<string>;
   private cookies: string = "";
 
-  public constructor(login: string, password: string) {
+  public constructor(login: string, password: string, cookieProvider?: () => Promise<string>) {
     this.login = login;
     this.password = password;
+    this.cookieProvider = cookieProvider;
+  }
+
+  private async ensureCookies(signal?: AbortSignal): Promise<void> {
+    if (this.cookies) {
+      return;
+    }
+    const explicitCookie = parseDdownloadCookieInput(this.password);
+    if (explicitCookie) {
+      this.cookies = explicitCookie;
+      return;
+    }
+    if (this.cookieProvider) {
+      const sessionCookie = String(await this.cookieProvider()).trim();
+      if (sessionCookie) {
+        this.cookies = sessionCookie;
+        return;
+      }
+    }
+    await this.webLogin(signal);
   }
 
   private async webLogin(signal?: AbortSignal): Promise<void> {
@@ -4389,14 +4411,22 @@ class DdownloadClient {
       redirect: "manual",
       signal: withTimeoutSignal(signal, API_TIMEOUT_MS)
     });
+    if (loginPageRes.status === 403) {
+      try { await loginPageRes.body?.cancel(); } catch { }
+      throw new Error("DDownload: Zugriff über Proxy blockiert (HTTP 403) - Proxy-Download deaktivieren");
+    }
     const loginPageHtml = await loginPageRes.text();
-    const tokenMatch = loginPageHtml.match(/name="token" value="([^"]+)"/);
+    if (/cf-turnstile|challenges\.cloudflare\.com/i.test(loginPageHtml)) {
+      throw new Error("DDownload: Browser-Login erforderlich (Cloudflare-Prüfung) - bitte in den Accounts über 'Login' anmelden oder xfss-Cookie eingeben");
+    }
+    const tokenMatch = loginPageHtml.match(/name=["']token["'][^>]*value=["']([^"']+)["']/i);
+    const randMatch = loginPageHtml.match(/name=["']rand["'][^>]*value=["']([^"']+)["']/i);
     const pageCookies = (loginPageRes.headers.getSetCookie?.() || []).map((c: string) => c.split(";")[0]).join("; ");
 
     const body = new URLSearchParams({
       op: "login",
       token: tokenMatch?.[1] || "",
-      rand: "",
+      rand: randMatch?.[1] || "",
       redirect: "",
       login: this.login,
       password: this.password
@@ -4413,7 +4443,7 @@ class DdownloadClient {
       signal: withTimeoutSignal(signal, API_TIMEOUT_MS)
     });
 
-    try { await loginRes.text(); } catch {  }
+    try { await loginRes.text(); } catch { }
 
     const setCookies = loginRes.headers.getSetCookie?.() || [];
     const xfss = setCookies.find((c: string) => c.startsWith("xfss="));
@@ -4436,9 +4466,7 @@ class DdownloadClient {
       try {
         if (signal?.aborted) throw new Error("aborted:debrid");
 
-        if (!this.cookies) {
-          await this.webLogin(signal);
-        }
+        await this.ensureCookies(signal);
 
         const filePageRes = await fetch(`${DDOWNLOAD_WEB_BASE}/${fileCode}`, {
           headers: {
@@ -4449,29 +4477,42 @@ class DdownloadClient {
           signal: withTimeoutSignal(signal, API_TIMEOUT_MS)
         });
 
+        if (filePageRes.status === 403) {
+          try { await filePageRes.body?.cancel(); } catch { }
+          throw new Error("DDownload: Zugriff über Proxy blockiert (HTTP 403) - Proxy-Download deaktivieren");
+        }
+
         if (filePageRes.status >= 300 && filePageRes.status < 400) {
           const directUrl = filePageRes.headers.get("location") || "";
-          try { await filePageRes.text(); } catch {  }
-          if (directUrl) {
+          try { await filePageRes.text(); } catch { }
+          if (/\/login(?:\.html)?(?:\?|$)/i.test(directUrl)) {
+            this.cookies = "";
+            throw new Error("DDownload: Sitzung abgelaufen - bitte in den Accounts über 'Login' neu anmelden");
+          }
+          if (directUrl && /^https?:\/\//i.test(directUrl)) {
             return {
-              fileName: filenameFromUrl(directUrl) || filenameFromUrl(link),
+              fileName: filenameFromUrl(directUrl) || filenameFromDdownloadUrlPath(link) || filenameFromUrl(link),
               directUrl,
               fileSize: null,
               retriesUsed: attempt - 1,
-              skipTlsVerify: true
+              skipTlsVerify: true,
+              bypassProxySegments: true
             };
           }
         }
 
         const html = await filePageRes.text();
 
-        if (/File Not Found|file was removed|file was banned/i.test(html)) {
+        if (DDOWNLOAD_FILE_NOT_FOUND_RE.test(html) && !extractDdownloadFilenameFromHtml(html)) {
           throw new Error("DDownload: Datei nicht gefunden");
         }
 
-        const idVal = html.match(/name="id" value="([^"]+)"/)?.[1] || fileCode;
-        const randVal = html.match(/name="rand" value="([^"]+)"/)?.[1] || "";
+        const idVal = html.match(/name=["']id["'][^>]*value=["']([^"']+)["']/i)?.[1] || fileCode;
+        const randVal = html.match(/name=["']rand["'][^>]*value=["']([^"']+)["']/i)?.[1] || "";
         const fileName = extractDdownloadFilenameFromHtml(html) || filenameFromDdownloadUrlPath(link) || filenameFromUrl(link);
+        const sizeMatch = html.match(/class=["'][^"']*dk-dl-size[^"']*["'][^>]*>([^<]+)</i)
+          || html.match(/(?:File\s*size|Dateigröße)\s*[:\-]?\s*<[^>]*>([^<]+)</i);
+        const fileSize = parseDdownloadFileSize(sizeMatch?.[1]);
 
         const dlBody = new URLSearchParams({
           op: "download2",
@@ -4495,35 +4536,53 @@ class DdownloadClient {
           signal: withTimeoutSignal(signal, API_TIMEOUT_MS)
         });
 
+        if (dlRes.status === 403) {
+          try { await dlRes.body?.cancel(); } catch { }
+          throw new Error("DDownload: Zugriff über Proxy blockiert (HTTP 403) - Proxy-Download deaktivieren");
+        }
+
         if (dlRes.status >= 300 && dlRes.status < 400) {
           const directUrl = dlRes.headers.get("location") || "";
-          try { await dlRes.text(); } catch {  }
-          if (directUrl) {
+          try { await dlRes.text(); } catch { }
+          if (/\/login(?:\.html)?(?:\?|$)/i.test(directUrl)) {
+            this.cookies = "";
+            throw new Error("DDownload: Sitzung abgelaufen - bitte in den Accounts über 'Login' neu anmelden");
+          }
+          if (directUrl && /^https?:\/\//i.test(directUrl)) {
             return {
               fileName: fileName || filenameFromUrl(directUrl),
               directUrl,
-              fileSize: null,
+              fileSize,
               retriesUsed: attempt - 1,
-              skipTlsVerify: true
+              skipTlsVerify: true,
+              bypassProxySegments: true
             };
           }
         }
 
         const dlHtml = await dlRes.text();
-        const directMatch = dlHtml.match(/https?:\/\/[a-z0-9]+\.(?:dstorage\.org|ddownload\.com|ddl\.to|ucdn\.to)[^\s"'<>]+/i);
-        if (directMatch) {
+        const directMatch = dlHtml.match(/https?:\/\/[a-z0-9.-]+\.(?:dstorage\.org|ddlstorage\.com|ddownload\.com|ddl\.to|ucdn\.to)\/d\/[^\s"'<>]+/i)
+          || dlHtml.match(/https?:\/\/[a-z0-9-]+\.(?:dstorage\.org|ddlstorage\.com|ucdn\.to)\/[^\s"'<>]+/i)
+          || dlHtml.match(/<a[^>]+(?:class=["'][^"']*(?:btn-download|direct[-_]?link|downloadbtn)[^"']*["']|id=["'](?:downloadbtn|direct_link)["'])[^>]+href=["'](https?:\/\/[^"']+)["']/i);
+        const resolvedUrl = directMatch?.[1] || directMatch?.[0] || "";
+        if (resolvedUrl && !/ddownload\.com\/(?:login|register|pricing|premium|faq)/i.test(resolvedUrl)) {
           return {
             fileName,
-            directUrl: directMatch[0],
-            fileSize: null,
+            directUrl: resolvedUrl,
+            fileSize,
             retriesUsed: attempt - 1,
-            skipTlsVerify: true
+            skipTlsVerify: true,
+            bypassProxySegments: true
           };
         }
 
-        const errMatch = dlHtml.match(/class="err"[^>]*>([^<]+)</i);
+        const errMatch = dlHtml.match(/class=["'][^"']*\berr\b[^"']*["'][^>]*>([^<]+)</i);
         if (errMatch) {
           throw new Error(`DDownload: ${errMatch[1].trim()}`);
+        }
+        if (/cf-turnstile|challenges\.cloudflare\.com/i.test(dlHtml)) {
+          this.cookies = "";
+          throw new Error("DDownload: Kein Premium-Direktdownload (Sitzung ungültig oder Free-Account)");
         }
 
         throw new Error("DDownload: Kein Download-Link erhalten");
@@ -4532,7 +4591,7 @@ class DdownloadClient {
         if (signal?.aborted || (/aborted/i.test(lastError) && !/timeout/i.test(lastError))) {
           break;
         }
-        if (/login|session|cookie/i.test(lastError)) {
+        if (/login|session|cookie|sitzung|kein download-link/i.test(lastError)) {
           this.cookies = "";
         }
         if (attempt >= REQUEST_RETRIES || !isRetryableErrorText(lastError)) {
@@ -4626,12 +4685,17 @@ export class DebridService {
     return this.cachedLinkSnappyClient;
   }
 
+  public clearDdownloadSessionCache(): void {
+    this.cachedDdownloadClient = null;
+    this.cachedDdownloadKey = "";
+  }
+
   private getDdownloadClient(login: string, password: string): DdownloadClient {
     const key = `${login}\0${password}`;
     if (this.cachedDdownloadClient && this.cachedDdownloadKey === key) {
       return this.cachedDdownloadClient;
     }
-    this.cachedDdownloadClient = new DdownloadClient(login, password);
+    this.cachedDdownloadClient = new DdownloadClient(login, password, this.options.ddownloadWebCookieProvider);
     this.cachedDdownloadKey = key;
     return this.cachedDdownloadClient;
   }
@@ -4798,11 +4862,18 @@ export class DebridService {
   public async unrestrictLink(link: string, signal?: AbortSignal, settingsSnapshot?: AppSettings, preferredLeadProvider?: DebridProvider | null): Promise<ProviderUnrestrictedLink> {
     const settings = settingsSnapshot ? cloneSettings(settingsSnapshot) : cloneSettings(this.settings);
 
+    const triedDirectProviders = new Set<DebridProvider>();
+    const directAttempts: string[] = [];
+    const directUnavailable: string[] = [];
+    let directConfiguredFound = false;
+
     const routing = settings.hosterRouting || {};
     const hosterKey = extractHosterFromUrl(link);
     if (hosterKey && routing[hosterKey]) {
       const routedProvider = routing[hosterKey];
       if (this.isProviderSelectableFor(settings, routedProvider)) {
+        triedDirectProviders.add(routedProvider);
+        directConfiguredFound = true;
         logger.info(`Hoster-Zuordnung: ${hosterKey} → ${PROVIDER_LABELS[routedProvider]}`);
         try {
           const result = await this.unrestrictViaProvider(settings, routedProvider, link, signal);
@@ -4830,48 +4901,73 @@ export class DebridService {
             throw new Error(`Hoster-Zuordnung fehlgeschlagen (${hosterKey} → ${PROVIDER_LABELS[routedProvider]}): ${errorText}`);
           }
           logger.warn(`Hoster-Zuordnung ${hosterKey} → ${PROVIDER_LABELS[routedProvider]} fehlgeschlagen, Fallback auf Provider-Kette: ${errorText}`);
+          directAttempts.push(`${PROVIDER_LABELS[routedProvider]}: ${errorText}`);
         }
       } else if (this.isProviderConfiguredFor(settings, routedProvider) && this.isProviderDailyLimited(settings, routedProvider)) {
-        logSkippedProvider(`routing:${hosterKey}:${routedProvider}`, `Hoster-Zuordnung ${hosterKey} → ${PROVIDER_LABELS[routedProvider]} übersprungen (${this.formatProviderLimitMessage(settings, routedProvider)})`);
+        triedDirectProviders.add(routedProvider);
+        directConfiguredFound = true;
+        const limitMessage = this.formatProviderLimitMessage(settings, routedProvider);
+        logSkippedProvider(`routing:${hosterKey}:${routedProvider}`, `Hoster-Zuordnung ${hosterKey} → ${PROVIDER_LABELS[routedProvider]} übersprungen (${limitMessage})`);
+        directUnavailable.push(limitMessage);
       } else {
         logger.warn(`Hoster-Zuordnung ${hosterKey} → ${PROVIDER_LABELS[routedProvider]} übersprungen (Provider nicht konfiguriert/deaktiviert)`);
       }
     }
 
-    if (ONEFICHIER_URL_RE.test(link) && this.isProviderSelectableFor(settings, "onefichier")) {
-      try {
-        const result = await this.unrestrictViaProvider(settings, "onefichier", link, signal);
-        return {
-          ...result,
-          provider: "onefichier",
-          providerLabel: PROVIDER_LABELS["onefichier"] + (result.sourceLabel ? ` (${result.sourceLabel})` : "")
-        };
-      } catch (error) {
-        const errorText = compactErrorText(error);
-        if (signal?.aborted || (/aborted/i.test(errorText) && !/timeout/i.test(errorText))) {
-          throw error;
-        }
-        if (!settings.autoProviderFallback) {
-          throw error;
+    if (ONEFICHIER_URL_RE.test(link) && !triedDirectProviders.has("onefichier") && this.isProviderConfiguredFor(settings, "onefichier")) {
+      triedDirectProviders.add("onefichier");
+      directConfiguredFound = true;
+      if (this.isProviderDailyLimited(settings, "onefichier")) {
+        const limitMessage = this.formatProviderLimitMessage(settings, "onefichier");
+        logSkippedProvider("direct:onefichier", `Direkt-Hoster 1Fichier übersprungen (${limitMessage})`);
+        directUnavailable.push(limitMessage);
+      } else {
+        try {
+          const result = await this.unrestrictViaProvider(settings, "onefichier", link, signal);
+          return {
+            ...result,
+            provider: "onefichier",
+            providerLabel: PROVIDER_LABELS["onefichier"] + (result.sourceLabel ? ` (${result.sourceLabel})` : "")
+          };
+        } catch (error) {
+          const errorText = compactErrorText(error);
+          if (signal?.aborted || (/aborted/i.test(errorText) && !/timeout/i.test(errorText))) {
+            throw error;
+          }
+          if (!settings.autoProviderFallback) {
+            throw error;
+          }
+          logger.warn(`Direkt-Hoster 1Fichier fehlgeschlagen (${errorText}), prüfe weitere Provider`);
+          directAttempts.push(`${PROVIDER_LABELS["onefichier"]}: ${errorText}`);
         }
       }
     }
 
-    if (DDOWNLOAD_URL_RE.test(link) && this.isProviderSelectableFor(settings, "ddownload")) {
-      try {
-        const result = await this.unrestrictViaProvider(settings, "ddownload", link, signal);
-        return {
-          ...result,
-          provider: "ddownload",
-          providerLabel: PROVIDER_LABELS["ddownload"] + (result.sourceLabel ? ` (${result.sourceLabel})` : "")
-        };
-      } catch (error) {
-        const errorText = compactErrorText(error);
-        if (signal?.aborted || (/aborted/i.test(errorText) && !/timeout/i.test(errorText))) {
-          throw error;
-        }
-        if (!settings.autoProviderFallback) {
-          throw error;
+    if (DDOWNLOAD_URL_RE.test(link) && !triedDirectProviders.has("ddownload") && this.isProviderConfiguredFor(settings, "ddownload")) {
+      triedDirectProviders.add("ddownload");
+      directConfiguredFound = true;
+      if (this.isProviderDailyLimited(settings, "ddownload")) {
+        const limitMessage = this.formatProviderLimitMessage(settings, "ddownload");
+        logSkippedProvider("direct:ddownload", `Direkt-Hoster DDownload übersprungen (${limitMessage})`);
+        directUnavailable.push(limitMessage);
+      } else {
+        try {
+          const result = await this.unrestrictViaProvider(settings, "ddownload", link, signal);
+          return {
+            ...result,
+            provider: "ddownload",
+            providerLabel: PROVIDER_LABELS["ddownload"] + (result.sourceLabel ? ` (${result.sourceLabel})` : "")
+          };
+        } catch (error) {
+          const errorText = compactErrorText(error);
+          if (signal?.aborted || (/aborted/i.test(errorText) && !/timeout/i.test(errorText))) {
+            throw error;
+          }
+          if (!settings.autoProviderFallback) {
+            throw error;
+          }
+          logger.warn(`Direkt-Hoster DDownload fehlgeschlagen (${errorText}), prüfe weitere Provider`);
+          directAttempts.push(`${PROVIDER_LABELS["ddownload"]}: ${errorText}`);
         }
       }
     }
@@ -4884,6 +4980,9 @@ export class DebridService {
     const primary = order[0];
     if (!settings.autoProviderFallback) {
       if (!this.isProviderConfiguredFor(settings, primary)) {
+        if (directUnavailable.length > 0) {
+          throw new Error(directUnavailable[0]);
+        }
         throw new Error(`${PROVIDER_LABELS[primary]} nicht konfiguriert`);
       }
       const selectedProvider = this.isProviderDailyLimited(settings, primary)
@@ -4920,11 +5019,14 @@ export class DebridService {
       }
     }
 
-    let configuredFound = false;
-    const attempts: string[] = [];
-    const unavailableProviders: string[] = [];
+    let configuredFound = directConfiguredFound;
+    const attempts: string[] = [...directAttempts];
+    const unavailableProviders: string[] = [...directUnavailable];
 
     for (const provider of order) {
+      if (triedDirectProviders.has(provider)) {
+        continue;
+      }
       if (!this.isProviderConfiguredFor(settings, provider)) {
         continue;
       }

@@ -1206,6 +1206,10 @@ function registerIpcHandlers(): void {
     await controller.openAllDebridLoginWindow();
   });
 
+  handleTrusted(IPC_CHANNELS.OPEN_DDOWNLOAD_LOGIN, async () => {
+    await controller.openDdownloadLoginWindow();
+  });
+
   handleTrusted(IPC_CHANNELS.IMPORT_BESTDEBRID_COOKIES, async () => {
     const options = {
       properties: ["openFile"] as Array<"openFile">,

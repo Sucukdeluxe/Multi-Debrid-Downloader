@@ -210,14 +210,26 @@ export class McpService {
     const tools = createMcpTools({ ...this.options, files, windowsMaintenance: this.windowsMaintenance, updates: this.updates, installerUploads: this.installerUploads, getScopes: () => this.scopes(), getSecrets: () => this.redactions(), getInstallationId: () => credentials.installationId });
     this.toolsCount = tools.length;
     this.endpoint = new McpEndpoint({ name: "multi-debrid-downloader", version: c.getVersion(), tools, getScopes: () => this.scopes(), getSecrets: () => this.redactions(), confirm: this.options.confirm, audit: event => this.audit(event) });
-    this.agent = new RelayAgent(credentials, this.endpoint, (state, count) => {
-      if (this.closed || !this.config.enabled) return;
+    let settleReady!: () => void;
+    const ready = new Promise<void>(resolve => { settleReady = resolve; });
+    const agent = new RelayAgent(credentials, this.endpoint, (state, count) => {
+      if (this.closed || !this.config.enabled || this.agent !== agent) return;
       this.connection = getNetworkProxyState().status === "blocked" ? "blocked" : state;
       this.activeRequests = count;
       if (state === "online") { this.lastContactAt = Date.now(); this.error = null; }
       else this.error = state === "blocked" ? "MCP-Zugang abgewiesen. Schlüssel erneuern oder deaktivieren." : "Vermittlungsdienst nicht erreichbar. Proxy und Netzwerk prüfen.";
+      settleReady();
     });
-    this.agent.start();
+    this.agent = agent;
+    agent.start();
+    await new Promise<void>(resolve => {
+      const done = () => { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); };
+      const timer = setTimeout(done, 500);
+      timer.unref?.();
+      if (signal.aborted) { done(); return; }
+      signal.addEventListener("abort", done, { once: true });
+      void ready.then(done);
+    });
   }
   private async connect(revision: number): Promise<void> {
     if (revision !== this.revision || !this.config.enabled) return;

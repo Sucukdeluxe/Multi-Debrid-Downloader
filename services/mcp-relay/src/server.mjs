@@ -176,21 +176,36 @@ export async function createRelay(options) {
         return json(res, 200, { revoked: true });
       }
       if (agent[2] === 'poll' && req.method === 'GET') {
-        if (s.poll) throw fault(409, 'poll_already_active');
+        if (s.poll) {
+          const previous = s.poll;
+          s.poll = null;
+          clearTimeout(previous.timer);
+          json(previous.res, 409, { error: 'poll_superseded' });
+        }
+        if (res.destroyed || res.writableEnded) return;
         s.lastSeen = Date.now();
+        const immediate = req.headers['x-mcp-poll-wait'] === '0';
         const poll = { res, timer: null };
-        poll.timer = setTimeout(() => {
-          if (s.poll === poll) {
-            s.poll = null;
-            json(res, 200, { commands: [], cancellations: [], closedSessions: [] });
-          }
-        }, pollMs);
         s.poll = poll;
         res.on('close', () => {
           if (s.poll === poll) s.poll = null;
           clearTimeout(poll.timer);
         });
-        return deliver(s);
+        deliver(s);
+        if (s.poll === poll) {
+          if (immediate) {
+            s.poll = null;
+            json(res, 200, { commands: [], cancellations: [], closedSessions: [] });
+          } else {
+            poll.timer = setTimeout(() => {
+              if (s.poll === poll) {
+                s.poll = null;
+                json(res, 200, { commands: [], cancellations: [], closedSessions: [] });
+              }
+            }, pollMs);
+          }
+        }
+        return;
       }
       if (agent[2] === 'results' && req.method === 'POST') {
         const input = await readJson(req, 8_388_608);

@@ -3,6 +3,7 @@ import { getMegaDebridAccountsForMode, getMegaDebridDisabledAccountIdsForMode, p
 import { parseDebridLinkApiKeys, type DebridLinkApiKeyEntry } from "../shared/debrid-link-keys";
 import { getRealDebridAccounts, type RealDebridAccountEntry } from "../shared/real-debrid-accounts";
 import { DEEPBRID_ACCOUNT_ID, DeepbridApiError, DeepbridClient } from "./deepbrid";
+import { DDOWNLOAD_ACCOUNT_ID, DDOWNLOAD_BASE_URL, DDOWNLOAD_LOGIN_URL, parseDdownloadCookieInput, probeDdownloadCookieHeader } from "./ddownload-web";
 import { logger } from "./logger";
 import { compactErrorText } from "./utils";
 import { fetchAccountCheck, isAccountTransportFailure } from "./account-check-request";
@@ -26,6 +27,7 @@ export interface RealDebridSessionProbeResult {
 
 export type RealDebridSessionProbe = (signal?: AbortSignal) => Promise<RealDebridSessionProbeResult>;
 export type RealDebridSessionProbeResolver = (accountId: string, signal?: AbortSignal) => Promise<RealDebridSessionProbeResult>;
+export type DdownloadSessionProbe = (signal?: AbortSignal) => Promise<DebridAccountStatus | null>;
 
 export function retainConfiguredRealDebridStatuses(settings: AppSettings, statuses: readonly DebridAccountStatus[]): DebridAccountStatus[] {
   const accountIds = new Set(getRealDebridAccounts(settings).map((account) => account.id));
@@ -332,11 +334,120 @@ export async function checkDebridLinkKey(
   }
 }
 
+export async function checkDdownloadAccount(
+  login: string,
+  password: string,
+  signal?: AbortSignal,
+  now = Date.now(),
+  probeWebSession?: DdownloadSessionProbe
+): Promise<DebridAccountStatus> {
+  const trimmedLogin = String(login || "").trim();
+  const base: DebridAccountStatus = {
+    accountId: DDOWNLOAD_ACCOUNT_ID,
+    provider: "ddownload",
+    label: "DDownload",
+    maskedLogin: trimmedLogin || "Browser-Login",
+    valid: false,
+    isPremium: false,
+    premiumUntilMs: null,
+    message: "",
+    checkedAt: now
+  };
+  const explicitCookie = parseDdownloadCookieInput(password);
+  if (explicitCookie) {
+    return probeDdownloadCookieHeader(explicitCookie, trimmedLogin, signal, now);
+  }
+  if (probeWebSession) {
+    try {
+      const sessionStatus = await probeWebSession(signal);
+      if (sessionStatus) {
+        return { ...sessionStatus, maskedLogin: trimmedLogin || sessionStatus.maskedLogin };
+      }
+    } catch (error) {
+      const errText = compactErrorText(error);
+      return {
+        ...base,
+        checkFailure: signal?.aborted ? "aborted" : "transport",
+        message: signal?.aborted ? "Prüfung abgebrochen" : `Prüfung fehlgeschlagen: ${errText}`
+      };
+    }
+  }
+  if (!trimmedLogin || !password) {
+    return { ...base, message: "Kein DDownload-Login hinterlegt" };
+  }
+  try {
+    const loginPage = await fetchAccountCheck(DDOWNLOAD_LOGIN_URL, {
+      headers: { "User-Agent": CHECK_USER_AGENT }
+    }, signal);
+    if (loginPage.response.status === 403) {
+      return {
+        ...base,
+        checkFailure: "service",
+        message: "DDownload blockiert diesen Proxy/IP (HTTP 403) - Proxy-Download deaktivieren oder kompatiblen Proxy nutzen"
+      };
+    }
+    if (!loginPage.response.ok) {
+      return {
+        ...base,
+        checkFailure: loginPage.response.status === 407 ? "transport" : "service",
+        message: `DDownload-Prüfung fehlgeschlagen (HTTP ${loginPage.response.status})`
+      };
+    }
+    if (/cf-turnstile|challenges\.cloudflare\.com/i.test(loginPage.text)) {
+      return {
+        ...base,
+        message: "Browser-Login erforderlich (Cloudflare-Prüfung) - über 'Login' anmelden oder xfss-Cookie eingeben"
+      };
+    }
+    const tokenVal = loginPage.text.match(/name=["']token["'][^>]*value=["']([^"']+)["']/i)?.[1] || "";
+    const randVal = loginPage.text.match(/name=["']rand["'][^>]*value=["']([^"']+)["']/i)?.[1] || "";
+    const pageCookies = (loginPage.response.headers.getSetCookie?.() || []).map((c: string) => c.split(";")[0]).join("; ");
+    const body = new URLSearchParams({
+      op: "login",
+      token: tokenVal,
+      rand: randVal,
+      redirect: "",
+      login: trimmedLogin,
+      password
+    });
+    const loginAttempt = await fetchAccountCheck(`${DDOWNLOAD_BASE_URL}/`, {
+      method: "POST",
+      headers: {
+        "User-Agent": CHECK_USER_AGENT,
+        "Content-Type": "application/x-www-form-urlencoded",
+        ...(pageCookies ? { Cookie: pageCookies } : {})
+      },
+      body: body.toString(),
+      redirect: "manual"
+    }, signal);
+    const setCookies = loginAttempt.response.headers.getSetCookie?.() || [];
+    const xfss = setCookies.find((c: string) => c.startsWith("xfss="));
+    const loginCookie = setCookies.find((c: string) => c.startsWith("login="));
+    if (!xfss) {
+      const errMatch = loginAttempt.text.match(/class=["'][^"']*err[^"']*["'][^>]*>([^<]+)</i)?.[1]?.trim();
+      return {
+        ...base,
+        message: errMatch ? `DDownload-Login fehlgeschlagen: ${errMatch}` : "DDownload-Login fehlgeschlagen (kein Session-Cookie)"
+      };
+    }
+    const cookieHeader = [loginCookie, xfss].filter((c): c is string => Boolean(c)).map((c) => c.split(";")[0]).join("; ");
+    return probeDdownloadCookieHeader(cookieHeader, trimmedLogin, signal, now);
+  } catch (error) {
+    const errText = compactErrorText(error);
+    return {
+      ...base,
+      checkFailure: signal?.aborted ? "aborted" : "transport",
+      message: signal?.aborted ? "Prüfung abgebrochen" : `Prüfung fehlgeschlagen: ${errText}`
+    };
+  }
+}
+
 export async function checkAllDebridAccounts(
   settings: AppSettings,
   signal?: AbortSignal,
   probeRealDebridWebSession?: RealDebridSessionProbeResolver,
-  scope: AccountCheckScope = "all"
+  scope: AccountCheckScope = "all",
+  probeDdownloadWebSession?: DdownloadSessionProbe
 ): Promise<DebridAccountStatus[]> {
   const now = Date.now();
   const providerEnabled = (provider: DebridProvider): boolean => !(settings.disabledProviders || []).includes(provider);
@@ -378,6 +489,9 @@ export async function checkAllDebridAccounts(
     : providerEnabled("realdebrid") ? allRealDebridAccounts.filter((account) => account.enabled) : [];
   const deepbridApiKey = String(settings.deepbridApiKey || "").trim();
   const checkDeepbrid = Boolean(deepbridApiKey) && (scope === "all" || providerEnabled("deepbrid"));
+  const ddownloadLogin = String(settings.ddownloadLogin || "").trim();
+  const ddownloadPassword = String(settings.ddownloadPassword || "");
+  const checkDdownload = Boolean(ddownloadLogin && ddownloadPassword) && (scope === "all" || providerEnabled("ddownload"));
 
   const taskFns: Array<() => Promise<DebridAccountStatus>> = [
     ...realDebridAccounts.map((account) => () => checkRealDebridAccount(
@@ -390,7 +504,8 @@ export async function checkAllDebridAccounts(
     )),
     ...megaAccounts.map((account) => () => checkMegaDebridAccount(account, signal, now)),
     ...debridLinkKeys.map((key) => () => checkDebridLinkKey(key, signal, now)),
-    ...(checkDeepbrid ? [() => checkDeepbridAccount(deepbridApiKey, signal, now)] : [])
+    ...(checkDeepbrid ? [() => checkDeepbridAccount(deepbridApiKey, signal, now)] : []),
+    ...(checkDdownload ? [() => checkDdownloadAccount(ddownloadLogin, ddownloadPassword, signal, now, probeDdownloadWebSession)] : [])
   ];
 
   const results = await runWithConcurrency(taskFns, CHECK_CONCURRENCY);
