@@ -80,6 +80,9 @@ interface PendingSession {
   resolveStream?: (result: { written: number; finalDeltaBytes: number }) => void;
   rejectStream?: (err: Error & { isHtmlBody?: boolean; code?: string; written?: number; finalDeltaBytes?: number }) => void;
   onProgress?: (progress: WorkerStreamProgress) => void;
+  cancelling: boolean;
+  cancelReason?: string;
+  cancelFallbackTimer?: ReturnType<typeof setTimeout>;
   closed: boolean;
 }
 
@@ -147,7 +150,22 @@ function handleWorkerMessage(msg: WorkerMessage): void {
 
   if (msg.type === "done") {
     const resolve = session.resolveStream;
+    const reject = session.rejectStream;
+    const wasCancelling = session.cancelling;
+    const cancelReason = session.cancelReason || "aborted";
     finishSession(msg.id);
+    if (wasCancelling) {
+      const err = Object.assign(
+        new Error(cancelReason.startsWith("aborted:") ? cancelReason : `aborted:${cancelReason}`),
+        {
+          code: "ABORT_ERR",
+          written: Number(msg.written || 0),
+          finalDeltaBytes: Number(msg.finalDeltaBytes || 0)
+        }
+      );
+      reject?.(err);
+      return;
+    }
     resolve?.({
       written: Number(msg.written || 0),
       finalDeltaBytes: Number(msg.finalDeltaBytes || 0)
@@ -155,15 +173,45 @@ function handleWorkerMessage(msg: WorkerMessage): void {
     return;
   }
 
+  if (msg.type === "cancelled") {
+    const rejectConnect = session.rejectConnect;
+    const rejectStream = session.rejectStream;
+    const reason = session.cancelReason || "aborted";
+    finishSession(msg.id);
+    const err = Object.assign(
+      new Error(reason.startsWith("aborted:") ? reason : `aborted:${reason}`),
+      {
+        code: "ABORT_ERR",
+        written: Number(msg.written || 0),
+        finalDeltaBytes: Number(msg.finalDeltaBytes || 0)
+      }
+    );
+    rejectConnect?.(err);
+    rejectStream?.(err);
+    return;
+  }
+
   if (msg.type === "error") {
     const reject = session.rejectStream;
+    const wasCancelling = session.cancelling;
+    const cancelReason = session.cancelReason || "aborted";
     finishSession(msg.id);
-    const err = Object.assign(new Error(msg.message || "Download fehlgeschlagen"), {
-      code: msg.code || "",
-      isHtmlBody: Boolean(msg.isHtmlBody),
-      written: Number(msg.written || 0),
-      finalDeltaBytes: Number(msg.finalDeltaBytes || 0)
-    });
+    const err = wasCancelling
+      ? Object.assign(
+        new Error(cancelReason.startsWith("aborted:") ? cancelReason : `aborted:${cancelReason}`),
+        {
+          code: "ABORT_ERR",
+          isHtmlBody: Boolean(msg.isHtmlBody),
+          written: Number(msg.written || 0),
+          finalDeltaBytes: Number(msg.finalDeltaBytes || 0)
+        }
+      )
+      : Object.assign(new Error(msg.message || "Download fehlgeschlagen"), {
+        code: msg.code || "",
+        isHtmlBody: Boolean(msg.isHtmlBody),
+        written: Number(msg.written || 0),
+        finalDeltaBytes: Number(msg.finalDeltaBytes || 0)
+      });
     reject?.(err);
   }
 }
@@ -172,6 +220,10 @@ function finishSession(id: number): void {
   const session = pending.get(id);
   if (!session) return;
   pending.delete(id);
+  if (session.cancelFallbackTimer) {
+    clearTimeout(session.cancelFallbackTimer);
+    session.cancelFallbackTimer = undefined;
+  }
   if (!session.closed) {
     session.closed = true;
     session.workerSlot.activeCount = Math.max(0, session.workerSlot.activeCount - 1);
@@ -246,21 +298,39 @@ export async function openWorkerDownload(options: {
   }
   const slot = acquireWorkerSlot();
   const id = ++nextSessionId;
-  const session: PendingSession = { workerSlot: slot, closed: false };
+  const session: PendingSession = { workerSlot: slot, cancelling: false, closed: false };
   pending.set(id, session);
 
   const cancelSession = (reason = "aborted"): void => {
-    if (session.closed) return;
+    if (session.closed || session.cancelling) return;
+    session.cancelling = true;
+    session.cancelReason = reason;
+    const rejectStream = session.rejectStream;
+    if (rejectStream) {
+      try {
+        slot.worker.postMessage({ type: "cancel", id, reason });
+      } catch {
+        finishSession(id);
+        rejectStream(new Error(reason.startsWith("aborted:") ? reason : `aborted:${reason}`));
+        return;
+      }
+      session.cancelFallbackTimer = setTimeout(() => {
+        if (session.closed) return;
+        const reject = session.rejectStream;
+        finishSession(id);
+        reject?.(new Error(reason.startsWith("aborted:") ? reason : `aborted:${reason}`));
+      }, 2500);
+      session.cancelFallbackTimer.unref?.();
+      return;
+    }
     try {
       slot.worker.postMessage({ type: "cancel", id, reason });
     } catch {
     }
     const rejectConnect = session.rejectConnect;
-    const rejectStream = session.rejectStream;
     finishSession(id);
     const err = new Error(reason.startsWith("aborted:") ? reason : `aborted:${reason}`);
     rejectConnect?.(err);
-    rejectStream?.(err);
   };
 
   const onConnectAbort = (): void => {

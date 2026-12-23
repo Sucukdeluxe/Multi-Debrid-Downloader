@@ -79,7 +79,10 @@ function startConnect(msg) {
     pausedByDisk: false,
     pausedByLimit: false,
     streaming: false,
+    preparingStream: false,
     failing: false,
+    cancelling: false,
+    cancelStream: null,
     preStreamError: null,
     preStreamEnded: false,
     preStreamClosed: false,
@@ -322,6 +325,7 @@ async function startStream(msg) {
   }
 
   session.streaming = true;
+  session.preparingStream = true;
   session.speedLimitBps = Number(speedLimitBps) || 0;
   if (session.onPreStreamError) {
     res.off("error", session.onPreStreamError);
@@ -338,6 +342,9 @@ async function startStream(msg) {
   let written = writeMode === "a" ? Number(existingBytes || 0) : 0;
   let flushedWritten = written;
   let unreportedDeltaBytes = 0;
+  session.targetPath = targetPath;
+  session.preAllocateBytes = Number(preAllocateBytes || 0);
+  session.flushedWritten = flushedWritten;
 
   let preAllocated = false;
   try {
@@ -354,6 +361,12 @@ async function startStream(msg) {
       } catch {}
     }
   } catch (err) {
+    session.preparingStream = false;
+    if (session.cancelling) {
+      cleanupSession(id);
+      post({ type: "cancelled", id, written: flushedWritten, finalDeltaBytes: 0 });
+      return;
+    }
     cleanupSession(id);
     post({
       type: "error",
@@ -366,12 +379,19 @@ async function startStream(msg) {
     return;
   }
 
-  if (session.closed) return;
-
-  session.targetPath = targetPath;
+  session.preparingStream = false;
   session.preAllocated = preAllocated;
-  session.preAllocateBytes = Number(preAllocateBytes || 0);
-  session.flushedWritten = flushedWritten;
+
+  if (session.closed || session.cancelling) {
+    if (preAllocated) {
+      await fs.promises.rm(targetPath, { force: true }).catch(() => {});
+    }
+    if (session.cancelling) {
+      cleanupSession(id);
+      post({ type: "cancelled", id, written: flushedWritten, finalDeltaBytes: 0 });
+    }
+    return;
+  }
 
   const stream = fs.createWriteStream(targetPath, {
     flags: preAllocated ? "r+" : writeMode,
@@ -403,7 +423,7 @@ async function startStream(msg) {
   const idlePulseMs = Math.max(1500, Math.min(3500, Math.floor(stallTimeoutMs / 4) || 2000));
 
   function updateResumeState() {
-    if (session.closed || finishing || !session.res) return;
+    if (session.closed || finishing || session.failing || session.cancelling || !session.res) return;
     if (session.pausedByMain || session.pausedByDisk || session.pausedByLimit) {
       session.res.pause();
     } else {
@@ -412,50 +432,110 @@ async function startStream(msg) {
   }
   session.updateResumeState = updateResumeState;
 
-  function failStream(message, code, isHtmlBody) {
-    if (session.closed || session.failing) return;
-    session.failing = true;
-    const finalDelta = unreportedDeltaBytes;
-    unreportedDeltaBytes = 0;
-    const committedWritten = flushedWritten;
+  function stopTimersAndSocket() {
     if (session.progressTimer) { clearInterval(session.progressTimer); session.progressTimer = null; }
     if (session.stallTimer) { clearTimeout(session.stallTimer); session.stallTimer = null; }
     if (session.limitTimer) { clearTimeout(session.limitTimer); session.limitTimer = null; }
     clearDrainTimer();
     try { res.removeAllListeners("data"); } catch {}
-    const activeStream = session.stream;
-    const emitError = async () => {
-      if (!isHtmlBody && preAllocated && committedWritten < preAllocateBytes) {
-        await fs.promises.truncate(targetPath, committedWritten).catch(() => {});
-      }
-      if (session.closed) return;
-      cleanupSession(id);
-      post({
-        type: "error",
-        id,
-        message: String(message || "Download fehlgeschlagen"),
-        code: code ? String(code) : "",
-        isHtmlBody: Boolean(isHtmlBody),
-        written: committedWritten,
-        finalDeltaBytes: finalDelta
-      });
-    };
+    try { res.destroy(); } catch {}
+    if (session.req) { try { session.req.destroy(); } catch {} }
+  }
+
+  function closeActiveStream(activeStream, onClosed) {
     if (activeStream && !activeStream.closed) {
       let settled = false;
+      let closeTimer = null;
       const doneClose = () => {
         if (settled) return;
         settled = true;
-        void emitError();
+        if (closeTimer) {
+          clearTimeout(closeTimer);
+          closeTimer = null;
+        }
+        onClosed();
       };
       activeStream.once("close", doneClose);
-      setTimeout(doneClose, 1500);
+      closeTimer = setTimeout(doneClose, 1500);
       try { activeStream.destroy(); } catch { doneClose(); }
     } else {
-      void emitError();
+      onClosed();
     }
   }
+
+  function failStream(message, code, isHtmlBody) {
+    if (session.closed || session.failing || session.cancelling) return;
+    session.failing = true;
+    const finalDelta = unreportedDeltaBytes;
+    unreportedDeltaBytes = 0;
+    stopTimersAndSocket();
+    const activeStream = session.stream;
+    closeActiveStream(activeStream, () => {
+      void (async () => {
+        const committedWritten = flushedWritten;
+        if (isHtmlBody) {
+          await fs.promises.rm(targetPath, { force: true }).catch(() => {});
+        } else if (preAllocated && committedWritten < preAllocateBytes) {
+          await fs.promises.truncate(targetPath, committedWritten).catch(() => {});
+        }
+        if (session.closed) return;
+        const wasCancelled = session.cancelling;
+        cleanupSession(id);
+        if (wasCancelled) {
+          post({
+            type: "cancelled",
+            id,
+            written: isHtmlBody ? 0 : committedWritten,
+            finalDeltaBytes: isHtmlBody ? 0 : finalDelta
+          });
+          return;
+        }
+        post({
+          type: "error",
+          id,
+          message: String(message || "Download fehlgeschlagen"),
+          code: code ? String(code) : "",
+          isHtmlBody: Boolean(isHtmlBody),
+          written: isHtmlBody ? 0 : committedWritten,
+          finalDeltaBytes: isHtmlBody ? 0 : finalDelta
+        });
+      })();
+    });
+  }
+
+  function cancelStream() {
+    if (session.closed) {
+      post({ type: "cancelled", id, written: flushedWritten, finalDeltaBytes: 0 });
+      return;
+    }
+    if (session.cancelling) return;
+    session.cancelling = true;
+    if (session.failing) return;
+    const finalDelta = unreportedDeltaBytes;
+    unreportedDeltaBytes = 0;
+    stopTimersAndSocket();
+    const activeStream = session.stream;
+    closeActiveStream(activeStream, () => {
+      void (async () => {
+        const committedWritten = flushedWritten;
+        if (preAllocated && committedWritten < preAllocateBytes) {
+          await fs.promises.truncate(targetPath, committedWritten).catch(() => {});
+        }
+        if (session.closed) return;
+        cleanupSession(id);
+        post({
+          type: "cancelled",
+          id,
+          written: committedWritten,
+          finalDeltaBytes: finalDelta
+        });
+      })();
+    });
+  }
+  session.cancelStream = cancelStream;
+
   session.onReqError = (err) => {
-    if (finishing || session.closed) return;
+    if (finishing || session.closed || session.failing || session.cancelling) return;
     failStream(err && err.message ? err.message : String(err), err && err.code ? err.code : "", false);
   };
 
@@ -530,7 +610,7 @@ async function startStream(msg) {
   }
 
   function completeDownload() {
-    if (finishing || session.closed) return;
+    if (finishing || session.closed || session.failing || session.cancelling) return;
     finishing = true;
     if (session.progressTimer) { clearInterval(session.progressTimer); session.progressTimer = null; }
     if (session.stallTimer) { clearTimeout(session.stallTimer); session.stallTimer = null; }
@@ -543,12 +623,12 @@ async function startStream(msg) {
     flushBuffer(true);
     let emittedDone = false;
     const emitDone = () => {
-      if (emittedDone || session.closed) return;
+      if (emittedDone || session.closed || session.failing || session.cancelling) return;
       emittedDone = true;
       const finalDelta = unreportedDeltaBytes;
       unreportedDeltaBytes = 0;
       const finishPost = () => {
-        if (session.closed) return;
+        if (session.closed || session.failing || session.cancelling) return;
         cleanupSession(id);
         post({
           type: "done",
@@ -610,16 +690,13 @@ async function startStream(msg) {
   });
 
   res.on("data", (chunk) => {
-    if (session.closed || finishing) return;
+    if (session.closed || finishing || session.failing || session.cancelling) return;
     let buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
     if (!checkedHtml) {
       checkedHtml = true;
       const prefix = buf.subarray(0, Math.min(buf.length, 512)).toString("utf8");
       if (HTML_DOWNLOAD_PREFIX_RE.test(prefix)) {
-        try { stream.destroy(); } catch {}
-        fs.promises.rm(targetPath, { force: true }).catch(() => {}).finally(() => {
-          failStream("direct_link_retry_exhausted:unexpected_html_body", "ERR_HTML_BODY", true);
-        });
+        failStream("direct_link_retry_exhausted:unexpected_html_body", "ERR_HTML_BODY", true);
         return;
       }
     }
@@ -761,18 +838,17 @@ parentPort.on("message", (msg) => {
     }
   } else if (msg.type === "cancel") {
     const s = sessions.get(msg.id);
-    const activeStream = s && s.stream;
-    const shouldTruncate = Boolean(s && s.preAllocated && s.targetPath && s.flushedWritten < s.preAllocateBytes);
-    const truncatePath = s ? s.targetPath : "";
-    const truncateSize = s ? s.flushedWritten : 0;
-    if (shouldTruncate && activeStream && !activeStream.closed) {
-      activeStream.once("close", () => {
-        fs.promises.truncate(truncatePath, truncateSize).catch(() => {});
-      });
-    }
-    cleanupSession(msg.id);
-    if (shouldTruncate && (!activeStream || activeStream.closed)) {
-      fs.promises.truncate(truncatePath, truncateSize).catch(() => {});
+    if (!s) {
+      post({ type: "cancelled", id: msg.id, written: 0, finalDeltaBytes: 0 });
+    } else if (s.cancelStream) {
+      s.cancelStream();
+    } else if (s.preparingStream) {
+      s.cancelling = true;
+      if (s.res) { try { s.res.destroy(); } catch {} }
+      if (s.req) { try { s.req.destroy(); } catch {} }
+    } else {
+      cleanupSession(msg.id);
+      post({ type: "cancelled", id: msg.id, written: s.flushedWritten || 0, finalDeltaBytes: 0 });
     }
   }
 });
