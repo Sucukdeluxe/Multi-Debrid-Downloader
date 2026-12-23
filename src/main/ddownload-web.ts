@@ -13,6 +13,15 @@ const DDOWNLOAD_PERSISTENT_PARTITION = "persist:ddownload-web";
 const DDOWNLOAD_TRANSIENT_PARTITION = "ddownload-web";
 const DDOWNLOAD_WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
 
+export function sanitizeElectronUserAgent(rawUserAgent: string): string {
+  const cleaned = String(rawUserAgent || "")
+    .replace(/\s+Electron\/\S+/gi, "")
+    .replace(/\s+multi-debrid-downloader\/\S+/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  return cleaned || DDOWNLOAD_WEB_UA;
+}
+
 function formatDdownloadRemaining(premiumUntilMs: number | null, now: number): string {
   if (premiumUntilMs == null) {
     return "Premium aktiv";
@@ -185,7 +194,8 @@ export async function probeDdownloadCookieHeader(
   cookieHeader: string,
   fallbackIdentity: string,
   signal?: AbortSignal,
-  now = Date.now()
+  now = Date.now(),
+  userAgent?: string
 ): Promise<DebridAccountStatus> {
   const base: DebridAccountStatus = {
     accountId: DDOWNLOAD_ACCOUNT_ID,
@@ -204,7 +214,7 @@ export async function probeDdownloadCookieHeader(
   try {
     const { response, text } = await fetchAccountCheck(DDOWNLOAD_ACCOUNT_URL, {
       headers: {
-        "User-Agent": DDOWNLOAD_WEB_UA,
+        "User-Agent": userAgent?.trim() || DDOWNLOAD_WEB_UA,
         Cookie: cookieHeader,
         Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
       }
@@ -277,12 +287,21 @@ export class DdownloadWebSession {
     return Boolean(await this.getSessionCookieHeader());
   }
 
+  private getCleanUserAgent(webSession: Electron.Session): string {
+    try {
+      return sanitizeElectronUserAgent(webSession.getUserAgent());
+    } catch {
+      return DDOWNLOAD_WEB_UA;
+    }
+  }
+
   public async probeSession(fallbackIdentity = "", signal?: AbortSignal, now = Date.now()): Promise<DebridAccountStatus | null> {
     const cookieHeader = await this.getSessionCookieHeader();
     if (!cookieHeader) {
       return null;
     }
-    return probeDdownloadCookieHeader(cookieHeader, fallbackIdentity, signal, now);
+    const cleanUa = this.getCleanUserAgent(session.fromPartition(this.getPartition()));
+    return probeDdownloadCookieHeader(cookieHeader, fallbackIdentity, signal, now, cleanUa);
   }
 
   public async clearSession(): Promise<void> {
@@ -309,6 +328,8 @@ export class DdownloadWebSession {
     const partition = this.getPartition();
     const webSession = session.fromPartition(partition);
     await configureElectronProxySession(webSession);
+    const cleanUserAgent = this.getCleanUserAgent(webSession);
+    webSession.setUserAgent(cleanUserAgent);
 
     if (this.loginWindow && !this.loginWindow.isDestroyed()) {
       this.loginWindow.focus();
@@ -327,7 +348,7 @@ export class DdownloadWebSession {
       providerHosts: DDOWNLOAD_LOGIN_HOSTS,
       externalHosts: DDOWNLOAD_LOGIN_HOSTS
     });
-    win.webContents.setUserAgent(DDOWNLOAD_WEB_UA);
+    win.webContents.setUserAgent(cleanUserAgent);
 
     let checking = false;
     let settled = false;
@@ -337,7 +358,7 @@ export class DdownloadWebSession {
       try {
         const cookieHeader = await this.getSessionCookieHeader();
         if (!cookieHeader) return;
-        const status = await probeDdownloadCookieHeader(cookieHeader, fallbackIdentity);
+        const status = await probeDdownloadCookieHeader(cookieHeader, fallbackIdentity, undefined, Date.now(), cleanUserAgent);
         if (status.valid) {
           settled = true;
           onAuthenticated?.(status, cookieHeader);

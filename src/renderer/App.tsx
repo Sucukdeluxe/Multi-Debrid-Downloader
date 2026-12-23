@@ -1077,7 +1077,13 @@ export function buildAccountAddFields(dialog: AccountDialogState | null): Accoun
       { id: "megaNewPassword", label: "Passwort", type: "password" as const, value: dialog.megaNewPassword }
     ] : dialog.kind === "ddownload-login" ? [
       { id: "login", label: "Login / E-Mail (optional bei Browser-Login)", type: "text" as const, value: dialog.login },
-      { id: "password", label: "Passwort oder xfss-Cookie (optional bei Browser-Login)", type: "password" as const, value: dialog.password }
+      {
+        id: "password",
+        label: "Passwort oder xfss-Cookie (optional bei Browser-Login)",
+        type: "password" as const,
+        value: dialog.password,
+        help: "Passwort oder xfss-Cookie / Cookie-JSON (falls Browser-Login blockiert)"
+      }
     ] : option.needsCredentials ? [
       { id: "login", label: "Login / E-Mail", type: "text" as const, value: dialog.login },
       { id: "password", label: "Passwort", type: "password" as const, value: dialog.password }
@@ -6686,9 +6692,12 @@ export function App(): ReactElement {
       { id: "login", label: "Login / E-Mail", type: "text" as const, value: accountEditDialog.login },
       {
         id: "password",
-        label: "Passwort",
+        label: accountEditDialog.target.kind === "ddownload-login" ? "Passwort oder xfss-Cookie" : "Passwort",
         type: "password" as const,
         value: accountEditDialog.password,
+        ...(accountEditDialog.target.kind === "ddownload-login"
+          ? { help: "Passwort oder xfss-Cookie / Cookie-JSON (falls Browser-Login blockiert)" }
+          : {}),
         storedSecret: accountEditHasStoredSecret,
         secretVisible: Boolean(accountEditSecretVisible.password),
         secretBusy: accountEditSecretBusy === "password"
