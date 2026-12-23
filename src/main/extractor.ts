@@ -99,6 +99,7 @@ export interface ExtractProgressUpdate {
   parentArchiveName?: string;
   nestedCurrent?: number;
   nestedTotal?: number;
+  nestedItemPercent?: number;
   archivePercent?: number;
   elapsedMs?: number;
   phase: "extracting" | "done" | "preparing";
@@ -4553,6 +4554,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       parentArchiveName?: string;
       nestedCurrent?: number;
       nestedTotal?: number;
+      nestedItemPercent?: number;
     },
     archivePath?: string
   ): void => {
@@ -4660,9 +4662,10 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
         const totalItems = nestedContext?.total || 0;
         const completedItems = nestedContext?.completed || 0;
         const currentItem = totalItems > 0 ? Math.min(totalItems, completedItems + 1) : undefined;
+        const itemPct = Math.max(0, Math.min(99, Math.floor(nestedPercent)));
         const overallPct = totalItems > 0
           ? Math.max(1, Math.min(99, Math.floor(((completedItems + (nestedPercent / 100)) / totalItems) * 100)))
-          : nestedPercent;
+          : itemPct;
         emitProgress(
           extracted + failed,
           `nested: ${nestedName}`,
@@ -4672,7 +4675,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
           { activity: "extracting" },
           {
             ...(nestedContext?.parentArchiveName ? { parentArchiveName: nestedContext.parentArchiveName } : {}),
-            ...(totalItems > 0 ? { nestedCurrent: currentItem, nestedTotal: totalItems } : {})
+            ...(totalItems > 0 ? { nestedCurrent: currentItem, nestedTotal: totalItems, nestedItemPercent: itemPct } : {})
           },
           nestedArchive
         );

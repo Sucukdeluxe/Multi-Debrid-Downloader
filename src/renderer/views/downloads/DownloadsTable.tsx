@@ -184,9 +184,9 @@ export function compactDownloadStatus(value: string): string {
   if (/^Extraction error\b/i.test(status)) return "Extraction error";
   const extractionPending = status.match(/^(Entpacken|Extracting)\s*-\s*(Ausstehend|Pending|Warten auf Parts|Waiting for parts)/i);
   if (extractionPending) return `${extractionPending[1]} - ${extractionPending[2]}`;
-  const extracting = status.match(/Entpacken\s+(\d+)%(?:\s*(\(\d+\/\d+\)))?/i);
+  const extracting = status.match(/Entpacken\s+(\d+)%(?:\s*(\(\d+\/\d+(?:\s*·\s*\d+%)?\)))?/i);
   if (extracting) return `Entpacken - ${extracting[1]}%${extracting[2] ? ` ${extracting[2]}` : ""}`;
-  const extractingEnglish = status.match(/Extracting\s+(\d+)%(?:\s*(\(\d+\/\d+\)))?/i);
+  const extractingEnglish = status.match(/Extracting\s+(\d+)%(?:\s*(\(\d+\/\d+(?:\s*·\s*\d+%)?\)))?/i);
   if (extractingEnglish) return `Extracting - ${extractingEnglish[1]}%${extractingEnglish[2] ? ` ${extractingEnglish[2]}` : ""}`;
   const finalizing = status.match(/^(Finalisieren|Finalizing)\b/i);
   if (finalizing) {

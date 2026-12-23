@@ -18567,7 +18567,7 @@ export class DownloadManager extends EventEmitter {
             ? progress.archiveName.replace(/^nested:\s*/i, "")
             : progress.archiveName;
           const nestedStepTag = progress.nestedTotal && progress.nestedTotal > 0
-            ? ` (${Math.max(1, Math.min(progress.nestedTotal, Number(progress.nestedCurrent ?? 1)))}/${progress.nestedTotal})`
+            ? ` (${Math.max(1, Math.min(progress.nestedTotal, Number(progress.nestedCurrent ?? 1)))}/${progress.nestedTotal}${Number.isFinite(progress.nestedItemPercent) ? ` · ${Math.max(0, Math.min(99, Math.floor(Number(progress.nestedItemPercent))))}%` : ""})`
             : "";
 
           if (progress.archiveName) {
@@ -19370,7 +19370,7 @@ export class DownloadManager extends EventEmitter {
               ? progress.archiveName.replace(/^nested:\s*/i, "")
               : progress.archiveName;
             const nestedStepTag = progress.nestedTotal && progress.nestedTotal > 0
-              ? ` (${Math.max(1, Math.min(progress.nestedTotal, Number(progress.nestedCurrent ?? 1)))}/${progress.nestedTotal})`
+              ? ` (${Math.max(1, Math.min(progress.nestedTotal, Number(progress.nestedCurrent ?? 1)))}/${progress.nestedTotal}${Number.isFinite(progress.nestedItemPercent) ? ` · ${Math.max(0, Math.min(99, Math.floor(Number(progress.nestedItemPercent))))}%` : ""})`
               : "";
 
             if (progress.archiveName) {
