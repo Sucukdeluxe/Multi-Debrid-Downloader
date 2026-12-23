@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, it } from "vitest";
 import { extractPackageArchives } from "../src/main/extractor";
 import { keepFilePageCacheWarm } from "../src/main/file-cache-warmup";
-import { rarRecoveryAttemptTimeoutMs, rarRecoveryTotalTimeoutMs } from "../src/main/rar-recovery";
+import { rarRecoveryAttemptTimeoutMs, rarRecoveryTotalTimeoutMs, withRecoveredRar } from "../src/main/rar-recovery";
 
 const RAR_BIN = "C:\\Program Files\\WinRAR\\Rar.exe";
 const HAS_RAR = fsSync.existsSync(RAR_BIN);
@@ -116,4 +116,23 @@ describe("RAR repair time", () => {
     const third = await extract(f.packageDir, f.targetDir);
     expect(third.log.some((line) => line.includes("auf Arbeitskopie"))).toBe(true);
   }, 120_000);
+
+  it("repairs only volumes that are not known to be intact", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "mdd-rr-volumes-"));
+    roots.push(root);
+    const signedHeader = Buffer.from("526172211a0700cf907340000d00000000000000", "hex");
+    const volumes = ["show.part1.rar", "show.part2.rar", "show.part3.rar"].map((name) => path.join(root, name));
+    for (const volume of volumes) await fs.writeFile(volume, signedHeader);
+    const repaired: string[] = [];
+    const repair = async (source: string, destination: string): Promise<void> => {
+      repaired.push(path.basename(source));
+      await fs.writeFile(path.join(destination, `fixed.${path.basename(source)}`), "repaired");
+    };
+    const readAll = async (archive: string): Promise<string[]> => Promise.all(volumes.map(async (volume) =>
+      (await fs.readFile(path.join(path.dirname(archive), path.basename(volume)))).equals(signedHeader) ? "original" : "repaired"));
+    expect(await withRecoveredRar(volumes[0], volumes, repair, readAll, undefined, [], 10_000, ["SHOW.part1.rar", "show.part3.rar"])).toEqual(["original", "repaired", "original"]);
+    expect(repaired).toEqual(["show.part2.rar"]);
+    await expect(withRecoveredRar(volumes[0], volumes, repair, readAll, undefined, [], 10_000, volumes.map((volume) => path.basename(volume)))).rejects.toThrow("recovery record unavailable");
+    expect(repaired).toHaveLength(1);
+  });
 });

@@ -165,6 +165,11 @@ export async function selectRarRepairPasswords(
   return matches;
 }
 
+export function excludeIntactVolumes(volumes: string[], intactVolumes: string[] = []): string[] {
+  const intact = new Set(intactVolumes.map((name) => name.toLowerCase()));
+  return volumes.filter((volume) => !intact.has(path.basename(volume).toLowerCase()));
+}
+
 export async function withRecoveredRar<T>(
   archivePath: string,
   volumes: string[],
@@ -172,7 +177,8 @@ export async function withRecoveredRar<T>(
   verifyAndExtract: (archive: string, recoverySignal?: AbortSignal) => Promise<T>,
   signal?: AbortSignal,
   passwords: string[] = [],
-  totalTimeoutMs = RAR_RECOVERY_TOTAL_TIMEOUT_MS
+  totalTimeoutMs = RAR_RECOVERY_TOTAL_TIMEOUT_MS,
+  intactVolumes: string[] = []
 ): Promise<T> {
   const recoveryAbort = new AbortController();
   let timedOut = false;
@@ -194,7 +200,7 @@ export async function withRecoveredRar<T>(
   let temporary = "";
   try {
     const recoverable = new Set<string>();
-    for (const volume of volumes) if (await hasRarRecoveryRecord(volume, passwords, recoverySignal)) recoverable.add(volume);
+    for (const volume of excludeIntactVolumes(volumes, intactVolumes)) if (await hasRarRecoveryRecord(volume, passwords, recoverySignal)) recoverable.add(volume);
     if (recoverable.size === 0) throw new Error("RAR recovery record unavailable");
     const sizes = await Promise.all(volumes.map(async volume => (await fs.stat(volume)).size));
     const space = await fs.statfs(os.tmpdir());

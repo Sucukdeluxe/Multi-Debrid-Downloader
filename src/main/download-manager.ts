@@ -10367,13 +10367,18 @@ export class DownloadManager extends EventEmitter {
       return 0;
     }
 
+    const intactVolumes = new Set((failure.intactVolumes || []).map((name) => name.toLowerCase()));
+    const suspectArchiveItems = inspectedArchiveItems.filter(({ state }) =>
+      state.reason !== "ok" || !intactVolumes.has(path.basename(state.diskPath || "").toLowerCase()));
     const corruptArchiveItems = failure.category === "crc_error"
-      ? [...inspectedArchiveItems]
+      ? [...(suspectArchiveItems.length > 0 ? suspectArchiveItems : inspectedArchiveItems)]
       : inspectedArchiveItems.filter(({ state }) => state.reason !== "ok");
     if (failure.category === "crc_error") {
       logger.warn(
         `Auto-Recovery (${scope}): ${failure.archiveName} meldet CRC-Fehler, ` +
-        `erzwinge einmaligen Neu-Download aller ${archiveItems.length} Parts`
+        (corruptArchiveItems.length < archiveItems.length
+          ? `erzwinge einmaligen Neu-Download von ${corruptArchiveItems.length} der ${archiveItems.length} Parts, die übrigen sind nachweislich unbeschädigt`
+          : `erzwinge einmaligen Neu-Download aller ${archiveItems.length} Parts`)
       );
     }
 
@@ -17421,6 +17426,7 @@ export class DownloadManager extends EventEmitter {
             if (archiveFinished) {
               const doneAt = nowMs();
               const startedAt = hybridStartTimes.get(progress.archiveName) || doneAt;
+              const replacementQueued = progress.archiveSuccess === false && autoRecoveredArchives.has(progress.archiveName);
               const doneLabel = progress.archiveSuccess === false
                 ? "Entpacken - Error"
                 : formatExtractDone(doneAt - startedAt);
@@ -17430,7 +17436,7 @@ export class DownloadManager extends EventEmitter {
               }
               for (const entry of archItems) {
                 if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus)) continue;
-                entry.fullStatus = doneLabel;
+                entry.fullStatus = replacementQueued ? `Fertig (${humanSize(entry.downloadedBytes)})` : doneLabel;
                 if (progress.archiveSuccess === true) entry.lastError = "";
                 entry.updatedAt = doneAt;
               }
@@ -18050,12 +18056,13 @@ export class DownloadManager extends EventEmitter {
               if (archiveFinished) {
                 const doneAt = nowMs();
                 const startedAt = fullStartTimes.get(progress.archiveName) || doneAt;
+                const replacementQueued = progress.archiveSuccess === false && autoRecoveredArchives.has(progress.archiveName);
                 const doneLabel = progress.archiveSuccess === false
                   ? "Entpacken - Error"
                   : formatExtractDone(doneAt - startedAt);
                 for (const entry of archiveItems) {
                   if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus)) continue;
-                  entry.fullStatus = doneLabel;
+                  entry.fullStatus = replacementQueued ? `Fertig (${humanSize(entry.downloadedBytes)})` : doneLabel;
                   if (progress.archiveSuccess === true) entry.lastError = "";
                   entry.updatedAt = doneAt;
                 }
