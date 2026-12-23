@@ -3,7 +3,7 @@ import { getMegaDebridAccountsForMode, getMegaDebridDisabledAccountIdsForMode, p
 import { parseDebridLinkApiKeys, type DebridLinkApiKeyEntry } from "../shared/debrid-link-keys";
 import { getRealDebridAccounts, type RealDebridAccountEntry } from "../shared/real-debrid-accounts";
 import { DEEPBRID_ACCOUNT_ID, DeepbridApiError, DeepbridClient } from "./deepbrid";
-import { DDOWNLOAD_ACCOUNT_ID, DDOWNLOAD_BASE_URL, DDOWNLOAD_LOGIN_URL, parseDdownloadCookieInput, probeDdownloadCookieHeader } from "./ddownload-web";
+import { DDOWNLOAD_ACCOUNT_ID, DDOWNLOAD_BASE_URL, DDOWNLOAD_LOGIN_URL, parseBareDdownloadXfssValue, parseDdownloadCookieInput, probeDdownloadCookieHeader } from "./ddownload-web";
 import { logger } from "./logger";
 import { compactErrorText } from "./utils";
 import { fetchAccountCheck, isAccountTransportFailure } from "./account-check-request";
@@ -356,6 +356,13 @@ export async function checkDdownloadAccount(
   const explicitCookie = parseDdownloadCookieInput(password);
   if (explicitCookie) {
     return probeDdownloadCookieHeader(explicitCookie, trimmedLogin, signal, now);
+  }
+  const bareCookie = parseBareDdownloadXfssValue(password);
+  if (bareCookie) {
+    const bareStatus = await probeDdownloadCookieHeader(bareCookie, trimmedLogin, signal, now);
+    if (bareStatus.valid || /HTTP 403/i.test(bareStatus.message)) {
+      return bareStatus;
+    }
   }
   if (probeWebSession) {
     try {

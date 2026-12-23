@@ -8,7 +8,7 @@ import { isDebridLinkApiKeyDailyLimitReached, isMegaDebridAccountDisabled, isMeg
 import { isMegaDebridResolveFailure, germanMegaDebridResolveReason } from "../shared/mega-debrid-errors";
 import { APP_VERSION, REQUEST_RETRIES } from "./constants";
 import { DEEPBRID_ACCOUNT_ID, DeepbridClient } from "./deepbrid";
-import { parseDdownloadCookieInput } from "./ddownload-web";
+import { parseBareDdownloadXfssValue, parseDdownloadCookieInput, probeDdownloadCookieHeader } from "./ddownload-web";
 import { pruneAccountRuntimeSession, recordAccountRuntimeAttempt, recordAccountRuntimeFailure, recordAccountRuntimeSuccess, resetAccountRuntimeSessionForProvider } from "./account-runtime";
 import { logger } from "./logger";
 import { pruneRealDebridDownloadRejections, refusesRealDebridDownload, resetRealDebridDownloadRejections } from "./realdebrid-download-rejections";
@@ -4394,6 +4394,17 @@ class DdownloadClient {
     if (explicitCookie) {
       this.cookies = explicitCookie;
       return;
+    }
+    const bareCookie = parseBareDdownloadXfssValue(this.password);
+    if (bareCookie) {
+      const bareStatus = await probeDdownloadCookieHeader(bareCookie, this.login, signal);
+      if (bareStatus.valid) {
+        this.cookies = bareCookie;
+        return;
+      }
+      if (/HTTP 403/i.test(bareStatus.message)) {
+        throw new Error("DDownload: Zugriff über Proxy blockiert (HTTP 403) - Proxy-Download deaktivieren");
+      }
     }
     if (this.cookieProvider) {
       const sessionCookie = String(await this.cookieProvider()).trim();

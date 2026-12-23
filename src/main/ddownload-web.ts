@@ -41,6 +41,14 @@ function formatDdownloadRemaining(premiumUntilMs: number | null, now: number): s
   return `Premium noch ${hours} Std`;
 }
 
+export function parseBareDdownloadXfssValue(raw: string): string {
+  const trimmed = String(raw || "").trim();
+  if (!/^[a-z0-9]{12,32}$/i.test(trimmed)) {
+    return "";
+  }
+  return `xfss=${trimmed}`;
+}
+
 export function parseDdownloadCookieInput(raw: string): string {
   const trimmed = String(raw || "").trim();
   if (!trimmed) {
