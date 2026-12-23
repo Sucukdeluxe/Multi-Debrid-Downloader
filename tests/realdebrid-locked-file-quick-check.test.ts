@@ -60,6 +60,17 @@ async function ask(service: DebridService, name: string): Promise<{ answer: stri
   return done;
 }
 
+async function askTogether(service: DebridService, names: string[]): Promise<Array<{ answer: string; ms: number }>> {
+  const startedAt = Date.now();
+  const results: Array<{ answer: string; ms: number }> = [];
+  names.forEach((name, index) => {
+    const finish = (answer: string): void => { results[index] = { answer, ms: Date.now() - startedAt }; };
+    void service.unrestrictLink(link(name)).then((result) => finish(result.sourceAccountId || ""), (error: Error) => finish(`error:${error.message}`));
+  });
+  while (Object.keys(results).length < names.length) await vi.advanceTimersByTimeAsync(100);
+  return results;
+}
+
 const lockedAnswer = (token: string, url: string): Answer => url.includes("cached") ? "ok" : hosterRefusers.includes(token) ? "no-hoster" : "fair-use";
 
 async function lockTwoFiles(service: DebridService): Promise<void> {
@@ -107,6 +118,28 @@ describe("Real-Debrid check of further files while the pool is locked", () => {
     await vi.advanceTimersByTimeAsync(61_000);
     expect((await ask(service, "released")).answer).toBe("rda_five");
     expect((await ask(service, "next")).answer).toBe("rda_five");
+  });
+
+  it("does not hold up available files behind the repeated check of all accounts", async () => {
+    const { count } = serve(lockedAnswer);
+    const service = new DebridService(settings());
+    await lockTwoFiles(service);
+    await vi.advanceTimersByTimeAsync(61_000);
+    const results = await askTogether(service, ["a", "b", "c", "d", "cached"]);
+    expect(results[4].answer).toMatch(/^rda_/);
+    expect(results[4].ms).toBeLessThanOrEqual(5_000);
+    const requests = ["a", "b", "c", "d"].map(count);
+    expect(requests.filter((amount) => amount === 9)).toHaveLength(1);
+    expect(requests.filter((amount) => amount <= 3)).toHaveLength(3);
+  });
+
+  it("lets waiting files go as soon as the lock is confirmed", async () => {
+    serve(lockedAnswer);
+    const service = new DebridService(settings());
+    await ask(service, "first");
+    const results = await askTogether(service, ["a", "b", "c", "d", "cached"]);
+    expect(results[4].answer).toMatch(/^rda_/);
+    expect(results[4].ms).toBeLessThanOrEqual(13_000);
   });
 
   it("still asks everyone if no account reports the hoster as unavailable", async () => {

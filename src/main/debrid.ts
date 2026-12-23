@@ -713,7 +713,7 @@ export function resetRealDebridFairUseRuntimeState(): void {
   realDebridAccountLastHosterRefusalAt.clear();
   realDebridFailedHosterSweeps = 0;
   realDebridLastHosterSweepAt = 0;
-  realDebridLastFullLockAt = 0;
+  realDebridLastFullCheckAt = 0;
   realDebridFullLocks = 0;
   realDebridLockedAccounts.clear();
   wakeRealDebridFairUsePacingWaiters();
@@ -841,7 +841,7 @@ let realDebridLastHosterSweepAt = 0;
 const REAL_DEBRID_LOCKED_FILES_BEFORE_QUICK_CHECK = 2;
 const REAL_DEBRID_FULL_CHECK_INTERVAL_MS = 60_000;
 const REAL_DEBRID_QUICK_CHECK_PACING_MS = 1_000;
-let realDebridLastFullLockAt = 0;
+let realDebridLastFullCheckAt = 0;
 let realDebridFullLocks = 0;
 const realDebridLockedAccounts = new Set<string>();
 
@@ -849,15 +849,18 @@ function refusedRealDebridHosterRecently(accountId: string, now = Date.now()): b
   return now - (realDebridAccountLastHosterRefusalAt.get(accountId) || 0) < REAL_DEBRID_HOSTER_REFUSAL_DEPRIORITY_MS;
 }
 
-function isRealDebridQuickCheckActive(now = Date.now()): boolean {
-  return realDebridFullLocks >= REAL_DEBRID_LOCKED_FILES_BEFORE_QUICK_CHECK
-    && now - realDebridLastFullLockAt < REAL_DEBRID_FULL_CHECK_INTERVAL_MS
-    && [...realDebridAccountLastHosterRefusalAt.keys()].some((accountId) => refusedRealDebridHosterRecently(accountId, now));
+function isRealDebridQuickCheckActive(): boolean {
+  return realDebridFullLocks >= REAL_DEBRID_LOCKED_FILES_BEFORE_QUICK_CHECK;
 }
 
-function noteRealDebridFullLock(): void {
+function noteRealDebridFullLock(hosterRefused: boolean): void {
+  if (!hosterRefused) return;
   realDebridFullLocks += 1;
-  realDebridLastFullLockAt = Date.now();
+  realDebridLastFullCheckAt = Date.now();
+  if (realDebridFullLocks === REAL_DEBRID_LOCKED_FILES_BEFORE_QUICK_CHECK) {
+    realDebridFairUsePacing.nextAt = 0;
+    wakeRealDebridFairUsePacingWaiters();
+  }
 }
 
 function lockRealDebridFile(link: string, accountLabel: string, attempts: number, error: unknown, details: string[]): Error {
@@ -938,7 +941,7 @@ function noteRealDebridUnlockedFile(link: string): number {
 function reserveRealDebridFairUsePacingWait(now = Date.now()): number {
   if (!isRealDebridFairUseProbing(now)) return 0;
   const waitMs = Math.min(Math.max(0, realDebridFairUsePacing.nextAt - now), REAL_DEBRID_FAIR_USAGE_PACING_MAX_WAIT_MS);
-  realDebridFairUsePacing.nextAt = now + waitMs + (isRealDebridQuickCheckActive(now) ? REAL_DEBRID_QUICK_CHECK_PACING_MS : REAL_DEBRID_FAIR_USAGE_PACING_MS);
+  realDebridFairUsePacing.nextAt = now + waitMs + (isRealDebridQuickCheckActive() ? REAL_DEBRID_QUICK_CHECK_PACING_MS : REAL_DEBRID_FAIR_USAGE_PACING_MS);
   return waitMs;
 }
 
@@ -5101,6 +5104,7 @@ export class DebridService {
     let lastFairUsageError: unknown = null;
     let lastHosterRefusal: unknown = null;
     let lastFairUsageAccountLabel = "";
+    let askEveryAccount = false;
     const initialAvailableCount = this.getAvailableRealDebridAccounts(settings).length;
     const perAccountFairUsageLimit = initialAvailableCount > 1 || realDebridConsecutiveFairUseFiles >= 5
       ? REAL_DEBRID_FAIR_USAGE_ATTEMPTS_PER_ACCOUNT
@@ -5198,7 +5202,7 @@ export class DebridService {
             await sleepWithSignal(REAL_DEBRID_FAIR_USAGE_RETRY_MS, signal);
             continue;
           }
-          noteRealDebridFullLock();
+          noteRealDebridFullLock(Boolean(lastHosterRefusal));
           throw lockRealDebridFile(link, account.label, fairUsage.attempts, error, fairUsageDetails);
         }
         if (this.isRealDebridHosterRefusal(error)) {
@@ -5213,11 +5217,16 @@ export class DebridService {
             && Date.now() - realDebridLastHosterSweepAt < REAL_DEBRID_HOSTER_OUTAGE_SWEEP_INTERVAL_MS) {
             throw error;
           }
-          if (isRealDebridQuickCheckActive()
+          if (!askEveryAccount
+            && isRealDebridQuickCheckActive()
             && this.getAvailableRealDebridAccounts(settings).every((candidate) => attempted.has(candidate.id)
               || realDebridLockedAccounts.has(candidate.id)
               || refusedRealDebridHosterRecently(candidate.id))) {
-            throw lockRealDebridFile(link, account.label, fairUsage.attempts, lastFairUsageError, fairUsageDetails);
+            if (Date.now() - realDebridLastFullCheckAt < REAL_DEBRID_FULL_CHECK_INTERVAL_MS) {
+              throw lockRealDebridFile(link, account.label, fairUsage.attempts, lastFairUsageError, fairUsageDetails);
+            }
+            realDebridLastFullCheckAt = Date.now();
+            askEveryAccount = true;
           }
           continue;
         }
@@ -5248,7 +5257,7 @@ export class DebridService {
       }
     }
     if (lastFairUsageError) {
-      noteRealDebridFullLock();
+      noteRealDebridFullLock(Boolean(lastHosterRefusal));
       throw lockRealDebridFile(link, lastFairUsageAccountLabel || "Pool", fairUsage.attempts, lastFairUsageError, fairUsageDetails);
     }
     if (lastHosterRefusal) {
