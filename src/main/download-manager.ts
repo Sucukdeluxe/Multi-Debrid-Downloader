@@ -17346,6 +17346,7 @@ export class DownloadManager extends EventEmitter {
             : 0;
           preAllocated = preAllocateBytes > 0;
           written = writeMode === "a" ? existingBytes : 0;
+          let diskWritten = written;
           const stallTimeoutMs = getDownloadStallTimeoutMs();
           const lowThroughputTimeoutMs = getLowThroughputTimeoutMs();
           const lowThroughputMinBytes = getLowThroughputMinBytes();
@@ -17442,6 +17443,7 @@ export class DownloadManager extends EventEmitter {
                   recordWorkerTrafficDelta(progress.deltaBytes);
                 }
                 written = progress.written;
+                diskWritten = progress.diskWritten;
                 active.blockedOnDiskWrite = progress.diskBusy;
                 if (progress.diskBusy) {
                   if (!active.blockedOnDiskSince) active.blockedOnDiskSince = nowTick;
@@ -17513,9 +17515,12 @@ export class DownloadManager extends EventEmitter {
               if (errObj.finalDeltaBytes && errObj.finalDeltaBytes > 0) {
                 recordWorkerTrafficDelta(errObj.finalDeltaBytes);
               }
-              if (typeof errObj.written === "number" && errObj.written > written) {
+              if (typeof errObj.written === "number" && Number.isFinite(errObj.written) && errObj.written >= 0) {
                 written = errObj.written;
+              } else {
+                written = Math.min(written, diskWritten);
               }
+              item.downloadedBytes = written;
               logAttemptEvent("WARN", "Download-Body fehlgeschlagen", {
                 attempt,
                 error: compactErrorText(workerError)

@@ -79,7 +79,14 @@ function startConnect(msg) {
     pausedByDisk: false,
     pausedByLimit: false,
     streaming: false,
-    preStreamError: null
+    failing: false,
+    preStreamError: null,
+    preStreamEnded: false,
+    preStreamClosed: false,
+    targetPath: "",
+    preAllocated: false,
+    preAllocateBytes: 0,
+    flushedWritten: 0
   };
   sessions.set(id, session);
 
@@ -167,11 +174,6 @@ function startConnect(msg) {
         return;
       }
 
-      if (session.connectTimer) {
-        clearTimeout(session.connectTimer);
-        session.connectTimer = null;
-      }
-
       const normHeaders = normalizeHeaders(res.headers);
       const statusText = String(res.statusMessage || "");
       if (status < 200 || status >= 300) {
@@ -212,6 +214,11 @@ function startConnect(msg) {
         return;
       }
 
+      if (session.connectTimer) {
+        clearTimeout(session.connectTimer);
+        session.connectTimer = null;
+      }
+
       res.pause();
       session.res = res;
       session.finalUrl = currentUrl;
@@ -220,8 +227,22 @@ function startConnect(msg) {
           session.preStreamError = err || new Error("Verbindung vor Stream-Start getrennt");
         }
       };
+      const onPreStreamEnd = () => {
+        if (!session.streaming) {
+          session.preStreamEnded = true;
+        }
+      };
+      const onPreStreamClose = () => {
+        if (!session.streaming) {
+          session.preStreamClosed = true;
+        }
+      };
       session.onPreStreamError = onPreStreamError;
+      session.onPreStreamEnd = onPreStreamEnd;
+      session.onPreStreamClose = onPreStreamClose;
       res.once("error", onPreStreamError);
+      res.once("end", onPreStreamEnd);
+      res.once("close", onPreStreamClose);
       post({
         type: "headers",
         id,
@@ -274,7 +295,27 @@ async function startStream(msg) {
       id,
       message: String(preErr && preErr.message ? preErr.message : preErr),
       code: preErr && preErr.code ? String(preErr.code) : "ECONNRESET",
-      written: existingBytes,
+      written: writeMode === "a" ? Number(existingBytes || 0) : 0,
+      finalDeltaBytes: 0
+    });
+    return;
+  }
+
+  const res = session.res;
+  const alreadyEndedBeforeStream = Boolean(session.preStreamEnded || res.readableEnded);
+  const closedIncompleteBeforeStream = Boolean(
+    (session.preStreamClosed || res.destroyed)
+    && !res.complete
+    && !alreadyEndedBeforeStream
+  );
+  if (closedIncompleteBeforeStream) {
+    cleanupSession(id);
+    post({
+      type: "error",
+      id,
+      message: "Verbindung vor Stream-Start getrennt",
+      code: "ECONNRESET",
+      written: writeMode === "a" ? Number(existingBytes || 0) : 0,
       finalDeltaBytes: 0
     });
     return;
@@ -282,12 +323,20 @@ async function startStream(msg) {
 
   session.streaming = true;
   session.speedLimitBps = Number(speedLimitBps) || 0;
-  const res = session.res;
   if (session.onPreStreamError) {
     res.off("error", session.onPreStreamError);
     session.onPreStreamError = null;
   }
+  if (session.onPreStreamEnd) {
+    res.off("end", session.onPreStreamEnd);
+    session.onPreStreamEnd = null;
+  }
+  if (session.onPreStreamClose) {
+    res.off("close", session.onPreStreamClose);
+    session.onPreStreamClose = null;
+  }
   let written = writeMode === "a" ? Number(existingBytes || 0) : 0;
+  let flushedWritten = written;
   let unreportedDeltaBytes = 0;
 
   let preAllocated = false;
@@ -311,13 +360,18 @@ async function startStream(msg) {
       id,
       message: String(err && err.message ? err.message : err),
       code: err && err.code ? String(err.code) : "",
-      written,
+      written: flushedWritten,
       finalDeltaBytes: 0
     });
     return;
   }
 
   if (session.closed) return;
+
+  session.targetPath = targetPath;
+  session.preAllocated = preAllocated;
+  session.preAllocateBytes = Number(preAllocateBytes || 0);
+  session.flushedWritten = flushedWritten;
 
   const stream = fs.createWriteStream(targetPath, {
     flags: preAllocated ? "r+" : writeMode,
@@ -359,19 +413,46 @@ async function startStream(msg) {
   session.updateResumeState = updateResumeState;
 
   function failStream(message, code, isHtmlBody) {
-    if (session.closed) return;
+    if (session.closed || session.failing) return;
+    session.failing = true;
     const finalDelta = unreportedDeltaBytes;
     unreportedDeltaBytes = 0;
-    cleanupSession(id);
-    post({
-      type: "error",
-      id,
-      message: String(message || "Download fehlgeschlagen"),
-      code: code ? String(code) : "",
-      isHtmlBody: Boolean(isHtmlBody),
-      written,
-      finalDeltaBytes: finalDelta
-    });
+    const committedWritten = flushedWritten;
+    if (session.progressTimer) { clearInterval(session.progressTimer); session.progressTimer = null; }
+    if (session.stallTimer) { clearTimeout(session.stallTimer); session.stallTimer = null; }
+    if (session.limitTimer) { clearTimeout(session.limitTimer); session.limitTimer = null; }
+    clearDrainTimer();
+    try { res.removeAllListeners("data"); } catch {}
+    const activeStream = session.stream;
+    const emitError = async () => {
+      if (!isHtmlBody && preAllocated && committedWritten < preAllocateBytes) {
+        await fs.promises.truncate(targetPath, committedWritten).catch(() => {});
+      }
+      if (session.closed) return;
+      cleanupSession(id);
+      post({
+        type: "error",
+        id,
+        message: String(message || "Download fehlgeschlagen"),
+        code: code ? String(code) : "",
+        isHtmlBody: Boolean(isHtmlBody),
+        written: committedWritten,
+        finalDeltaBytes: finalDelta
+      });
+    };
+    if (activeStream && !activeStream.closed) {
+      let settled = false;
+      const doneClose = () => {
+        if (settled) return;
+        settled = true;
+        void emitError();
+      };
+      activeStream.once("close", doneClose);
+      setTimeout(doneClose, 1500);
+      try { activeStream.destroy(); } catch { doneClose(); }
+    } else {
+      void emitError();
+    }
   }
   session.onReqError = (err) => {
     if (finishing || session.closed) return;
@@ -433,6 +514,10 @@ async function startStream(msg) {
         failStream(err.message || String(err), err.code, false);
         return;
       }
+      if (!err) {
+        flushedWritten += toWrite;
+        session.flushedWritten = flushedWritten;
+      }
       maybeLeaveDiskBackpressure();
     });
     if (!ok) {
@@ -462,13 +547,21 @@ async function startStream(msg) {
       emittedDone = true;
       const finalDelta = unreportedDeltaBytes;
       unreportedDeltaBytes = 0;
-      cleanupSession(id);
-      post({
-        type: "done",
-        id,
-        written,
-        finalDeltaBytes: finalDelta
-      });
+      const finishPost = () => {
+        if (session.closed) return;
+        cleanupSession(id);
+        post({
+          type: "done",
+          id,
+          written,
+          finalDeltaBytes: finalDelta
+        });
+      };
+      if (preAllocated && written < preAllocateBytes) {
+        fs.promises.truncate(targetPath, written).catch(() => {}).finally(finishPost);
+        return;
+      }
+      finishPost();
     };
     stream.once("finish", () => {
       streamFinished = true;
@@ -622,6 +715,7 @@ async function startStream(msg) {
       type: "progress",
       id,
       written,
+      diskWritten: flushedWritten,
       deltaBytes: delta,
       speedBps: diskBusy || waitingForData || session.pausedByMain ? 0 : currentSpeedBps,
       diskBusy,
@@ -629,6 +723,15 @@ async function startStream(msg) {
       idleForMs: waitingForData ? now - lastDataAt : 0
     });
   }, Math.max(100, Number(progressIntervalMs) || 200));
+
+  if (alreadyEndedBeforeStream || res.readableEnded) {
+    completeDownload();
+    return;
+  }
+  if (res.destroyed && !res.complete) {
+    failStream("Verbindung vorzeitig getrennt", "ECONNRESET", false);
+    return;
+  }
 
   updateResumeState();
 }
@@ -657,6 +760,19 @@ parentPort.on("message", (msg) => {
       s.speedLimitBps = Number(msg.speedLimitBps) || 0;
     }
   } else if (msg.type === "cancel") {
+    const s = sessions.get(msg.id);
+    const activeStream = s && s.stream;
+    const shouldTruncate = Boolean(s && s.preAllocated && s.targetPath && s.flushedWritten < s.preAllocateBytes);
+    const truncatePath = s ? s.targetPath : "";
+    const truncateSize = s ? s.flushedWritten : 0;
+    if (shouldTruncate && activeStream && !activeStream.closed) {
+      activeStream.once("close", () => {
+        fs.promises.truncate(truncatePath, truncateSize).catch(() => {});
+      });
+    }
     cleanupSession(msg.id);
+    if (shouldTruncate && (!activeStream || activeStream.closed)) {
+      fs.promises.truncate(truncatePath, truncateSize).catch(() => {});
+    }
   }
 });

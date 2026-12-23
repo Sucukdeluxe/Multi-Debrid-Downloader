@@ -8,6 +8,7 @@ export interface WorkerDownloadHeaders {
 
 export interface WorkerStreamProgress {
   written: number;
+  diskWritten: number;
   deltaBytes: number;
   speedBps: number;
   diskBusy: boolean;
@@ -63,6 +64,7 @@ interface WorkerMessage {
   code?: string;
   isHtmlBody?: boolean;
   written?: number;
+  diskWritten?: number;
   deltaBytes?: number;
   finalDeltaBytes?: number;
   speedBps?: number;
@@ -133,6 +135,7 @@ function handleWorkerMessage(msg: WorkerMessage): void {
   if (msg.type === "progress") {
     session.onProgress?.({
       written: Number(msg.written || 0),
+      diskWritten: Number(msg.diskWritten ?? msg.written ?? 0),
       deltaBytes: Number(msg.deltaBytes || 0),
       speedBps: Number(msg.speedBps || 0),
       diskBusy: Boolean(msg.diskBusy),
