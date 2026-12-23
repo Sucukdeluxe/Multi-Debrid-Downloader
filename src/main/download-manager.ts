@@ -158,6 +158,62 @@ const ACCOUNT_SWITCH_RECHECK_MS = 2 * 60_000;
 const ACCOUNT_SWITCH_MIN_BYTES_PER_SECOND = 3 * 1024 * 1024;
 const ACCOUNT_SWITCH_MIN_REMAINING_SECONDS = 60;
 
+const HTML_FILE_EXT_RE = /\.(?:html?|xhtml|mhtml|shtml)$/i;
+const HTML_DOWNLOAD_PREFIX_RE = /^\s*(?:<script\b[\s\S]{0,256}<\/script>\s*)*(?:<!doctype\s+html\b|<html\b)/i;
+
+function expectsHtmlFile(nameOrPath: string): boolean {
+  return HTML_FILE_EXT_RE.test(String(nameOrPath || "").trim());
+}
+
+function looksLikeHtmlDownloadPrefix(buf: Buffer | Uint8Array): boolean {
+  if (!buf || buf.length === 0) return false;
+  const prefix = Buffer.from(buf.subarray(0, Math.min(buf.length, 512))).toString("utf8");
+  return HTML_DOWNLOAD_PREFIX_RE.test(prefix);
+}
+
+function isUnresolvedSourceFileName(name: string, sourceUrl: string): boolean {
+  const cleaned = sanitizeFilename(name || "");
+  if (!cleaned || looksLikeOpaqueFilename(cleaned)) {
+    return true;
+  }
+  if (!path.parse(cleaned).ext) {
+    if (
+      isDdownloadLink(sourceUrl)
+      && !filenameFromDdownloadUrlPath(sourceUrl)
+      && cleaned.toLowerCase() === filenameFromUrl(sourceUrl).toLowerCase()
+    ) {
+      return true;
+    }
+    if (/^[a-z0-9]{8,20}$/i.test(cleaned) && /[a-z]/i.test(cleaned) && /\d/.test(cleaned)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function shouldReplaceItemFileName(currentName: string, candidateName: string, sourceUrl: string): boolean {
+  const candidate = sanitizeFilename(candidateName || "");
+  if (!candidate || candidate.toLowerCase() === "download.bin") {
+    return false;
+  }
+  const current = sanitizeFilename(currentName || "");
+  if (candidate === current) {
+    return false;
+  }
+  if (isUnresolvedSourceFileName(candidate, sourceUrl)) {
+    return false;
+  }
+  if (current && !isUnresolvedSourceFileName(current, sourceUrl)) {
+    if (isMultipartSeparatorDriftOnly(current, candidate)) {
+      return false;
+    }
+    if (Boolean(path.parse(current).ext) && !path.parse(candidate).ext) {
+      return false;
+    }
+  }
+  return true;
+}
+
 const DOWNLOAD_ACCOUNT_PROVIDERS: readonly DebridProvider[] = [
   "realdebrid",
   "megadebrid-api",
@@ -13717,9 +13773,18 @@ export class DownloadManager extends EventEmitter {
         if (!usedCachedDirectLink) {
           item.retries += unrestricted.retriesUsed;
         }
-        const unrestrictedFileName = sanitizeFilename(unrestricted.fileName || filenameFromUrl(item.url));
-        if (!looksLikeOpaqueFilename(unrestrictedFileName) || looksLikeOpaqueFilename(item.fileName)) {
-          item.fileName = unrestrictedFileName;
+        const fileNameCandidates = [
+          unrestricted.fileName || "",
+          unrestricted.directUrl ? filenameFromUrl(unrestricted.directUrl) : ""
+        ];
+        for (const candidate of fileNameCandidates) {
+          if (shouldReplaceItemFileName(item.fileName || "", candidate, item.url)) {
+            item.fileName = sanitizeFilename(candidate);
+            break;
+          }
+        }
+        if (!item.fileName) {
+          item.fileName = sanitizeFilename(filenameFromUrl(item.url));
         }
         let directHost = "";
         try {
@@ -14803,6 +14868,30 @@ export class DownloadManager extends EventEmitter {
       }
       const suspiciousResumeFootprint = existingBytes > 0
         && existingBytes > persistedBytes + preallocMismatchThreshold;
+      if (existingBytes > 0 && !expectsHtmlFile(item.fileName || effectiveTargetPath)) {
+        try {
+          const fh = await fs.promises.open(effectiveTargetPath, "r");
+          try {
+            const headBuf = Buffer.alloc(Math.min(512, existingBytes));
+            const readRes = await fh.read(headBuf, 0, headBuf.length, 0);
+            if (looksLikeHtmlDownloadPrefix(headBuf.subarray(0, readRes.bytesRead))) {
+              await fh.close();
+              await fs.promises.rm(effectiveTargetPath, { force: true });
+              this.dropItemContribution(active.itemId);
+              existingBytes = 0;
+              item.downloadedBytes = 0;
+              item.progressPercent = 0;
+              logAttemptEvent("WARN", "HTML-Teil-Datei vor Resume verworfen", {
+                attempt,
+                targetPath: effectiveTargetPath
+              });
+            }
+          } finally {
+            await fh.close().catch(() => undefined);
+          }
+        } catch {
+        }
+      }
       const headers: Record<string, string> = {};
       if (existingBytes > 0) {
         headers.Range = `bytes=${existingBytes}-`;
@@ -15162,6 +15251,23 @@ export class DownloadManager extends EventEmitter {
         throw new Error(lastError);
       }
 
+      const responseContentType = String(response.headers.get("content-type") || "").toLowerCase();
+      if (
+        (responseContentType.includes("text/html") || responseContentType.includes("application/xhtml+xml"))
+        && !expectsHtmlFile(item.fileName || effectiveTargetPath)
+      ) {
+        try {
+          await response.body?.cancel();
+        } catch {
+        }
+        logAttemptEvent("WARN", "HTML-Antwort statt Dateidownload abgelehnt", {
+          attempt,
+          contentType: responseContentType,
+          directUrl
+        });
+        throw new Error("direct_link_retry_exhausted:unexpected_html_response");
+      }
+
       const acceptRanges = (response.headers.get("accept-ranges") || "").toLowerCase().includes("bytes");
       let preAllocated = false;
       let written = 0;
@@ -15169,12 +15275,7 @@ export class DownloadManager extends EventEmitter {
         if (existingBytes === 0) {
           const rawHeaderName = parseContentDispositionFilename(response.headers.get("content-disposition")).trim();
           const fromHeader = rawHeaderName ? sanitizeFilename(rawHeaderName) : "";
-          if (
-            fromHeader
-            && !looksLikeOpaqueFilename(fromHeader)
-            && fromHeader !== item.fileName
-            && !isMultipartSeparatorDriftOnly(item.fileName || "", fromHeader)
-          ) {
+          if (fromHeader && shouldReplaceItemFileName(item.fileName || "", fromHeader, item.url)) {
             const pkg = this.session.packages[item.packageId];
             if (pkg) {
               this.releaseTargetPath(item.id);
@@ -15373,16 +15474,12 @@ export class DownloadManager extends EventEmitter {
         const stallTimeoutMs = getDownloadStallTimeoutMs();
         const drainTimeoutMs = Math.max(30000, Math.min(300000, stallTimeoutMs > 0 ? stallTimeoutMs * 12 : 120000));
         let lastDiskBusyEmitAt = 0;
-        let diskBusySince = 0;
         const diskBusyStatusVisible = (nowTick: number): boolean => {
           const blockedSince = active.blockedOnDiskSince || 0;
-          if (blockedSince > 0 && nowTick - blockedSince >= DISK_BUSY_STATUS_THRESHOLD_MS) {
-            return true;
-          }
-          return diskBusySince > 0 && nowTick - diskBusySince >= DISK_BUSY_STATUS_THRESHOLD_MS;
+          return Boolean(active.blockedOnDiskWrite) && blockedSince > 0 && nowTick - blockedSince >= DISK_BUSY_STATUS_THRESHOLD_MS;
         };
 
-        const waitDrain = (): Promise<void> => new Promise((resolve, reject) => {
+        const awaitDiskWrite = (waitPromise: Promise<void>): Promise<void> => new Promise((resolve, reject) => {
           if (active.abortController.signal.aborted) {
             reject(new Error(`aborted:${active.abortReason}`));
             return;
@@ -15390,33 +15487,37 @@ export class DownloadManager extends EventEmitter {
 
           active.blockedOnDiskWrite = true;
           active.blockedOnDiskSince = nowMs();
-          if (item.status !== "paused" && !this.session.paused) {
-            const nowTick = nowMs();
-              if (diskBusyStatusVisible(nowTick) && nowTick - lastDiskBusyEmitAt >= 1200) {
-                item.status = "downloading";
-                item.speedBps = 0;
-                item.fullStatus = "Warte auf Festplatte";
-                item.updatedAt = nowTick;
-                this.emitState();
-                lastDiskBusyEmitAt = nowTick;
-                logAttemptEvent("WARN", "Schreibtask wartet auf Festplatte", {
-                  attempt,
-                  writableLength: stream.writableLength
-                });
-              }
-            }
 
           let settled = false;
-          let timeoutId: NodeJS.Timeout | null = setTimeout(() => {
-            if (settled) {
-              return;
+          let statusTimer: NodeJS.Timeout | null = setTimeout(() => {
+            if (settled || active.abortController.signal.aborted) return;
+            if (item.status === "paused" || this.session.paused) return;
+            const nowTick = nowMs();
+            if (nowTick - lastDiskBusyEmitAt >= 1200) {
+              item.status = "downloading";
+              item.speedBps = 0;
+              item.fullStatus = "Warte auf Festplatte";
+              item.updatedAt = nowTick;
+              this.emitState();
+              lastDiskBusyEmitAt = nowTick;
+              logAttemptEvent("WARN", "Schreibtask wartet auf Festplatte", {
+                attempt,
+                writableLength: stream.writableLength
+              });
             }
+          }, DISK_BUSY_STATUS_THRESHOLD_MS);
+          let timeoutId: NodeJS.Timeout | null = setTimeout(() => {
+            if (settled) return;
             settled = true;
             cleanup();
             reject(new Error("write_drain_timeout"));
           }, drainTimeoutMs);
 
           const cleanup = (): void => {
+            if (statusTimer) {
+              clearTimeout(statusTimer);
+              statusTimer = null;
+            }
             if (timeoutId) {
               clearTimeout(timeoutId);
               timeoutId = null;
@@ -15427,46 +15528,51 @@ export class DownloadManager extends EventEmitter {
             if (wasBlocked) {
               active.lastProgressAt = nowMs();
             }
-            stream.off("drain", onDrain);
-            stream.off("error", onError);
             active.abortController.signal.removeEventListener("abort", onAbort);
           };
 
-          const onDrain = (): void => {
-            if (settled) {
-              return;
-            }
-            settled = true;
-            cleanup();
-            resolve();
-          };
-          const onError = (streamError: Error): void => {
-            if (settled) {
-              return;
-            }
-            settled = true;
-            cleanup();
-            reject(streamError);
-          };
           const onAbort = (): void => {
-            if (settled) {
-              return;
-            }
+            if (settled) return;
             settled = true;
             cleanup();
             reject(new Error(`aborted:${active.abortReason}`));
           };
 
-          stream.once("drain", onDrain);
-          stream.once("error", onError);
           active.abortController.signal.addEventListener("abort", onAbort, { once: true });
+          waitPromise.then(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve();
+          }, (writeError) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(writeError);
+          });
         });
+
+        const waitDrain = (): Promise<void> => {
+          let onDrain!: () => void;
+          let onError!: (err: Error) => void;
+          const drainPromise = new Promise<void>((resolve, reject) => {
+            onDrain = () => resolve();
+            onError = (err: Error) => reject(err);
+            stream.once("drain", onDrain);
+            stream.once("error", onError);
+          });
+          return awaitDiskWrite(drainPromise).finally(() => {
+            stream.off("drain", onDrain);
+            stream.off("error", onError);
+          });
+        };
 
         let activeWriteBuf = Buffer.allocUnsafe(WRITE_BUFFER_SIZE);
         let spareWriteBuf = Buffer.allocUnsafe(WRITE_BUFFER_SIZE);
         let writeBufPos = 0;
         let lastFlushAt = nowMs();
         let pendingWriteFlush: Promise<void> | null = null;
+        let pendingWriteSettled = true;
         let pendingDirectTrafficBytes = 0;
         let lastDirectTrafficFlushAt = nowMs();
         const DIRECT_TRAFFIC_BATCH_BYTES = 256 * 1024;
@@ -15492,8 +15598,14 @@ export class DownloadManager extends EventEmitter {
 
         const alignedFlush = async (final = false): Promise<void> => {
           if (pendingWriteFlush) {
-            await pendingWriteFlush;
+            const currentPending = pendingWriteFlush;
+            if (pendingWriteSettled) {
+              await currentPending;
+            } else {
+              await awaitDiskWrite(currentPending);
+            }
             pendingWriteFlush = null;
+            pendingWriteSettled = true;
           }
           if (writeBufPos === 0) return;
           let toWrite = writeBufPos;
@@ -15511,12 +15623,14 @@ export class DownloadManager extends EventEmitter {
           const slice = flushBuf.subarray(0, toWrite);
           let writeCallbackDone!: () => void;
           let writeCallbackFail!: (err: Error) => void;
+          pendingWriteSettled = false;
           const writePromise = new Promise<void>((resolve, reject) => {
             writeCallbackDone = resolve;
             writeCallbackFail = reject;
           });
           writePromise.catch(() => {});
           const ok = stream.write(slice, (err) => {
+            pendingWriteSettled = true;
             if (err) {
               writeCallbackFail(err);
             } else {
@@ -15528,8 +15642,14 @@ export class DownloadManager extends EventEmitter {
             await waitDrain();
           }
           if (final && pendingWriteFlush) {
-            await pendingWriteFlush;
+            const finalPending = pendingWriteFlush;
+            if (pendingWriteSettled) {
+              await finalPending;
+            } else {
+              await awaitDiskWrite(finalPending);
+            }
             pendingWriteFlush = null;
+            pendingWriteSettled = true;
           }
           lastFlushAt = nowMs();
         };
@@ -15655,6 +15775,19 @@ export class DownloadManager extends EventEmitter {
               }
 
               const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+              if (existingBytes === 0 && written === 0 && !expectsHtmlFile(item.fileName || effectiveTargetPath) && looksLikeHtmlDownloadPrefix(buffer)) {
+                try { await reader.cancel(); } catch { }
+                stream.destroy();
+                try { await fs.promises.rm(effectiveTargetPath, { force: true }); } catch { }
+                this.dropItemContribution(active.itemId);
+                item.downloadedBytes = 0;
+                item.progressPercent = 0;
+                logAttemptEvent("WARN", "HTML-Body im Download-Stream abgelehnt", {
+                  attempt,
+                  directUrl
+                });
+                throw new Error("direct_link_retry_exhausted:unexpected_html_body");
+              }
               await this.applySpeedLimit(buffer.length, windowBytes, windowStarted, active);
               if (active.abortController.signal.aborted) {
                 throw new Error(`aborted:${active.abortReason}`);
@@ -15673,28 +15806,6 @@ export class DownloadManager extends EventEmitter {
               }
               if (writeBufPos > 0 && nowMs() - lastFlushAt >= WRITE_FLUSH_TIMEOUT_MS) {
                 await alignedFlush(false);
-              }
-
-              if (stream.writableLength > 0) {
-                if (diskBusySince === 0) diskBusySince = nowMs();
-                const busyMs = nowMs() - diskBusySince;
-                if (busyMs >= DISK_BUSY_STATUS_THRESHOLD_MS && item.status !== "paused" && !this.session.paused) {
-                  const nowTick = nowMs();
-                  if (nowTick - lastDiskBusyEmitAt >= 1200) {
-                    item.status = "downloading";
-                    item.speedBps = 0;
-                    item.fullStatus = "Warte auf Festplatte";
-                    item.updatedAt = nowTick;
-                    this.emitState();
-                    lastDiskBusyEmitAt = nowTick;
-                    logAttemptEvent("WARN", "Festplatten-Backpressure erkannt", {
-                      attempt,
-                      busyMs
-                    });
-                  }
-                }
-              } else {
-                diskBusySince = 0;
               }
 
               written += buffer.length;
@@ -15958,10 +16069,15 @@ export class DownloadManager extends EventEmitter {
           throw new Error(`disk_write_wait:${diskWaitReason}`);
         }
         if (
-          normalizedLastError.startsWith("range_ignored_on_resume:")
+          normalizedLastError.startsWith("direct_link_retry_exhausted:")
+          || normalizedLastError.startsWith("range_ignored_on_resume:")
           || normalizedLastError.startsWith("range_mismatch_on_resume:")
         ) {
-          throw new Error(`direct_link_retry_exhausted:${normalizedLastError}`);
+          throw new Error(
+            normalizedLastError.startsWith("direct_link_retry_exhausted:")
+              ? normalizedLastError
+              : `direct_link_retry_exhausted:${normalizedLastError}`
+          );
         }
         if (attempt < maxAttempts && written > existingBytes && shouldRewindResumeTail(normalizedLastError)) {
           resumeRewindBytesNextAttempt = Math.max(resumeRewindBytesNextAttempt, RESUME_REWIND_BYTES);

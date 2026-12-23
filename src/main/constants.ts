@@ -23,7 +23,7 @@ export const WRITE_FLUSH_TIMEOUT_MS = 2000;
 export const ALLOCATION_UNIT_SIZE = 4096;
 export const STREAM_HIGH_WATER_MARK = 2 * 1024 * 1024;
 export const DISK_BUSY_THRESHOLD_MS = 300;
-export const DISK_BUSY_STATUS_THRESHOLD_MS = 500;
+export const DISK_BUSY_STATUS_THRESHOLD_MS = 1500;
 
 export const SAMPLE_DIR_NAMES = new Set(["sample", "samples"]);
 export const SAMPLE_VIDEO_EXTENSIONS = new Set([".mkv", ".mp4", ".avi", ".mov", ".wmv", ".m4v", ".ts", ".m2ts", ".webm"]);

@@ -8,7 +8,7 @@ import { isDebridLinkApiKeyDailyLimitReached, isMegaDebridAccountDisabled, isMeg
 import { isMegaDebridResolveFailure, germanMegaDebridResolveReason } from "../shared/mega-debrid-errors";
 import { APP_VERSION, REQUEST_RETRIES } from "./constants";
 import { DEEPBRID_ACCOUNT_ID, DeepbridClient } from "./deepbrid";
-import { parseBareDdownloadXfssValue, parseDdownloadCookieInput, probeDdownloadCookieHeader } from "./ddownload-web";
+import { applyDdownloadSrvCookie, clearDdownloadSrvCookie, rememberDdownloadSrvCookie, resolveDdownloadCookieHeader } from "./ddownload-web";
 import { pruneAccountRuntimeSession, recordAccountRuntimeAttempt, recordAccountRuntimeFailure, recordAccountRuntimeSuccess, resetAccountRuntimeSessionForProvider } from "./account-runtime";
 import { logger } from "./logger";
 import { pruneRealDebridDownloadRejections, refusesRealDebridDownload, resetRealDebridDownloadRejections } from "./realdebrid-download-rejections";
@@ -4374,6 +4374,51 @@ export async function checkDdownloadOnline(link: string, signal?: AbortSignal): 
   return null;
 }
 
+const DDOWNLOAD_MAX_UNRESTRICT_ATTEMPTS = 6;
+
+function pickDdownloadResolvedFilename(candidates: readonly string[], fileCode: string): string {
+  const normalizedCode = fileCode.trim().toLowerCase();
+  for (const candidate of candidates) {
+    const normalized = normalizePublicHosterFilename(candidate);
+    if (!normalized) continue;
+    const lower = normalized.toLowerCase();
+    if (lower === "download.bin" || lower === normalizedCode || lower === `${normalizedCode}.html`) continue;
+    if (!/\.[a-z0-9]{1,8}$/i.test(normalized) && /^[a-z0-9]{8,20}$/i.test(normalized) && /[a-z]/i.test(normalized) && /\d/.test(normalized)) {
+      continue;
+    }
+    return normalized;
+  }
+  return "";
+}
+
+function classifyDdownloadDirectUrl(rawUrl: string): "direct" | "login" | "payments" | "webpage" {
+  let parsed: URL;
+  try {
+    parsed = new URL(String(rawUrl || "").trim());
+  } catch {
+    return "webpage";
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return "webpage";
+  }
+  const host = parsed.hostname.toLowerCase();
+  const pathname = parsed.pathname.toLowerCase();
+  const op = (parsed.searchParams.get("op") || "").toLowerCase();
+  const isPortalHost = host === "ddownload.com" || host === "www.ddownload.com" || host === "ddl.to" || host === "www.ddl.to";
+  if (isPortalHost) {
+    if (op === "login" || /^\/login(?:\.html)?$/i.test(pathname)) {
+      return "login";
+    }
+    if (op === "payments" || /^\/(?:pricing|premium|upgrade|register|faq)(?:\/|$)/i.test(pathname)) {
+      return "payments";
+    }
+    if (!pathname.startsWith("/d/")) {
+      return "webpage";
+    }
+  }
+  return "direct";
+}
+
 class DdownloadClient {
   private login: string;
   private password: string;
@@ -4388,28 +4433,21 @@ class DdownloadClient {
 
   private async ensureCookies(signal?: AbortSignal): Promise<void> {
     if (this.cookies) {
+      this.cookies = applyDdownloadSrvCookie(this.cookies);
       return;
     }
-    const explicitCookie = parseDdownloadCookieInput(this.password);
-    if (explicitCookie) {
-      this.cookies = explicitCookie;
+    const resolved = await resolveDdownloadCookieHeader(this.password, this.login, signal);
+    if (resolved.cookieHeader) {
+      this.cookies = applyDdownloadSrvCookie(resolved.cookieHeader);
       return;
     }
-    const bareCookie = parseBareDdownloadXfssValue(this.password);
-    if (bareCookie) {
-      const bareStatus = await probeDdownloadCookieHeader(bareCookie, this.login, signal);
-      if (bareStatus.valid) {
-        this.cookies = bareCookie;
-        return;
-      }
-      if (/HTTP 403/i.test(bareStatus.message)) {
-        throw new Error("DDownload: Zugriff über Proxy blockiert (HTTP 403) - Proxy-Download deaktivieren");
-      }
+    if (resolved.status && /HTTP 403/i.test(resolved.status.message)) {
+      throw new Error("DDownload: Zugriff über Proxy blockiert (HTTP 403) - Proxy-Download deaktivieren");
     }
     if (this.cookieProvider) {
       const sessionCookie = String(await this.cookieProvider()).trim();
       if (sessionCookie) {
-        this.cookies = sessionCookie;
+        this.cookies = applyDdownloadSrvCookie(sessionCookie);
         return;
       }
     }
@@ -4462,7 +4500,8 @@ class DdownloadClient {
     if (!xfss) {
       throw new Error("DDownload Login fehlgeschlagen (kein Session-Cookie)");
     }
-    this.cookies = [loginCookie, xfss].filter((c): c is string => Boolean(c)).map((c) => c.split(";")[0]).join("; ");
+    const baseCookie = [loginCookie, xfss].filter((c): c is string => Boolean(c)).map((c) => c.split(";")[0]).join("; ");
+    this.cookies = rememberDdownloadSrvCookie(baseCookie, setCookies);
   }
 
   public async unrestrictLink(link: string, signal?: AbortSignal): Promise<UnrestrictedLink> {
@@ -4471,18 +4510,21 @@ class DdownloadClient {
       throw new Error("Kein DDownload-Link");
     }
     const fileCode = match[1];
+    const maxAttempts = Math.max(REQUEST_RETRIES, DDOWNLOAD_MAX_UNRESTRICT_ATTEMPTS);
     let lastError = "";
+    let loginRedirectCount = 0;
 
-    for (let attempt = 1; attempt <= REQUEST_RETRIES; attempt += 1) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
         if (signal?.aborted) throw new Error("aborted:debrid");
 
         await this.ensureCookies(signal);
+        const requestCookie = applyDdownloadSrvCookie(this.cookies);
 
         const filePageRes = await fetch(`${DDOWNLOAD_WEB_BASE}/${fileCode}`, {
           headers: {
             "User-Agent": DDOWNLOAD_WEB_UA,
-            Cookie: this.cookies
+            Cookie: requestCookie
           },
           redirect: "manual",
           signal: withTimeoutSignal(signal, API_TIMEOUT_MS)
@@ -4493,16 +4535,34 @@ class DdownloadClient {
           throw new Error("DDownload: Zugriff über Proxy blockiert (HTTP 403) - Proxy-Download deaktivieren");
         }
 
+        const filePageSetCookies = filePageRes.headers.getSetCookie?.() || [];
         if (filePageRes.status >= 300 && filePageRes.status < 400) {
-          const directUrl = filePageRes.headers.get("location") || "";
+          const location = filePageRes.headers.get("location") || "";
           try { await filePageRes.text(); } catch { }
-          if (/\/login(?:\.html)?(?:\?|$)/i.test(directUrl)) {
+          let directUrl = "";
+          try {
+            directUrl = location ? new URL(location, `${DDOWNLOAD_WEB_BASE}/${fileCode}`).toString() : "";
+          } catch {
+            directUrl = "";
+          }
+          const kind = classifyDdownloadDirectUrl(directUrl);
+          if (kind === "login") {
+            loginRedirectCount += 1;
+            this.cookies = clearDdownloadSrvCookie(this.cookies);
+            if (loginRedirectCount < 3 && attempt < maxAttempts) {
+              throw new Error("DDownload: Temporäre Login-Weiterleitung (Retry)");
+            }
             this.cookies = "";
             throw new Error("DDownload: Sitzung abgelaufen - bitte in den Accounts über 'Login' neu anmelden");
           }
-          if (directUrl && /^https?:\/\//i.test(directUrl)) {
+          if (kind === "payments") {
+            this.cookies = clearDdownloadSrvCookie(this.cookies);
+            throw new Error("DDownload: Temporäre Weiterleitung auf Zahlungsseite (?op=payments)");
+          }
+          if (kind === "direct") {
+            this.cookies = rememberDdownloadSrvCookie(this.cookies, filePageSetCookies);
             return {
-              fileName: filenameFromUrl(directUrl) || filenameFromDdownloadUrlPath(link) || filenameFromUrl(link),
+              fileName: pickDdownloadResolvedFilename([filenameFromUrl(directUrl), filenameFromDdownloadUrlPath(link)], fileCode),
               directUrl,
               fileSize: null,
               retriesUsed: attempt - 1,
@@ -4510,6 +4570,8 @@ class DdownloadClient {
               bypassProxySegments: true
             };
           }
+          this.cookies = clearDdownloadSrvCookie(this.cookies);
+          throw new Error("DDownload: Unerwartete Weiterleitung auf Webseite");
         }
 
         const html = await filePageRes.text();
@@ -4520,7 +4582,7 @@ class DdownloadClient {
 
         const idVal = html.match(/name=["']id["'][^>]*value=["']([^"']+)["']/i)?.[1] || fileCode;
         const randVal = html.match(/name=["']rand["'][^>]*value=["']([^"']+)["']/i)?.[1] || "";
-        const fileName = extractDdownloadFilenameFromHtml(html) || filenameFromDdownloadUrlPath(link) || filenameFromUrl(link);
+        const pageFileName = extractDdownloadFilenameFromHtml(html) || filenameFromDdownloadUrlPath(link);
         const sizeMatch = html.match(/class=["'][^"']*dk-dl-size[^"']*["'][^>]*>([^<]+)</i)
           || html.match(/(?:File\s*size|Dateigröße)\s*[:\-]?\s*<[^>]*>([^<]+)</i);
         const fileSize = parseDdownloadFileSize(sizeMatch?.[1]);
@@ -4539,7 +4601,7 @@ class DdownloadClient {
           headers: {
             "User-Agent": DDOWNLOAD_WEB_UA,
             "Content-Type": "application/x-www-form-urlencoded",
-            Cookie: this.cookies,
+            Cookie: applyDdownloadSrvCookie(this.cookies),
             Referer: `${DDOWNLOAD_WEB_BASE}/${fileCode}`
           },
           body: dlBody.toString(),
@@ -4552,16 +4614,34 @@ class DdownloadClient {
           throw new Error("DDownload: Zugriff über Proxy blockiert (HTTP 403) - Proxy-Download deaktivieren");
         }
 
+        const dlSetCookies = dlRes.headers.getSetCookie?.() || [];
         if (dlRes.status >= 300 && dlRes.status < 400) {
-          const directUrl = dlRes.headers.get("location") || "";
+          const location = dlRes.headers.get("location") || "";
           try { await dlRes.text(); } catch { }
-          if (/\/login(?:\.html)?(?:\?|$)/i.test(directUrl)) {
+          let directUrl = "";
+          try {
+            directUrl = location ? new URL(location, `${DDOWNLOAD_WEB_BASE}/${fileCode}`).toString() : "";
+          } catch {
+            directUrl = "";
+          }
+          const kind = classifyDdownloadDirectUrl(directUrl);
+          if (kind === "login") {
+            loginRedirectCount += 1;
+            this.cookies = clearDdownloadSrvCookie(this.cookies);
+            if (loginRedirectCount < 3 && attempt < maxAttempts) {
+              throw new Error("DDownload: Temporäre Login-Weiterleitung (Retry)");
+            }
             this.cookies = "";
             throw new Error("DDownload: Sitzung abgelaufen - bitte in den Accounts über 'Login' neu anmelden");
           }
-          if (directUrl && /^https?:\/\//i.test(directUrl)) {
+          if (kind === "payments") {
+            this.cookies = clearDdownloadSrvCookie(this.cookies);
+            throw new Error("DDownload: Temporäre Weiterleitung auf Zahlungsseite (?op=payments)");
+          }
+          if (kind === "direct") {
+            this.cookies = rememberDdownloadSrvCookie(this.cookies, dlSetCookies);
             return {
-              fileName: fileName || filenameFromUrl(directUrl),
+              fileName: pickDdownloadResolvedFilename([pageFileName, filenameFromUrl(directUrl)], fileCode),
               directUrl,
               fileSize,
               retriesUsed: attempt - 1,
@@ -4569,22 +4649,42 @@ class DdownloadClient {
               bypassProxySegments: true
             };
           }
+          this.cookies = clearDdownloadSrvCookie(this.cookies);
+          throw new Error("DDownload: Unerwartete Weiterleitung auf Webseite");
         }
 
         const dlHtml = await dlRes.text();
-        const directMatch = dlHtml.match(/https?:\/\/[a-z0-9.-]+\.(?:dstorage\.org|ddlstorage\.com|ddownload\.com|ddl\.to|ucdn\.to)\/d\/[^\s"'<>]+/i)
-          || dlHtml.match(/https?:\/\/[a-z0-9-]+\.(?:dstorage\.org|ddlstorage\.com|ucdn\.to)\/[^\s"'<>]+/i)
+        const directMatch = dlHtml.match(/https?:\/\/[a-z0-9.-]+\.(?:zeuscdn\.org|dstorage\.org|ddlstorage\.com|ddownload\.com|ddl\.to|ucdn\.to)(?::\d+)?\/d\/[^\s"'<>]+/i)
+          || dlHtml.match(/https?:\/\/[a-z0-9.-]+\.(?:zeuscdn\.org|dstorage\.org|ddlstorage\.com|ucdn\.to)(?::\d+)?\/[^\s"'<>]+/i)
+          || dlHtml.match(/https?:\/\/[a-z0-9.-]+(?::\d+)?\/d\/[a-z0-9_-]{20,}\/[^\s"'<>]+/i)
           || dlHtml.match(/<a[^>]+(?:class=["'][^"']*(?:btn-download|direct[-_]?link|downloadbtn)[^"']*["']|id=["'](?:downloadbtn|direct_link)["'])[^>]+href=["'](https?:\/\/[^"']+)["']/i);
         const resolvedUrl = directMatch?.[1] || directMatch?.[0] || "";
-        if (resolvedUrl && !/ddownload\.com\/(?:login|register|pricing|premium|faq)/i.test(resolvedUrl)) {
-          return {
-            fileName,
-            directUrl: resolvedUrl,
-            fileSize,
-            retriesUsed: attempt - 1,
-            skipTlsVerify: true,
-            bypassProxySegments: true
-          };
+        if (resolvedUrl) {
+          const resolvedKind = classifyDdownloadDirectUrl(resolvedUrl);
+          if (resolvedKind === "direct") {
+            this.cookies = rememberDdownloadSrvCookie(this.cookies, dlSetCookies);
+            return {
+              fileName: pickDdownloadResolvedFilename([pageFileName, filenameFromUrl(resolvedUrl)], fileCode),
+              directUrl: resolvedUrl,
+              fileSize,
+              retriesUsed: attempt - 1,
+              skipTlsVerify: true,
+              bypassProxySegments: true
+            };
+          }
+          if (resolvedKind === "payments") {
+            this.cookies = clearDdownloadSrvCookie(this.cookies);
+            throw new Error("DDownload: Temporäre Weiterleitung auf Zahlungsseite (?op=payments)");
+          }
+          if (resolvedKind === "login") {
+            loginRedirectCount += 1;
+            this.cookies = clearDdownloadSrvCookie(this.cookies);
+            if (loginRedirectCount < 3 && attempt < maxAttempts) {
+              throw new Error("DDownload: Temporäre Login-Weiterleitung (Retry)");
+            }
+            this.cookies = "";
+            throw new Error("DDownload: Sitzung abgelaufen - bitte in den Accounts über 'Login' neu anmelden");
+          }
         }
 
         const errMatch = dlHtml.match(/class=["'][^"']*\berr\b[^"']*["'][^>]*>([^<]+)</i);
@@ -4602,13 +4702,17 @@ class DdownloadClient {
         if (signal?.aborted || (/aborted/i.test(lastError) && !/timeout/i.test(lastError))) {
           break;
         }
-        if (/login|session|cookie|sitzung|kein download-link/i.test(lastError)) {
+        const isTransientRedirect = /Temporäre Weiterleitung auf Zahlungsseite|Temporäre Login-Weiterleitung|Unerwartete Weiterleitung auf Webseite/i.test(lastError);
+        if (!isTransientRedirect && /login|session|cookie|sitzung|kein download-link/i.test(lastError)) {
           this.cookies = "";
         }
-        if (attempt >= REQUEST_RETRIES || !isRetryableErrorText(lastError)) {
+        if (attempt >= maxAttempts || (!isTransientRedirect && !isRetryableErrorText(lastError))) {
           break;
         }
-        await sleepWithSignal(retryDelay(attempt), signal);
+        const waitMs = isTransientRedirect
+          ? (process.env.VITEST ? 10 : 400 + Math.floor(Math.random() * 400))
+          : retryDelay(attempt);
+        await sleepWithSignal(waitMs, signal);
       }
     }
 

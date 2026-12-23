@@ -360,7 +360,13 @@ export async function checkDdownloadAccount(
   const bareCookie = parseBareDdownloadXfssValue(password);
   if (bareCookie) {
     const bareStatus = await probeDdownloadCookieHeader(bareCookie, trimmedLogin, signal, now);
-    if (bareStatus.valid || /HTTP 403/i.test(bareStatus.message)) {
+    if (
+      bareStatus.valid
+      || bareStatus.checkFailure === "aborted"
+      || bareStatus.checkFailure === "transport"
+      || /HTTP 403/i.test(bareStatus.message)
+      || !trimmedLogin
+    ) {
       return bareStatus;
     }
   }
@@ -430,6 +436,7 @@ export async function checkDdownloadAccount(
     const setCookies = loginAttempt.response.headers.getSetCookie?.() || [];
     const xfss = setCookies.find((c: string) => c.startsWith("xfss="));
     const loginCookie = setCookies.find((c: string) => c.startsWith("login="));
+    const srvCookie = setCookies.find((c: string) => c.startsWith("srv="));
     if (!xfss) {
       const errMatch = loginAttempt.text.match(/class=["'][^"']*err[^"']*["'][^>]*>([^<]+)</i)?.[1]?.trim();
       return {
@@ -437,7 +444,7 @@ export async function checkDdownloadAccount(
         message: errMatch ? `DDownload-Login fehlgeschlagen: ${errMatch}` : "DDownload-Login fehlgeschlagen (kein Session-Cookie)"
       };
     }
-    const cookieHeader = [loginCookie, xfss].filter((c): c is string => Boolean(c)).map((c) => c.split(";")[0]).join("; ");
+    const cookieHeader = [loginCookie, xfss, srvCookie].filter((c): c is string => Boolean(c)).map((c) => c.split(";")[0]).join("; ");
     return probeDdownloadCookieHeader(cookieHeader, trimmedLogin, signal, now);
   } catch (error) {
     const errText = compactErrorText(error);
@@ -498,7 +505,8 @@ export async function checkAllDebridAccounts(
   const checkDeepbrid = Boolean(deepbridApiKey) && (scope === "all" || providerEnabled("deepbrid"));
   const ddownloadLogin = String(settings.ddownloadLogin || "").trim();
   const ddownloadPassword = String(settings.ddownloadPassword || "");
-  const checkDdownload = Boolean(ddownloadLogin && ddownloadPassword) && (scope === "all" || providerEnabled("ddownload"));
+  const hasDdownloadCookie = Boolean(parseDdownloadCookieInput(ddownloadPassword) || parseBareDdownloadXfssValue(ddownloadPassword));
+  const checkDdownload = Boolean((ddownloadLogin && ddownloadPassword) || hasDdownloadCookie) && (scope === "all" || providerEnabled("ddownload"));
 
   const taskFns: Array<() => Promise<DebridAccountStatus>> = [
     ...realDebridAccounts.map((account) => () => checkRealDebridAccount(
