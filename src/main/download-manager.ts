@@ -10494,6 +10494,7 @@ export class DownloadManager extends EventEmitter {
       item.updatedAt = queuedAt;
       changed += 1;
     }
+    this.includeRequeuedItemsInActiveRun(pkg, corruptArchiveItems.map(({ item }) => item.id));
 
     for (const staged of stagedArchives) {
       try {
@@ -16081,6 +16082,19 @@ export class DownloadManager extends EventEmitter {
     }
     this.activeRunContextId = context.id;
     return context;
+  }
+
+  private includeRequeuedItemsInActiveRun(pkg: PackageEntry, itemIds: string[]): void {
+    if (!this.session.running || this.runPackageIds.size === 0 || itemIds.length === 0 || !pkg.enabled || pkg.cancelled) {
+      return;
+    }
+    for (const itemId of itemIds) {
+      this.runItemIds.add(itemId);
+    }
+    if (!this.runPackageIds.has(pkg.id)) {
+      this.runPackageIds.add(pkg.id);
+      this.trackActiveRunPackage(pkg.id);
+    }
   }
 
   private trackActiveRunPackage(packageId: string): void {

@@ -73,7 +73,7 @@ const damageEnd = (volume: Buffer): Buffer => {
   return damaged;
 };
 
-async function runRecovery(damaged: Map<number, Buffer>, hybridExtract: boolean, sourceStaysDamaged = false) {
+async function runRecovery(damaged: Map<number, Buffer>, hybridExtract: boolean, sourceStaysDamaged = false, duringOtherDownload = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mdd-crc-volume-"));
   directories.push(root);
   const outputDir = path.join(root, "downloads", "show");
@@ -107,7 +107,18 @@ async function runRecovery(damaged: Map<number, Buffer>, hybridExtract: boolean,
       downloadedBytes: 0, totalBytes: null, progressPercent: 0, fileName: "notes.txt", targetPath: "", attempts: 0, fullStatus: "Wartet"
     };
   }
-  const contentOf = (name: string): Buffer => name === "notes.txt" ? Buffer.alloc(2_048, 0x61) : volumes[names.indexOf(name)];
+  if (duringOtherDownload) {
+    session.packageOrder.push("other-package");
+    session.packages["other-package"] = {
+      ...session.packages[packageId], id: "other-package", name: "other", outputDir: path.join(root, "downloads", "other"),
+      extractDir: path.join(root, "extracted", "other"), status: "queued", itemIds: ["other.txt"]
+    };
+    session.items["other.txt"] = {
+      ...session.items[names[0]], id: "other.txt", packageId: "other-package", url: "https://source.example/other.txt", provider: null,
+      status: "queued", downloadedBytes: 0, totalBytes: null, progressPercent: 0, fileName: "other.txt", targetPath: "", attempts: 0, fullStatus: "Wartet"
+    };
+  }
+  const contentOf = (name: string): Buffer => name.endsWith(".txt") ? Buffer.alloc(2_048, 0x61) : volumes[names.indexOf(name)];
   const requests: string[] = [];
   globalThis.fetch = async (input, init): Promise<Response> => {
     const url = String(input);
@@ -120,6 +131,7 @@ async function runRecovery(damaged: Map<number, Buffer>, hybridExtract: boolean,
     }
     if (url.startsWith("https://fresh.example/")) {
       const name = path.posix.basename(new URL(url).pathname);
+      if (name === "other.txt") await new Promise((resolve) => setTimeout(resolve, 1_500));
       const bytes = (sourceStaysDamaged ? damaged.get(names.indexOf(name)) : undefined) || contentOf(name);
       return new Response(Buffer.from(bytes), {
         status: 200, headers: { "Content-Length": String(bytes.length), "Accept-Ranges": "bytes" }
@@ -167,7 +179,9 @@ async function runRecovery(damaged: Map<number, Buffer>, hybridExtract: boolean,
   }, session, createStoragePaths(path.join(root, "state")));
   managers.push(manager);
   const inodes = names.map((name) => fs.statSync(path.join(outputDir, name), { bigint: true }).ino);
-  await (manager as unknown as { runPackagePostProcessing: (id: string) => Promise<void> }).runPackagePostProcessing(packageId);
+  if (!duringOtherDownload) {
+    await (manager as unknown as { runPackagePostProcessing: (id: string) => Promise<void> }).runPackagePostProcessing(packageId);
+  }
   const afterFailure = names.map((name) => ({ status: session.items[name].status, label: session.items[name].fullStatus }));
   const keptFiles = names.filter((name, index) => {
     const file = path.join(outputDir, name);
@@ -199,6 +213,14 @@ describe("CRC recovery of multi-volume archives", () => {
     expect(result.requests).toEqual([names[1], names[3]]);
     expect(result.keptFiles).toEqual([names[0], names[2]]);
     expect(result.session.packages[result.packageId].status).toBe("completed");
+  }, 30_000);
+
+  it.runIf(process.platform === "win32")("downloads the damaged volume in the current run even if its package was already complete when the run started", async () => {
+    const result = await runRecovery(new Map([[2, damagePayload(createVolume(2))]]), false, false, true);
+    expect(result.requests).toEqual(["other.txt", names[2]]);
+    expect(result.session.items[names[2]].status).toBe("completed");
+    expect(result.session.packages[result.packageId].status).toBe("completed");
+    expect(fs.readFileSync(path.join(result.extractDir, "show.mkv"), "utf8")).toBe("verified-payload");
   }, 30_000);
 
   it.runIf(process.platform === "win32")("stops after one attempt when the source itself is damaged", async () => {
