@@ -20,9 +20,11 @@ import type { AppSettings } from "../src/shared/types";
 import { createArchive, createMovie, describeMovie, mediaToolsAvailable } from "./support/dual-audio-archive";
 
 const temporary: string[] = [];
+const managers: DownloadManager[] = [];
 
 afterEach(async () => {
   vi.mocked(processVideoFile).mockClear();
+  for (const manager of managers.splice(0)) manager.prepareForShutdown();
   await shutdownItemLogs();
   await shutdownPackageLogs();
   shutdownRenameLog();
@@ -49,6 +51,7 @@ function setup(folder: string, settings: Partial<AppSettings> = {}) {
     mkvLibraryDir: path.join(root, "bibliothek"),
     ...settings
   }, emptySession(), createStoragePaths(stateDir)) as any;
+  managers.push(manager);
   const pkg: any = {
     id: "paket", name: folder, outputDir, extractDir, status: "completed", itemIds: [], cancelled: false,
     enabled: true, priority: "normal", createdAt: 0, updatedAt: 0
