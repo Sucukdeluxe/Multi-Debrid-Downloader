@@ -18688,8 +18688,12 @@ export class DownloadManager extends EventEmitter {
           const currentDisplay = Math.max(0, Math.min(progress.total, progress.current + activeArchive));
           const pkgPct = Math.max(0, Math.min(100, Math.floor(Number(progress.archivePercent ?? 0))));
           const nowLabelAt = nowMs();
-          if (progress.passwordFound) {
+          if (progress.passwordFound && !archiveFinished) {
             pkg.postProcessLabel = "Passwort gefunden";
+          } else if (archiveFinished) {
+            if (currentCount < progress.total) {
+              pkg.postProcessLabel = `Entpacken (${currentCount}/${progress.total}) - Nächstes Archiv...`;
+            }
           } else if (isNestedProgress) {
             pkg.postProcessLabel = `Entpacken ${pkgPct}%${nestedStepTag}${displayArchiveName ? ` · ${displayArchiveName}` : ""}`;
           } else if (extractionActivityLabel(progress)) {
@@ -19168,7 +19172,10 @@ export class DownloadManager extends EventEmitter {
           return;
         }
         lastExtractEmitAt = now;
+        pkg.status = "extracting";
         pkg.postProcessLabel = text || "Entpacken...";
+        pkg.updatedAt = now;
+        this.markPackageDirty(packageId);
         this.emitState();
       };
 
@@ -19468,8 +19475,12 @@ export class DownloadManager extends EventEmitter {
             const currentDisplay = Math.max(0, Math.min(progress.total, progress.current + activeArchive));
             const pkgPct = Math.max(0, Math.min(100, Math.floor(Number(progress.archivePercent ?? 0))));
             let overallLabel: string;
-            if (progress.passwordFound) {
+            if (progress.passwordFound && !archiveFinished) {
               overallLabel = `Passwort gefunden · ${displayArchiveName || ""}`;
+            } else if (archiveFinished) {
+              overallLabel = currentCount < progress.total
+                ? `Entpacken (${currentCount}/${progress.total}) - Nächstes Archiv...`
+                : `Entpacken ${progress.percent}% (${currentDisplay}/${progress.total})`;
             } else if (isNestedProgress) {
               overallLabel = `Entpacken ${pkgPct}%${nestedStepTag}${archive}`;
             } else if (extractionActivityLabel(progress)) {
