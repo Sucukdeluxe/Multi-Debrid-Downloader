@@ -48,7 +48,7 @@ import {
   isProviderDailyLimitReached,
   isRealDebridAccountDailyLimitReached
 } from "../shared/provider-daily-limits";
-import { REQUEST_RETRIES, SAMPLE_VIDEO_EXTENSIONS, SPEED_WINDOW_SECONDS, WRITE_BUFFER_SIZE, WRITE_FLUSH_TIMEOUT_MS, ALLOCATION_UNIT_SIZE, STREAM_HIGH_WATER_MARK, DISK_BUSY_THRESHOLD_MS, DISK_BUSY_STATUS_THRESHOLD_MS } from "./constants";
+import { REQUEST_RETRIES, SAMPLE_TOKEN_RE, SAMPLE_VIDEO_EXTENSIONS, SPEED_WINDOW_SECONDS, WRITE_BUFFER_SIZE, WRITE_FLUSH_TIMEOUT_MS, ALLOCATION_UNIT_SIZE, STREAM_HIGH_WATER_MARK, DISK_BUSY_THRESHOLD_MS, DISK_BUSY_STATUS_THRESHOLD_MS } from "./constants";
 import { parseCollectorInput } from "./link-parser";
 import { chooseFocusedPackageCandidate, choosePackageCandidate, type PackageFocusCandidate } from "./package-spread";
 import { noteRealDebridDownloadRejection, noteRealDebridDownloadSuccess, refusesRealDebridDownload } from "./realdebrid-download-rejections";
@@ -82,6 +82,7 @@ import { forgetVerifiedExtractionOutput, forgetVerifiedExtractionOutputs, isExtr
 import { classifyDiskError } from "./fs-error";
 import { listBlockingPaths, retryFsOp, rmdirWithRetry, rmWithRetry, toWindowsLongPathIfNeeded, unlinkWithRetry } from "./fs-retry";
 import { ExtractionLimiter } from "./extraction-limiter";
+import type { AudioCleanupDuringExtraction, CleanedVideo } from "./streamed-audio-cleanup";
 import { processVideoFile, resolveVideoTooling, stripDualLangMarker, hasDualLangMarker, isRemuxableVideoFile, type GermanAudioMode, type VideoProcessResult } from "./video-processor";
 import { logger } from "./logger";
 import { getRecentRotationEvents, runWithRotationItemSink, setRotationEventListener } from "./account-rotation-log";
@@ -1206,6 +1207,11 @@ const EMPTY_DIR_IGNORED_FILE_NAMES = new Set([
 const EMPTY_DIR_IGNORED_FILE_RE = /^\.rd_extract_progress(?:_[^.\\/]+)?\.json$/i;
 const EXTRACTION_OUTPUT_METADATA_FILE_RE = /^\.rd_verified_extraction\.json(?:\..+\.tmp)?$/i;
 const STALE_REMUX_TEMP_RE = /^~rd[a-z0-9]+\.(mkv|mp4)$/i;
+const AUDIO_CLEANED_FILES_LIMIT = 2000;
+
+function audioCleanupKey(file: { ino: bigint; size: number | bigint }): string {
+  return `${file.ino}:${file.size}`;
+}
 
 function isIgnorableEmptyDirFileName(fileName: string): boolean {
   const normalized = String(fileName || "").trim().toLowerCase();
@@ -2336,6 +2342,7 @@ export class DownloadManager extends EventEmitter {
   private lastDiskWaitPackageCheckAt = 0;
 
   private deferredAudioStripLimiter = new ExtractionLimiter("aborted:deferred", 4);
+  private audioCleanedDuringExtraction = new Map<string, CleanedVideo>();
 
   private remuxDiskRetryDelayMs = 15_000;
 
@@ -6758,6 +6765,93 @@ export class DownloadManager extends EventEmitter {
     });
   }
 
+  private audioCleanupDuringExtraction(pkg: PackageEntry): AudioCleanupDuringExtraction | undefined {
+    if (!this.settings.keepGermanAudioOnly || !pkg.extractDir) {
+      return undefined;
+    }
+    return {
+      mode: this.settings.germanAudioMode === "first" ? "first" : "tag",
+      resolveFinalName: (relativePath, size) => this.predictAudioStripFileName(pkg, relativePath, size),
+      onCleaned: (video) => {
+        this.audioCleanedDuringExtraction.set(audioCleanupKey(video), video);
+        for (const oldest of this.audioCleanedDuringExtraction.keys()) {
+          if (this.audioCleanedDuringExtraction.size <= AUDIO_CLEANED_FILES_LIMIT) break;
+          this.audioCleanedDuringExtraction.delete(oldest);
+        }
+      }
+    };
+  }
+
+  private predictAudioStripFileName(pkg: PackageEntry, relativePath: string, size: number): string | null {
+    const extractDir = pkg.extractDir;
+    const mkvLibraryDir = String(this.settings.mkvLibraryDir || "").trim();
+    if (mkvLibraryDir && (isPathInsideDir(mkvLibraryDir, extractDir) || isPathInsideDir(extractDir, mkvLibraryDir))) {
+      return null;
+    }
+    const sourcePath = path.join(extractDir, relativePath);
+    const sourceName = path.basename(sourcePath);
+    const sourceExt = path.extname(sourceName);
+    const sourceBaseName = path.basename(sourceName, sourceExt);
+    const parentDirName = path.basename(path.dirname(sourcePath));
+    if (SAMPLE_TOKEN_RE.test(sourceName) || /[._\-]s$/i.test(sourceBaseName) || ["sample", "samples"].includes(parentDirName.toLowerCase())) {
+      return null;
+    }
+    if (!this.settings.autoRename4sf4sj || isBonusContent(sourcePath, extractDir, sourceBaseName)) {
+      return sourceName;
+    }
+    const decision = decideAutoRenameBaseName(
+      this.autoRenameFolderCandidates(sourcePath, extractDir, pkg),
+      sourceName,
+      sourceBaseName,
+      parentDirName,
+      path.basename(extractDir)
+    );
+    if (decision.kind === "skip") {
+      return sourceName;
+    }
+    const targetPath = this.buildSafeAutoRenameTargetPath(sourcePath, decision.baseName, sourceExt);
+    const targetName = targetPath ? path.basename(targetPath) : "";
+    if (!targetName || SAMPLE_TOKEN_RE.test(targetName)) {
+      return null;
+    }
+    return !hasDualLangMarker(sourceName) && stripDualLangMarker(targetName).toLowerCase() === sourceName.toLowerCase()
+      ? sourceName
+      : targetName;
+  }
+
+  private autoRenameFolderCandidates(sourcePath: string, extractDir: string, pkg?: PackageEntry): string[] {
+    const folderCandidates: string[] = [];
+    let currentDir = path.dirname(sourcePath);
+    while (currentDir && isPathInsideDir(currentDir, extractDir)) {
+      folderCandidates.push(path.basename(currentDir));
+      const parent = path.dirname(currentDir);
+      if (!parent || parent === currentDir) {
+        break;
+      }
+      currentDir = parent;
+    }
+    const outputBase = path.basename(pkg?.outputDir || "");
+    if (outputBase && !folderCandidates.some((candidate) => candidate.toLowerCase() === outputBase.toLowerCase())) {
+      folderCandidates.push(outputBase);
+    }
+    return folderCandidates;
+  }
+
+  private async audioCleanedVideo(filePath: string): Promise<CleanedVideo | undefined> {
+    if (this.audioCleanedDuringExtraction.size === 0) {
+      return undefined;
+    }
+    const stat = await fs.promises.stat(toWindowsLongPathIfNeeded(filePath), { bigint: true }).catch(() => null);
+    return stat ? this.audioCleanedDuringExtraction.get(audioCleanupKey(stat)) : undefined;
+  }
+
+  private async needsAudioStripSlot(targets: string[]): Promise<boolean> {
+    for (const target of targets) {
+      if (!await this.audioCleanedVideo(target)) return true;
+    }
+    return false;
+  }
+
   private async keepGermanAudioOnly(
     extractDir: string,
     pkg?: PackageEntry,
@@ -6906,8 +7000,18 @@ export class DownloadManager extends EventEmitter {
       try {
         try {
           const sourceBytes = (await fs.promises.stat(sourcePath)).size;
+          const cleaned = await this.audioCleanedVideo(sourcePath);
+          if (cleaned) {
+            result = {
+              action: "remuxed",
+              reason: `${cleaned.reason}, beim Entpacken`,
+              keptTrackIndex: cleaned.keptTrackIndex,
+              totalAudioTracks: cleaned.totalAudioTracks,
+              audioLanguages: cleaned.audioLanguages
+            };
+          }
           const canWaitForDisk = this.session.running || this.hasAnyDeferredPostProcessPending();
-          const maxDiskAttempts = canWaitForDisk ? 4 : 1;
+          const maxDiskAttempts = cleaned ? 0 : canWaitForDisk ? 4 : 1;
           for (let diskAttempt = 1; diskAttempt <= maxDiskAttempts; diskAttempt += 1) {
             if (shouldAbort?.() || signal?.aborted) {
               result = { action: "aborted", reason: "aborted" };
@@ -7149,14 +7253,6 @@ export class DownloadManager extends EventEmitter {
     }
     let renamed = 0;
 
-    const packageExtraCandidates: string[] = [];
-    if (pkg) {
-      const outputBase = path.basename(pkg.outputDir || "");
-      if (outputBase) {
-        packageExtraCandidates.push(outputBase);
-      }
-    }
-
     const sampleTokenRe = /(^|[._\-\s])sample([._\-\s]|$)/i;
     const sampleDirNames = new Set(["sample", "samples"]);
     const sampleSuffixRe = /[._\-]s$/i;
@@ -7199,23 +7295,7 @@ export class DownloadManager extends EventEmitter {
       if (isBonusContent(sourcePath, extractDir, sourceBaseName)) {
         continue;
       }
-      const folderCandidates: string[] = [];
-      let currentDir = path.dirname(sourcePath);
-      while (currentDir && isPathInsideDir(currentDir, extractDir)) {
-        folderCandidates.push(path.basename(currentDir));
-        const parent = path.dirname(currentDir);
-        if (!parent || parent === currentDir) {
-          break;
-        }
-        currentDir = parent;
-      }
-      const seen = new Set(folderCandidates.map(c => c.toLowerCase()));
-      for (const extra of packageExtraCandidates) {
-        if (!seen.has(extra.toLowerCase())) {
-          seen.add(extra.toLowerCase());
-          folderCandidates.push(extra);
-        }
-      }
+      const folderCandidates = this.autoRenameFolderCandidates(sourcePath, extractDir, pkg);
       const decision = decideAutoRenameBaseName(
         folderCandidates,
         sourceName,
@@ -17474,6 +17554,7 @@ export class DownloadManager extends EventEmitter {
         skipPostCleanup: true,
         packageId,
         hybridMode: true,
+        audioCleanup: this.audioCleanupDuringExtraction(pkg),
         maxParallel: this.settings.maxParallelExtract || 2,
         extractCpuPriority: this.settings.extractCpuPriority || "below_normal",
         onLog: (level, message) => this.logExtractionForItems(pkg, items, "Hybrid-Extractor", level, message),
@@ -17686,8 +17767,10 @@ export class DownloadManager extends EventEmitter {
                 const remuxLimit = Math.max(1, getProcessingBudget().remux.limit);
                 let releaseHybridAudioSlot: (() => void) | null = null;
                 try {
-                  this.setHybridPostProcessPhaseLabel(packageId, pkg, hybridController, "Tonspur-Bereinigung (Warteschlange)");
-                  releaseHybridAudioSlot = await this.deferredAudioStripLimiter.acquire(remuxLimit, hybridController.signal);
+                  if (await this.needsAudioStripSlot(audioTargets)) {
+                    this.setHybridPostProcessPhaseLabel(packageId, pkg, hybridController, "Tonspur-Bereinigung (Warteschlange)");
+                    releaseHybridAudioSlot = await this.deferredAudioStripLimiter.acquire(remuxLimit, hybridController.signal);
+                  }
                   if (!hybridShouldAbort()) {
                     this.setHybridPostProcessPhaseLabel(packageId, pkg, hybridController, "Tonspur-Bereinigung");
                     await this.keepGermanAudioOnlyImpl(
@@ -18106,6 +18189,7 @@ export class DownloadManager extends EventEmitter {
             resolveArchiveItemsFromList(path.basename(archivePath), completedItems).some((item) => (item.archiveRecoveryRedownloads || 0) > 0)
           )),
           skipPostCleanup: true,
+          audioCleanup: this.audioCleanupDuringExtraction(pkg),
           maxParallel: this.settings.maxParallelExtract || 2,
           extractCpuPriority: this.settings.extractCpuPriority || "below_normal",
           onLog: (level, message) => this.logExtractionForItems(pkg, completedItems, "Extractor", level, message),
@@ -18635,6 +18719,7 @@ export class DownloadManager extends EventEmitter {
               packageDir: nestedDir,
               targetDir: pkg.extractDir,
               outputSubdir,
+              audioCleanup: this.audioCleanupDuringExtraction(pkg),
               cleanupMode: "none",
               conflictMode: this.settings.extractConflictMode,
               removeLinks: false,
@@ -18801,11 +18886,13 @@ export class DownloadManager extends EventEmitter {
               );
             }
             const remuxLimit = Math.max(1, getProcessingBudget().remux.limit);
-            this.setPackagePostProcessLabel(packageId, pkg, "Tonspur-Bereinigung (Warteschlange)", true);
-            throwIfAborted();
             let releaseAudioSlot: (() => void) | null = null;
             try {
-              releaseAudioSlot = await this.deferredAudioStripLimiter.acquire(remuxLimit, deferredController.signal);
+              if (await this.needsAudioStripSlot(audioTargets)) {
+                this.setPackagePostProcessLabel(packageId, pkg, "Tonspur-Bereinigung (Warteschlange)", true);
+                throwIfAborted();
+                releaseAudioSlot = await this.deferredAudioStripLimiter.acquire(remuxLimit, deferredController.signal);
+              }
               throwIfAborted();
               this.setPackagePostProcessLabel(packageId, pkg, "Tonspur-Bereinigung");
               await this.keepGermanAudioOnly(pkg.extractDir, pkg, shouldAbort, deferredController.signal, (current, total) => {

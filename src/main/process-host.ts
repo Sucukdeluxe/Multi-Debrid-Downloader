@@ -4,11 +4,16 @@ import { spawn, execFile } from "node:child_process";
 import { Worker } from "node:worker_threads";
 
 type SerializedError = { message: string; code?: string | number; errno?: number; syscall?: string; path?: string; killed?: boolean; signal?: string };
-type HostMessage = { type: string; id: number; pid?: number; data?: string; code?: number | null; signal?: NodeJS.Signals | null; error?: SerializedError | null; stdout?: string; stderr?: string };
+type HostMessage = { type: string; id: number; pid?: number; data?: string; code?: number | null; signal?: NodeJS.Signals | null; error?: SerializedError | null; stdout?: string; stderr?: string; bytes?: number; delivered?: number; head?: Uint8Array; tail?: Uint8Array };
 
 export type HostedSpawnOptions = { windowsHide?: boolean; stdio?: "pipe" | "ignore" | Array<"pipe" | "ignore">; cwd?: string; env?: NodeJS.ProcessEnv };
 export type HostedExecOptions = { windowsHide?: boolean; timeout?: number; maxBuffer?: number; encoding?: BufferEncoding; cwd?: string };
 export type HostedExecCallback = (error: (Error & { code?: string | number | null; killed?: boolean; signal?: string | null }) | null, stdout: string, stderr: string) => void;
+
+export type HostedPipelineCommand = { command: string; args: string[] };
+export type HostedPipelineOptions = { headBytes?: number; tailBytes?: number; stopSourceWithTarget?: boolean };
+export type HostedPipelineTransfer = { bytes: number; delivered: number; head: Buffer; tail: Buffer };
+export type HostedPipeline = { source: HostedChildProcess; target: HostedChildProcess; transfer: Promise<HostedPipelineTransfer> };
 
 export interface HostedChildProcess extends EventEmitter {
   pid: number | undefined;
@@ -46,6 +51,8 @@ let worker: Worker | null = null;
 let sequence = 0;
 const children = new Map<number, WorkerChild>();
 const execs = new Map<number, HostedExecCallback>();
+const transfers = new Map<number, (transfer: HostedPipelineTransfer) => void>();
+const emptyTransfer = (): HostedPipelineTransfer => ({ bytes: 0, delivered: 0, head: Buffer.alloc(0), tail: Buffer.alloc(0) });
 
 function restoreError(error: SerializedError): Error & { code?: string | number; killed?: boolean; signal?: string } {
   return Object.assign(new Error(error.message), { code: error.code, errno: error.errno, syscall: error.syscall, path: error.path, killed: error.killed, signal: error.signal });
@@ -61,13 +68,16 @@ function workerFile(): string {
 function failAll(error: Error): void {
   const pending = [...children.values()];
   const callbacks = [...execs.values()];
+  const openTransfers = [...transfers.values()];
   children.clear();
   execs.clear();
+  transfers.clear();
   for (const child of pending) {
     child.fail(error);
     child.emit("close", null, null);
   }
   for (const callback of callbacks) callback(error, "", "");
+  for (const finish of openTransfers) finish(emptyTransfer());
 }
 
 function dispatch(message: HostMessage): void {
@@ -75,6 +85,17 @@ function dispatch(message: HostMessage): void {
     const callback = execs.get(message.id);
     execs.delete(message.id);
     callback?.(message.error ? restoreError(message.error) : null, message.stdout || "", message.stderr || "");
+    return;
+  }
+  if (message.type === "pipeline") {
+    const finish = transfers.get(message.id);
+    transfers.delete(message.id);
+    finish?.({
+      bytes: message.bytes || 0,
+      delivered: message.delivered || 0,
+      head: Buffer.from(message.head || []),
+      tail: Buffer.from(message.tail || [])
+    });
     return;
   }
   const child = children.get(message.id);
@@ -121,6 +142,26 @@ export function spawnHosted(command: string, args: string[], options: HostedSpaw
   children.set(id, child);
   host.postMessage({ type: "spawn", id, command, args, options });
   return child;
+}
+
+export function spawnHostedPipeline(source: HostedPipelineCommand, target: HostedPipelineCommand, options: HostedPipelineOptions = {}): HostedPipeline {
+  const host = hostWorker();
+  const send = (message: object): void => { if (worker === host) host.postMessage(message); };
+  const id = ++sequence;
+  const sourceId = ++sequence;
+  const targetId = ++sequence;
+  const sourceChild = new WorkerChild(sourceId, send);
+  const targetChild = new WorkerChild(targetId, send);
+  children.set(sourceId, sourceChild);
+  children.set(targetId, targetChild);
+  const transfer = new Promise<HostedPipelineTransfer>(resolve => transfers.set(id, resolve));
+  host.postMessage({
+    type: "pipeline", id, sourceId, targetId, source, target,
+    headBytes: options.headBytes ?? 0,
+    tailBytes: options.tailBytes ?? 0,
+    stopSourceWithTarget: options.stopSourceWithTarget === true
+  });
+  return { source: sourceChild, target: targetChild, transfer };
 }
 
 export function execFileHosted(file: string, args: string[], options: HostedExecOptions, callback: HostedExecCallback): void {

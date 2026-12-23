@@ -13,7 +13,8 @@ import { planRarVolumeAliases, withRarVolumeAliases } from "./archive-volume-nam
 import { excludeIntactVolumes, hasRarRecoveryRecord, isRarSetUnrecoverable, markRarSetUnrecoverable, rarRecoveryAttemptTimeoutMs, rarRecoveryTotalTimeoutMs, repairRarWithPasswords, selectRarRepairPasswords, withRecoveredRar } from "./rar-recovery";
 import { keepFilePageCacheWarm } from "./file-cache-warmup";
 import { checkRarVolumeCrc } from "./rar-volume-integrity";
-import { crc32Buffer } from "./integrity";
+import { crc32Buffer, filesHaveEqualContent } from "./integrity";
+import { extractVideoWithSingleAudioTrack, type AudioCleanupDuringExtraction } from "./streamed-audio-cleanup";
 import { rmdirWithRetry, rmWithRetry, toWindowsLongPathIfNeeded } from "./fs-retry";
 
 import crypto from "node:crypto";
@@ -78,6 +79,7 @@ export interface ExtractOptions {
   onLog?: (level: "INFO" | "WARN" | "ERROR", message: string) => void;
   publishOutput?: (commit: () => Promise<void>) => Promise<void>;
   outputSubdir?: string;
+  audioCleanup?: AudioCleanupDuringExtraction;
 }
 
 export interface ExtractProgressUpdate {
@@ -3858,6 +3860,61 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     }
   };
 
+  const extractWithAudioCleanup = async (
+    archivePath: string,
+    stagingDir: string,
+    relativeRoot: string,
+    archiveConflictMode: ConflictMode,
+    passwords: string[],
+    onOutput: (text: string) => void
+  ): Promise<string | null> => {
+    if (!options.audioCleanup || packageNeedsFlatMode || !isRarArchivePath(archivePath) || extractorBackendModeForArchive(archivePath) !== "legacy") {
+      return null;
+    }
+    const command = await resolveExtractorCommand(archivePath);
+    if (!isRarNativeCommand(command) || /^winrar/i.test(path.basename(command))) {
+      return null;
+    }
+    const streamed = await extractVideoWithSingleAudioTrack({
+      command,
+      switches: externalExtractorSupportsPerfFlags && shouldUseExtractorPerformanceFlags()
+        ? ["-idc", extractorThreadSwitch(Boolean(options.hybridMode), options.extractCpuPriority)]
+        : [],
+      archivePath,
+      outputDir: stagingDir,
+      relativeRoot,
+      passwords,
+      cleanup: options.audioCleanup,
+      timeoutMs: await computeExtractTimeoutMs(archivePath),
+      signal: options.signal,
+      cpuPriority: options.extractCpuPriority,
+      isUnencrypted: () => isUnencryptedRarArchive(archivePath, options.signal),
+      prioritize: (child) => lowerExtractProcessPriority(child.pid, options.extractCpuPriority),
+      terminate: killProcessTree,
+      onExtractorOutput: onOutput,
+      onLog: (level, message) => emitExtractLog(options.onLog, level, message),
+      beginAttempt: (password) => {
+        const attempt = beginPasswordAttempt({
+          packageId: options.packageId, archivePath, backend: "legacy/stream", password,
+          attempt: passwords.indexOf(password) + 1, total: passwords.length
+        });
+        return (outcome) => finishPasswordAttempt(attempt, outcome);
+      }
+    });
+    if (!streamed) {
+      return null;
+    }
+    if (archiveConflictMode === "skip" || archiveConflictMode === "ask") {
+      const existing = toWindowsLongPathIfNeeded(path.join(options.targetDir, relativeRoot, path.relative(stagingDir, streamed.outputPath)));
+      const exists = await fs.promises.access(existing).then(() => true, () => false);
+      if (exists && !await filesHaveEqualContent(toWindowsLongPathIfNeeded(streamed.outputPath), existing, () => options.signal?.aborted === true)) {
+        return null;
+      }
+    }
+    options.audioCleanup.onCleaned(streamed.video);
+    return streamed.password;
+  };
+
   const extractSingleArchiveWithSlot = async (archivePath: string): Promise<void> => {
     if (options.signal?.aborted) {
       throw new Error("aborted:extract");
@@ -3998,9 +4055,20 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
           }
         } else {
           const flatResult = { needed: false };
-          const usedPassword = await withRarVolumeAliases(archivePath, (readableArchivePath) => runExternalExtract(readableArchivePath, extractStagingDir, "overwrite", archivePasswordCandidates, (value) => {
-            reportArchiveProgress(value);
-          }, options.signal, hybrid, onPwAttempt, packageNeedsFlatMode, flatResult, options.onLog, resetExtractStage, { packageId: options.packageId }, onActivity), options.signal);
+          const usedPassword = await withRarVolumeAliases(archivePath, async (readableArchivePath) => {
+            const cleanedPassword = await extractWithAudioCleanup(readableArchivePath, extractStagingDir, safeOutputSubdir, archiveConflictMode, archivePasswordCandidates, (text) => {
+              const parsed = parseProgressPercent(text);
+              if (parsed !== null) reportArchiveProgress(parsed);
+            });
+            if (cleanedPassword !== null) return cleanedPassword;
+            if (options.audioCleanup) {
+              archivePercent = 0;
+              await resetExtractStage();
+            }
+            return runExternalExtract(readableArchivePath, extractStagingDir, "overwrite", archivePasswordCandidates, (value) => {
+              reportArchiveProgress(value);
+            }, options.signal, hybrid, onPwAttempt, packageNeedsFlatMode, flatResult, options.onLog, resetExtractStage, { packageId: options.packageId }, onActivity);
+          }, options.signal);
           rememberLearnedPassword(usedPassword);
           if (flatResult.needed) packageNeedsFlatMode = true;
         }
