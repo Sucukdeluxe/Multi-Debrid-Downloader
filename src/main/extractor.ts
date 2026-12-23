@@ -100,6 +100,7 @@ export interface ExtractProgressUpdate {
   nestedCurrent?: number;
   nestedTotal?: number;
   nestedItemPercent?: number;
+  nestedPassDone?: boolean;
   archivePercent?: number;
   elapsedMs?: number;
   phase: "extracting" | "done" | "preparing";
@@ -4555,6 +4556,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       nestedCurrent?: number;
       nestedTotal?: number;
       nestedItemPercent?: number;
+      nestedPassDone?: boolean;
     },
     archivePath?: string
   ): void => {
@@ -4861,6 +4863,9 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
           if (roundExtracted === 0 || noExtractorEncountered) {
             break;
           }
+        }
+        if (!parentArchiveName && totalPassExtracted > 0 && !options.signal?.aborted) {
+          emitProgress(extracted + failed, "nested:done", "extracting", 100, 0, undefined, { nestedPassDone: true });
         }
       } catch (nestedError) {
         const errText = String(nestedError);

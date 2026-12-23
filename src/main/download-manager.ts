@@ -1135,6 +1135,40 @@ function isFinishedStatus(status: DownloadStatus): boolean {
   return status === "completed" || status === "failed" || status === "cancelled";
 }
 
+export function resolveNestedParentItemsBySubdir(
+  archivePath: string | undefined,
+  extractDir: string | undefined,
+  candidateItems: readonly DownloadItem[]
+): { key: string; items: DownloadItem[] } | null {
+  if (!archivePath || !extractDir || candidateItems.length === 0) {
+    return null;
+  }
+  const rel = path.relative(extractDir, archivePath);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    return null;
+  }
+  const parts = rel.split(/[\\/]/).filter(Boolean);
+  if (parts.length < 2) {
+    return null;
+  }
+  const topSegment = parts[0];
+  const topKey = canonicalizeArchiveStem(topSegment) || topSegment.toLowerCase();
+  if (!topKey) {
+    return null;
+  }
+  const matched: DownloadItem[] = [];
+  for (const item of candidateItems) {
+    const base = path.basename(item.targetPath || item.fileName || "");
+    if (!base) continue;
+    const stripped = base.replace(/\.(?:part\d+\.rar|r(?:\d{2,3}|ar)|z(?:\d{2,3}|ip)|(?:zip|7z)\.\d{3}|7z|\d{3})$/i, "");
+    const itemKey = canonicalizeArchiveStem(stripped) || stripped.toLowerCase();
+    if (itemKey === topKey) {
+      matched.push(item);
+    }
+  }
+  return matched.length > 0 ? { key: `nested-dir:${topKey}`, items: matched } : null;
+}
+
 function isExtractedLabel(statusText: string): boolean {
   return /^entpackt\b/i.test(String(statusText || "").trim());
 }
@@ -18424,6 +18458,7 @@ export class DownloadManager extends EventEmitter {
     let maxDiskSpaceRequiredBytes = 0;
     const hybridResolvedItems = new Map<string, DownloadItem[]>();
     const hybridStartTimes = new Map<string, number>();
+    const hybridResumedNestedDirs = new Map<string, DownloadItem[]>();
     let hybridLastEmitAt = 0;
 
     const newestHybridCompletionAt = hybridItems
@@ -18560,6 +18595,26 @@ export class DownloadManager extends EventEmitter {
             return;
           }
 
+          if (progress.nestedPassDone === true) {
+            const doneAt = nowMs();
+            for (const [dirKey, dirItems] of hybridResumedNestedDirs.entries()) {
+              const startedAt = hybridStartTimes.get(dirKey) || doneAt;
+              const doneLabel = formatExtractDone(doneAt - startedAt);
+              for (const entry of dirItems) {
+                if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus)) continue;
+                entry.fullStatus = doneLabel;
+                entry.lastError = "";
+                entry.updatedAt = doneAt;
+                this.markItemDirty(entry.id, entry.packageId);
+              }
+              hybridResolvedItems.delete(dirKey);
+              hybridStartTimes.delete(dirKey);
+            }
+            hybridResumedNestedDirs.clear();
+            this.emitState(true);
+            return;
+          }
+
           const currentCount = Math.max(0, Number(progress.current ?? 0));
           const archiveFinished = progress.archiveDone === true;
           const isNestedProgress = Boolean(progress.archiveName && progress.archiveName.startsWith("nested:"));
@@ -18571,12 +18626,24 @@ export class DownloadManager extends EventEmitter {
             : "";
 
           if (progress.archiveName) {
+            const subdirMatch = isNestedProgress && !progress.parentArchiveName
+              ? resolveNestedParentItemsBySubdir(progress.archivePath, pkg.extractDir, items)
+              : null;
             const resolveKey = isNestedProgress && progress.parentArchiveName
               ? progress.parentArchiveName
-              : progress.archiveName;
+              : subdirMatch
+                ? subdirMatch.key
+                : progress.archiveName;
             if (!hybridResolvedItems.has(resolveKey)) {
-              const resolved = isNestedProgress && !progress.parentArchiveName ? [] : resolveArchiveItems(resolveKey);
+              const resolved = subdirMatch
+                ? subdirMatch.items
+                : isNestedProgress && !progress.parentArchiveName
+                  ? []
+                  : resolveArchiveItems(resolveKey);
               hybridResolvedItems.set(resolveKey, resolved);
+              if (subdirMatch) {
+                hybridResumedNestedDirs.set(resolveKey, resolved);
+              }
               if (!hybridStartTimes.has(resolveKey)) {
                 hybridStartTimes.set(resolveKey, nowMs());
               }
@@ -19213,6 +19280,7 @@ export class DownloadManager extends EventEmitter {
         let maxFullDiskSpaceRequiredBytes = 0;
         const fullResolvedItems = new Map<string, DownloadItem[]>();
         const fullStartTimes = new Map<string, number>();
+        const fullResumedNestedDirs = new Map<string, DownloadItem[]>();
 
         const pendingSettleItems = completedItems.filter((item) => !isExtractedLabel(item.fullStatus) && !isExtractErrorLabel(item.fullStatus));
         const newestFullCompletionAt = pendingSettleItems
@@ -19363,6 +19431,26 @@ export class DownloadManager extends EventEmitter {
               return;
             }
 
+            if (progress.nestedPassDone === true) {
+              const doneAt = nowMs();
+              for (const [dirKey, dirItems] of fullResumedNestedDirs.entries()) {
+                const startedAt = fullStartTimes.get(dirKey) || doneAt;
+                const doneLabel = formatExtractDone(doneAt - startedAt);
+                for (const entry of dirItems) {
+                  if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus)) continue;
+                  entry.fullStatus = doneLabel;
+                  entry.lastError = "";
+                  entry.updatedAt = doneAt;
+                  this.markItemDirty(entry.id, entry.packageId);
+                }
+                fullResolvedItems.delete(dirKey);
+                fullStartTimes.delete(dirKey);
+              }
+              fullResumedNestedDirs.clear();
+              this.emitState(true);
+              return;
+            }
+
             const currentCount = Math.max(0, Number(progress.current ?? 0));
             const archiveFinished = progress.archiveDone === true;
             const isNestedProgress = Boolean(progress.archiveName && progress.archiveName.startsWith("nested:"));
@@ -19374,12 +19462,24 @@ export class DownloadManager extends EventEmitter {
               : "";
 
             if (progress.archiveName) {
+              const subdirMatch = isNestedProgress && !progress.parentArchiveName
+                ? resolveNestedParentItemsBySubdir(progress.archivePath, pkg.extractDir, completedItems)
+                : null;
               const resolveKey = isNestedProgress && progress.parentArchiveName
                 ? progress.parentArchiveName
-                : progress.archiveName;
+                : subdirMatch
+                  ? subdirMatch.key
+                  : progress.archiveName;
               if (!fullResolvedItems.has(resolveKey)) {
-                const resolved = isNestedProgress && !progress.parentArchiveName ? [] : resolveArchiveItems(resolveKey);
+                const resolved = subdirMatch
+                  ? subdirMatch.items
+                  : isNestedProgress && !progress.parentArchiveName
+                    ? []
+                    : resolveArchiveItems(resolveKey);
                 fullResolvedItems.set(resolveKey, resolved);
+                if (subdirMatch) {
+                  fullResumedNestedDirs.set(resolveKey, resolved);
+                }
                 if (!fullStartTimes.has(resolveKey)) {
                   fullStartTimes.set(resolveKey, nowMs());
                 }
