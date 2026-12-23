@@ -120,6 +120,19 @@ export async function recordVerifiedExtractionOutput(root: string, filePath: str
   await updateRegistry(root, async files => { files[key] = identity; });
 }
 
+export async function recordVerifiedExtractionOutputs(root: string, filePaths: Iterable<string>): Promise<void> {
+  const entries: Array<[string, OutputIdentity]> = [];
+  for (const filePath of filePaths) {
+    entries.push([outputKey(root, filePath), await outputIdentity(filePath)]);
+  }
+  if (entries.length === 0) return;
+  await updateRegistry(root, async files => {
+    for (const [key, identity] of entries) {
+      files[key] = identity;
+    }
+  });
+}
+
 export async function moveVerifiedExtractionOutput(root: string, oldPath: string, newPath: string): Promise<void> {
   const oldKey = outputKey(root, oldPath);
   const newKey = outputKey(root, newPath);
@@ -283,6 +296,7 @@ async function publishFiles(
   checkAbort(signal);
   await fs.mkdir(targetDir, { recursive: true });
   const targetRoot = await fs.realpath(targetDir);
+  const publishedPaths: string[] = [];
   for (const relativePath of files) {
     checkAbort(signal);
     await prepareParent(targetRoot, relativePath);
@@ -295,7 +309,7 @@ async function publishFiles(
       }
       if (conflictMode === "skip" || conflictMode === "ask") {
         if (await filesHaveEqualContent(sourcePath, destinationPath, () => signal?.aborted === true)) {
-          await recordVerifiedExtractionOutput(targetRoot, destinationPath);
+          publishedPaths.push(destinationPath);
         } else {
           checkAbort(signal);
           throw new Error(`Vorhandene Entpackausgabe weicht vom geprüften Archiv ab: ${relativePath}. Konfliktmodus „Überspringen“ verhindert das Ersetzen.`);
@@ -313,8 +327,9 @@ async function publishFiles(
     }
     checkAbort(signal);
     await fs.rename(sourcePath, destinationPath);
-    await recordVerifiedExtractionOutput(targetRoot, destinationPath);
+    publishedPaths.push(destinationPath);
   }
+  await recordVerifiedExtractionOutputs(targetRoot, publishedPaths);
 }
 
 export async function withStagedExtraction(
