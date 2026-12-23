@@ -96,7 +96,7 @@ export function sanitizeAccountStatusText(value: string, redactions: readonly st
     const name = match.slice(0, match.indexOf(":"));
     return `${name}: ${REDACTED}`;
   });
-  result = result.replace(/((?:[?&;\s,]|^)(?:password|pass|pwd|token|api[_-]?key|apikey|access[_-]?token|private[_-]?token|secret|session|cookie|(?:backup|archive)?[_ -]?passphrase|archive[_ -]?password)\s*[:=]\s*)[^&\s"')]+/gi, `$1${REDACTED}`);
+  result = result.replace(/((?:[?&;\s,]|^)(?:password|pass|pwd|token|api[_-]?key|apikey|access[_-]?token|private[_-]?token|secret|session|cookie|xfss|(?:backup|archive)?[_ -]?passphrase|archive[_ -]?password)\s*[:=]\s*)[^&\s"')]+/gi, `$1${REDACTED}`);
   for (const secret of redactions) {
     result = result.split(secret).join(REDACTED);
   }

@@ -37,7 +37,7 @@ import { importDlcContainers } from "./container";
 import { APP_VERSION, ONLINE_BACKUP_API_URL } from "./constants";
 import { DownloadManager } from "./download-manager";
 import { fetchAllDebridHostInfo, fetchDebridLinkHostLimits } from "./debrid";
-import { checkAllDebridAccounts, checkDebridLinkKey, checkDeepbridAccount, checkMegaDebridAccount, checkRealDebridAccount, retainConfiguredRealDebridStatuses } from "./account-check";
+import { checkAllDebridAccounts, checkDebridLinkKey, checkDeepbridAccount, checkDdownloadAccount, checkMegaDebridAccount, checkRealDebridAccount, retainConfiguredRealDebridStatuses } from "./account-check";
 import { parseMegaDebridAccounts } from "../shared/mega-debrid-accounts";
 import { getMegaDebridAccountsForMode } from "../shared/mega-debrid-accounts";
 import { parseDebridLinkApiKeys } from "../shared/debrid-link-keys";
@@ -56,6 +56,7 @@ import type {
 import { configureLogger, flushLoggerSync, getLogFilePath, logger } from "./logger";
 import { AllDebridWebFallback } from "./all-debrid-web";
 import { BestDebridWebFallback } from "./bestdebrid-web";
+import { DdownloadWebSession, parseDdownloadCookieInput } from "./ddownload-web";
 import { RealDebridWebFallback } from "./realdebrid-web";
 import { flushItemLogs, getItemLogPath, initItemLogs, shutdownItemLogs } from "./item-log";
 import { flushPackageLogs, getPackageLogPath, initPackageLogs, shutdownPackageLogs } from "./package-log";
@@ -143,6 +144,8 @@ export class AppController {
 
   private bestDebridWebFallback: BestDebridWebFallback;
 
+  private ddownloadWebSession: DdownloadWebSession;
+
   private lastUpdateCheck: UpdateCheckResult | null = null;
 
   private lastUpdateCheckAt = 0;
@@ -226,11 +229,13 @@ export class AppController {
     }));
     this.allDebridWebFallback = new AllDebridWebFallback(() => this.settings.rememberToken);
     this.bestDebridWebFallback = new BestDebridWebFallback(() => this.settings.rememberToken);
+    this.ddownloadWebSession = new DdownloadWebSession(() => this.settings.rememberToken);
     this.manager = new DownloadManager(this.settings, session, this.storagePaths, {
       megaWebUnrestrict: (link: string, signal?: AbortSignal, account?: { login: string; password: string }) => this.megaWebFallback.unrestrict(link, signal, account),
       allDebridWebUnrestrict: (link: string, signal?: AbortSignal) => this.allDebridWebFallback.unrestrict(link, signal),
       realDebridWebUnrestrict: (accountId: string, link: string, signal?: AbortSignal) => this.unrestrictRealDebridWebAccount(accountId, link, signal),
       bestDebridWebUnrestrict: (link: string, signal?: AbortSignal) => this.bestDebridWebFallback.unrestrict(link, signal),
+      ddownloadWebCookieProvider: () => this.ddownloadWebSession.getSessionCookieHeader(),
       invalidateMegaSession: () => this.megaWebFallback.invalidateSession(),
       protectEmptyClobber: loadResult.status === "empty-unreadable",
       enqueueNotification: (event) => this.notificationOutbox.enqueue(event),
@@ -823,6 +828,9 @@ export class AppController {
       void this.bestDebridWebFallback.clearSessions().catch((error) => {
         logger.warn(`BestDebrid Web-Session konnte nicht gelöscht werden: ${String(error)}`);
       });
+      void this.ddownloadWebSession.clearSession().catch((error) => {
+        logger.warn(`DDownload Web-Session konnte nicht gelöscht werden: ${String(error)}`);
+      });
     }
     return this.settings;
   }
@@ -865,6 +873,9 @@ export class AppController {
     signal?.throwIfAborted();
     if (originalSettings !== null && originalSettings !== settingsFingerprint(this.settings)) throw new Error("Einstellungen wurden während der Account-Prüfung geändert. Vorgang erneut prüfen.");
     this.updateSettings(applied.settings);
+    if (command.action === "delete" && command.kind === "ddownload-login") {
+      void this.ddownloadWebSession.clearSession();
+    }
     if (checkedStatus) this.manager.applyDebridAccountStatuses([checkedStatus]);
     const state = createRendererState(this.settings);
     this.audit("INFO", "Account aktualisiert", { action: command.action, kind: command.kind, accountId: applied.response.accountId });
@@ -888,6 +899,27 @@ export class AppController {
     signal?.throwIfAborted();
     this.assertProxyOnlyAccountSetup();
     const redactions = collectAccountStatusRedactionValues(this.settings, input);
+    if (input.kind === "ddownload-login") {
+      const login = input.identity?.trim() || this.settings.ddownloadLogin.trim();
+      const password = input.secret || this.settings.ddownloadPassword;
+      if (!login && !password) throw new Error("Account-Payload ist ungültig");
+      const status = sanitizeDebridAccountStatus(
+        await checkDdownloadAccount(
+          login,
+          password,
+          signal,
+          Date.now(),
+          (probeSignal) => this.ddownloadWebSession.probeSession(login, probeSignal)
+        ),
+        redactions
+      );
+      signal?.throwIfAborted();
+      if (!status.valid) this.throwProxyOnlyAccountFailure(status.message || "", status.checkFailure);
+      if (!status.checkFailure && !input.secret && this.settings.ddownloadLogin.trim() && this.settings.ddownloadPassword) {
+        this.manager.applyDebridAccountStatuses([status]);
+      }
+      return status;
+    }
     if (input.kind === "deepbrid-api") {
       const key = input.secret?.trim() || this.settings.deepbridApiKey.trim();
       if (!key) throw new Error("Account-Payload ist ungültig");
@@ -1196,6 +1228,28 @@ export class AppController {
     await this.allDebridWebFallback.openLoginWindow();
   }
 
+  public async openDdownloadLoginWindow(): Promise<void> {
+    this.assertProxyOnlyAccountSetup();
+    this.audit("INFO", "DDownload Login-Fenster geöffnet");
+    await this.ddownloadWebSession.openLoginWindow(this.settings.ddownloadLogin.trim(), (status, cookieHeader) => {
+      const currentLogin = this.settings.ddownloadLogin.trim();
+      const currentPassword = this.settings.ddownloadPassword;
+      const shouldUpdatePassword = !currentPassword.trim() || Boolean(parseDdownloadCookieInput(currentPassword));
+      const nextLogin = currentLogin || status.username?.trim() || status.email?.trim() || "Browser-Login";
+      const nextPassword = shouldUpdatePassword ? cookieHeader : currentPassword;
+      if (nextLogin !== this.settings.ddownloadLogin || nextPassword !== this.settings.ddownloadPassword) {
+        this.updateSettings({
+          ...this.settings,
+          ddownloadLogin: nextLogin,
+          ddownloadPassword: nextPassword
+        });
+      }
+      this.manager.onDdownloadSessionUpdated();
+      const sanitized = sanitizeDebridAccountStatus(status, collectAccountStatusRedactionValues(this.settings));
+      this.manager.applyDebridAccountStatuses([sanitized]);
+    });
+  }
+
   public async importBestDebridCookies(filePath: string): Promise<number> {
     const imported = await this.bestDebridWebFallback.importCookiesFromFile(filePath);
     this.audit("INFO", "BestDebrid Cookies importiert", {
@@ -1228,7 +1282,8 @@ export class AppController {
         this.settings,
         signal,
         (accountId, signal) => this.getRealDebridWebFallback(accountId).probeLoginState(signal),
-        scope
+        scope,
+        (probeSignal) => this.ddownloadWebSession.probeSession(this.settings.ddownloadLogin.trim(), probeSignal)
       ),
       collectAccountStatusRedactionValues(this.settings)
     );
@@ -1838,6 +1893,7 @@ export class AppController {
     this.pendingRealDebridWebAccountIds.clear();
     this.allDebridWebFallback.dispose();
     this.bestDebridWebFallback.dispose();
+    this.ddownloadWebSession.closeLoginWindow();
     await shutdownNetworkProxy();
     if (this.settings.historyRetentionMode === "session") {
       this.runHistoryLifecycleCleanup("Beenden", () => clearHistory(this.storagePaths));

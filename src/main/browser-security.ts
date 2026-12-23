@@ -47,6 +47,12 @@ export const ALLDEBRID_LOGIN_HOSTS: readonly HttpsHostRule[] = [
   { hostname: "alldebrid.com", includeSubdomains: true }
 ];
 
+export const DDOWNLOAD_LOGIN_HOSTS: readonly HttpsHostRule[] = [
+  { hostname: "ddownload.com", includeSubdomains: true },
+  { hostname: "ddl.to", includeSubdomains: true },
+  { hostname: "challenges.cloudflare.com", includeSubdomains: true }
+];
+
 export function createMainWindowWebPreferences(preload: string): WebPreferences {
   return {
     contextIsolation: true,

@@ -10,7 +10,8 @@ import { removeDownloadLinkArtifacts, removeSampleArtifacts } from "./cleanup";
 import { isExtractionStagingDirectoryName, isVerifiedExtractionOutput, withStagedExtraction } from "./extraction-output";
 import { recordArchivePasswordAttempt } from "./archive-password-diagnostics";
 import { planRarVolumeAliases, withRarVolumeAliases } from "./archive-volume-names";
-import { hasRarRecoveryRecord, repairRarWithPasswords, selectRarRepairPasswords, withRecoveredRar } from "./rar-recovery";
+import { excludeIntactVolumes, hasRarRecoveryRecord, isRarSetUnrecoverable, markRarSetUnrecoverable, rarRecoveryAttemptTimeoutMs, rarRecoveryTotalTimeoutMs, repairRarWithPasswords, selectRarRepairPasswords, withRecoveredRar } from "./rar-recovery";
+import { keepFilePageCacheWarm } from "./file-cache-warmup";
 import { checkRarVolumeCrc } from "./rar-volume-integrity";
 import { crc32Buffer } from "./integrity";
 import { rmdirWithRetry, rmWithRetry, toWindowsLongPathIfNeeded } from "./fs-retry";
@@ -103,6 +104,7 @@ export interface ExtractArchiveFailureInfo {
   category: ExtractErrorCategory;
   suggestRedownload: boolean;
   jvmFailureReason?: string;
+  intactVolumes?: string[];
 }
 
 export function extractionActivityLabel(progress: ExtractProgressUpdate): string | undefined {
@@ -150,6 +152,7 @@ export class ExtractionError extends Error {
 
 type ExtractionErrorWithHints = Error & {
   confirmedArchiveDamage?: boolean;
+  intactVolumes?: string[];
   suggestRedownload?: boolean;
   jvmFailureReason?: string;
   legacyBestPercent?: number;
@@ -2953,6 +2956,11 @@ async function runExternalExtractInner(
   throw withExtractionErrorHints(new Error(lastError || "Entpacken fehlgeschlagen"), { legacyBestPercent: bestPercent, legacyExtractor: extractorName });
 }
 
+function isFinalRarRecoveryFailure(error: unknown): boolean {
+  return classifyExtractionError(error) === "crc_error"
+    || String(error).includes("RAR-Wiederherstellung mit den vorhandenen Passwort-Kandidaten fehlgeschlagen");
+}
+
 async function runExternalExtract(
   archivePath: string,
   targetDir: string,
@@ -2979,31 +2987,49 @@ async function runExternalExtract(
     if (signal?.aborted || !["crc_error", "wrong_password"].includes(classifyExtractionError(originalError)) || !isRarArchivePath(archivePath)) throw originalError;
     const volumes = collectArchiveCleanupTargets(archivePath).filter(file => /\.(rar|r\d{2,3})$/i.test(file));
     let recoverable = false;
-    for (const volume of volumes) if (await hasRarRecoveryRecord(volume, passwordCandidates, signal)) recoverable = true;
+    const intactVolumes = (originalError as ExtractionErrorWithHints).intactVolumes || [];
+    const damagedVolumes = excludeIntactVolumes(volumes, intactVolumes);
+    for (const volume of damagedVolumes) if (await hasRarRecoveryRecord(volume, passwordCandidates, signal)) recoverable = true;
     if (!recoverable) throw originalError;
     const command = nativeExtractorCandidates(archivePath).find(candidate =>
       /^rar(?:\.exe)?$/i.test(path.basename(candidate)) && isAbsoluteCommand(candidate) && fs.existsSync(candidate)
     );
     if (!command) throw originalError;
+    if (await isRarSetUnrecoverable(volumes)) {
+      onLog?.("INFO", `RAR-Wiederherstellung übersprungen, unveränderte Dateien waren bereits nicht reparierbar: archive=${path.basename(archivePath)}`);
+      throw originalError;
+    }
+    const volumeBytes = new Map(await Promise.all(volumes.map(async (volume): Promise<[string, number]> => [volume, await fs.promises.stat(volume).then((stat) => stat.size, () => 0)])));
+    const totalTimeoutMs = rarRecoveryTotalTimeoutMs([...volumeBytes.values()].reduce((total, size) => total + size, 0));
+    let repairTimedOut = false;
     onActivity?.("repairing");
-    onLog?.("INFO", `RAR-Wiederherstellung auf Arbeitskopie: archive=${path.basename(archivePath)}, volumes=${volumes.length}`);
+    onLog?.("INFO", `RAR-Wiederherstellung auf Arbeitskopie: archive=${path.basename(archivePath)}, volumes=${volumes.length}, zu reparieren=${damagedVolumes.length}`);
     try {
       return await withRecoveredRar(archivePath, volumes, async (source, destination, recoverySignal) => {
         const repairPasswords = await selectRarRepairPasswords(source, passwordCandidates, recoverySignal);
         if (!repairPasswords.length) throw new Error("RAR-Wiederherstellung: kein gültiger Header-Schlüssel");
         await repairRarWithPasswords(source, destination, repairPasswords, async (file, attempt, password) => {
-          const attemptTimeoutMs = Math.min(60_000, await computeExtractTimeoutMs(file));
-          const result = await runExtractCommand(command, ["r", "-y", password ? `-p${password}` : "-p-", "-idq", file, `${attempt}${path.sep}`], undefined, recoverySignal, attemptTimeoutMs);
-          if (result.aborted || recoverySignal?.aborted) throw new Error("aborted:extract");
-          return result.ok;
+          const warmSource = keepFilePageCacheWarm(file, { signal: recoverySignal });
+          try {
+            const result = await runExtractCommand(command, ["r", "-y", password ? `-p${password}` : "-p-", "-idq", file, `${attempt}${path.sep}`], undefined, recoverySignal, rarRecoveryAttemptTimeoutMs(volumeBytes.get(file) || 0));
+            if (result.aborted || recoverySignal?.aborted) throw new Error("aborted:extract");
+            if (result.timedOut) {
+              repairTimedOut = true;
+              throw new Error(`RAR-Wiederherstellung abgebrochen: ${result.errorText}`);
+            }
+            return result.ok;
+          } finally {
+            await warmSource.stop();
+          }
         }, recoverySignal, true);
       }, async (source, recoverySignal) => {
         const password = await extract(source, recoverySignal);
         onLog?.("INFO", `RAR-Wiederherstellung erfolgreich geprüft: archive=${path.basename(archivePath)}`);
         return password;
-      }, signal, passwordCandidates);
+      }, signal, passwordCandidates, totalTimeoutMs, intactVolumes);
     } catch (recoveryError) {
       if (signal?.aborted) throw new Error("aborted:extract");
+      if (!repairTimedOut && isFinalRarRecoveryFailure(recoveryError)) await markRarSetUnrecoverable(volumes);
       onLog?.("WARN", `RAR-Wiederherstellung nicht erfolgreich: archive=${path.basename(archivePath)}, reason=${cleanErrorText(String(recoveryError))}`);
       throw originalError;
     }
@@ -3039,17 +3065,24 @@ async function runExternalExtractUnrepaired(
     if (!isRarArchivePath(archivePath)) return;
     onActivity?.("integrity");
     const volumes = collectArchiveCleanupTargets(archivePath).filter(file => /\.(rar|r\d{2,3})$/i.test(file));
+    const intactVolumes: string[] = [];
+    let damageMessage = "";
     for (const volume of volumes.reverse()) {
       try {
         const result = await checkRarVolumeCrc(volume, signal);
         if (result?.damaged) {
           const message = `Volume-CRC beschädigt: ${result.fileName} (erwartet ${result.expected}, gelesen ${result.actual})`;
           onLog?.("WARN", message);
-          return Object.assign(new ExtractionError(message, "crc_error"), { confirmedArchiveDamage: true, suggestRedownload: true });
+          damageMessage ||= message;
+        } else if (result) {
+          intactVolumes.push(result.fileName);
         }
       } catch (error) {
         if (signal?.aborted) throw error;
       }
+    }
+    if (damageMessage) {
+      return Object.assign(new ExtractionError(damageMessage, "crc_error"), { confirmedArchiveDamage: true, suggestRedownload: true, intactVolumes });
     }
   })();
   logger.info(`Extract-Backend Start: archive=${archiveName}, mode=${backendMode}, configuredMode=${configuredBackendMode}, pwCandidates=${passwordCandidates.length}, timeoutMs=${timeoutMs}, hybrid=${hybridMode}`);
@@ -4010,7 +4043,8 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
         errorText,
         category: errorCategory,
         suggestRedownload: errorCategory === "crc_error" || hintedError?.suggestRedownload === true,
-        jvmFailureReason: hintedError?.jvmFailureReason
+        jvmFailureReason: hintedError?.jvmFailureReason,
+        intactVolumes: hintedError?.intactVolumes
       });
       if (replacementQueued === true) replacedArchives.add(archivePath);
       logger.error(`Entpack-Fehler ${path.basename(archivePath)} [${errorCategory}]: ${errorText}`);

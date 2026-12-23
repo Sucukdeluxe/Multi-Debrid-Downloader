@@ -496,7 +496,7 @@ export interface AccountCommandResult {
 }
 
 export interface AccountCredentialCheckInput {
-  kind: "realdebrid-api" | "realdebrid-web" | "megadebrid-api" | "megadebrid-web" | "debridlink-api" | "deepbrid-api";
+  kind: "realdebrid-api" | "realdebrid-web" | "megadebrid-api" | "megadebrid-web" | "debridlink-api" | "deepbrid-api" | "ddownload-login";
   accountId?: string;
   identity?: string;
   secret?: string;
@@ -662,6 +662,7 @@ export interface PackageEntry {
   cleanupErrorCategory?: string;
   postProcessErrorCategory?: string;
   resultGeneration?: number;
+  realDebridLockedUntil?: number;
   createdAt: number;
   updatedAt: number;
 }

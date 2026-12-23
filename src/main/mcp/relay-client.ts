@@ -48,7 +48,9 @@ export class RelayAgent {
     let failures = 0;
     while (!this.abort.signal.aborted) {
       try {
-        const response = await this.request(`${this.credentials.relayUrl}/v1/agent/${this.credentials.installationId}/poll`, { headers: { Authorization: `Bearer ${this.credentials.agentToken}` }, redirect: "error", signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(30_000)]) });
+        const headers: Record<string, string> = { Authorization: `Bearer ${this.credentials.agentToken}` };
+        if (this.state !== "online") headers["X-MCP-Poll-Wait"] = "0";
+        const response = await this.request(`${this.credentials.relayUrl}/v1/agent/${this.credentials.installationId}/poll`, { headers, redirect: "error", signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(30_000)]) });
         if (response.status === 401 || response.status === 403) { await response.body?.cancel(); this.publish("blocked"); return; }
         if (!response.ok) { await response.body?.cancel(); throw new Error("relay_poll_failed"); }
         const payload = await boundedJson(response) as { commands: McpRelayCommand[]; cancellations: string[]; closedSessions: string[] };

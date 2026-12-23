@@ -51,6 +51,17 @@ export function launchMaintenance(directory: string): Promise<void> {
   });
 }
 
+async function readJobStatus(file: string): Promise<Job> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return JSON.parse((await fs.readFile(file, "utf8")).replace(/^\uFEFF/, "")) as Job;
+    } catch (error) {
+      if (attempt >= 5 || !["ENOENT", "EBUSY", "EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code || "")) throw error;
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+  }
+}
+
 export class WindowsMaintenance {
   private pending: Promise<unknown> = Promise.resolve();
   constructor(private readonly options: { root: string; platform?: string; launch?: (directory: string) => Promise<void> }) {}
@@ -61,7 +72,7 @@ export class WindowsMaintenance {
       catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "idle", id: "" }; throw error; }
     }
     if (!id || !uuid.test(id)) throw Error("Ungültiger Wartungsauftrag.");
-    const job: Job = JSON.parse((await fs.readFile(path.join(this.options.root, id, "status.json"), "utf8")).replace(/^\uFEFF/, ""));
+    const job = await readJobStatus(path.join(this.options.root, id, "status.json"));
     if (job.state === "awaiting-reboot" && job.bootAt && Date.now() - os.uptime() * 1000 > job.bootAt + 60000) return { ...job, state: "completed", result: { ...job.result, rebootObserved: true } };
     return job;
   }

@@ -129,7 +129,11 @@ export function createRendererAccounts(settings: AppSettings): RendererAccount[]
     });
   }
   if (settings.ddownloadLogin.trim() && settings.ddownloadPassword) {
-    accounts.push(singleAccount(settings, "ddownload-login", "ddownload", settings.ddownloadLogin.trim(), maskValue(settings.ddownloadLogin, 2, 4), true));
+    const status = safeStatus(settings.debridAccountStatuses["svc-ddownload"], redactions);
+    accounts.push({
+      ...singleAccount(settings, "ddownload-login", "ddownload", settings.ddownloadLogin.trim(), maskValue(settings.ddownloadLogin, 2, 4), true),
+      status
+    });
   }
   if (settings.oneFichierApiKey.trim()) {
     accounts.push(singleAccount(settings, "onefichier-api", "onefichier", "", maskValue(settings.oneFichierApiKey), true));

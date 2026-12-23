@@ -51,6 +51,7 @@ import {
 import { REQUEST_RETRIES, SAMPLE_VIDEO_EXTENSIONS, SPEED_WINDOW_SECONDS, WRITE_BUFFER_SIZE, WRITE_FLUSH_TIMEOUT_MS, ALLOCATION_UNIT_SIZE, STREAM_HIGH_WATER_MARK, DISK_BUSY_THRESHOLD_MS, DISK_BUSY_STATUS_THRESHOLD_MS } from "./constants";
 import { parseCollectorInput } from "./link-parser";
 import { chooseFocusedPackageCandidate, choosePackageCandidate, type PackageFocusCandidate } from "./package-spread";
+import { noteRealDebridDownloadRejection, noteRealDebridDownloadSuccess, noteRealDebridDownloadWithoutData, refusesRealDebridDownload } from "./realdebrid-download-rejections";
 import { RealDebridDownloadBackoffError, RealDebridRepresentationChangedError, getRealDebridDownloadRetryDelay, shouldRelinkAfterRepresentationChange } from "./download-server-backoff";
 import { getProcessingBudget } from "./processing-budget";
 
@@ -92,7 +93,7 @@ import { ensurePackageLog, getPackageLogPath as getPersistedPackageLogPath, logP
 import { logRenameEvent as writeRenameLogEvent } from "./rename-log";
 import { logDesktopRename, verifyRename, verifyRenameAsync, type RenameVerification } from "./desktop-rename-log";
 import { StoragePaths, saveSession, saveSessionAsync, saveSettings, saveSettingsAsync } from "./storage";
-import { compactErrorText, ensureDirPath, filenameFromUrl, formatEta, humanSize, looksLikeOpaqueFilename, nowMs, sanitizeFilename, sleep } from "./utils";
+import { compactErrorText, ensureDirPath, filenameFromUrl, formatEta, humanSize, isProxyConnectionFailureText, looksLikeOpaqueFilename, nowMs, sanitizeFilename, sleep } from "./utils";
 import { mergeKnownTotalBytes } from "./download-size";
 import { DiskCapacityError, DiskReservationCoordinator, type DiskReservationLease } from "./disk-space";
 import { createRendererState } from "./renderer-state";
@@ -131,7 +132,9 @@ type ActiveTask = {
   itemId: string;
   packageId: string;
   abortController: AbortController;
-  abortReason: "stop" | "cancel" | "reconnect" | "package_toggle" | "stall" | "shutdown" | "reset" | "offline_skip" | "none";
+  abortReason: "stop" | "cancel" | "reconnect" | "package_toggle" | "stall" | "shutdown" | "reset" | "offline_skip" | "account_switch" | "none";
+  accountSwitchSample?: { at: number; bytes: number };
+  accountSwitchCheckedAt?: number;
   resumable: boolean;
   nonResumableCounted: boolean;
   freshRetryUsed?: boolean;
@@ -148,6 +151,68 @@ type ActiveTask = {
   phaseDeadlineAt?: number;
   lastProgressAt?: number;
 };
+
+const REAL_DEBRID_LOCKED_PACKAGE_DEFER_MS = 10 * 60_000;
+const ACCOUNT_SWITCH_SAMPLE_MS = 20_000;
+const ACCOUNT_SWITCH_RECHECK_MS = 2 * 60_000;
+const ACCOUNT_SWITCH_MIN_BYTES_PER_SECOND = 3 * 1024 * 1024;
+const ACCOUNT_SWITCH_MIN_REMAINING_SECONDS = 60;
+
+const HTML_FILE_EXT_RE = /\.(?:html?|xhtml|mhtml|shtml)$/i;
+const HTML_DOWNLOAD_PREFIX_RE = /^\s*(?:<script\b[\s\S]{0,256}<\/script>\s*)*(?:<!doctype\s+html\b|<html\b)/i;
+
+function expectsHtmlFile(nameOrPath: string): boolean {
+  return HTML_FILE_EXT_RE.test(String(nameOrPath || "").trim());
+}
+
+function looksLikeHtmlDownloadPrefix(buf: Buffer | Uint8Array): boolean {
+  if (!buf || buf.length === 0) return false;
+  const prefix = Buffer.from(buf.subarray(0, Math.min(buf.length, 512))).toString("utf8");
+  return HTML_DOWNLOAD_PREFIX_RE.test(prefix);
+}
+
+function isUnresolvedSourceFileName(name: string, sourceUrl: string): boolean {
+  const cleaned = sanitizeFilename(name || "");
+  if (!cleaned || looksLikeOpaqueFilename(cleaned)) {
+    return true;
+  }
+  if (!path.parse(cleaned).ext) {
+    if (
+      isDdownloadLink(sourceUrl)
+      && !filenameFromDdownloadUrlPath(sourceUrl)
+      && cleaned.toLowerCase() === filenameFromUrl(sourceUrl).toLowerCase()
+    ) {
+      return true;
+    }
+    if (/^[a-z0-9]{8,20}$/i.test(cleaned) && /[a-z]/i.test(cleaned) && /\d/.test(cleaned)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function shouldReplaceItemFileName(currentName: string, candidateName: string, sourceUrl: string): boolean {
+  const candidate = sanitizeFilename(candidateName || "");
+  if (!candidate || candidate.toLowerCase() === "download.bin") {
+    return false;
+  }
+  const current = sanitizeFilename(currentName || "");
+  if (candidate === current) {
+    return false;
+  }
+  if (isUnresolvedSourceFileName(candidate, sourceUrl)) {
+    return false;
+  }
+  if (current && !isUnresolvedSourceFileName(current, sourceUrl)) {
+    if (isMultipartSeparatorDriftOnly(current, candidate)) {
+      return false;
+    }
+    if (Boolean(path.parse(current).ext) && !path.parse(candidate).ext) {
+      return false;
+    }
+  }
+  return true;
+}
 
 const DOWNLOAD_ACCOUNT_PROVIDERS: readonly DebridProvider[] = [
   "realdebrid",
@@ -506,7 +571,7 @@ export function resolveUnrestrictTimeoutBudgetMs(
     return total
       + Math.max(baseTimeoutMs, realDebridAccountAttemptTimeoutMs * accountCount)
       + REAL_DEBRID_FAIR_USAGE_PACING_MAX_WAIT_MS
-      + (REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS - 1) * (REAL_DEBRID_FAIR_USAGE_RETRY_MS + realDebridAccountAttemptTimeoutMs);
+      + Math.max(REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS - 1, accountCount) * (REAL_DEBRID_FAIR_USAGE_RETRY_MS + realDebridAccountAttemptTimeoutMs);
   }, 0);
   return Math.max(baseTimeoutMs, Math.min(Number.MAX_SAFE_INTEGER, budgetMs));
 }
@@ -550,6 +615,7 @@ type DownloadManagerOptions = {
   allDebridWebUnrestrict?: AllDebridWebUnrestrictor;
   realDebridWebUnrestrict?: RealDebridWebUnrestrictor;
   bestDebridWebUnrestrict?: BestDebridWebUnrestrictor;
+  ddownloadWebCookieProvider?: () => Promise<string>;
   invalidateMegaSession?: () => void;
   onHistoryEntry?: HistoryEntryCallback;
   enqueueNotification?: (event: NotificationEvent) => Promise<void>;
@@ -740,7 +806,7 @@ export function shouldRejectSuspiciousSmallDownload(
 
 function isFetchFailure(errorText: string): boolean {
   const text = String(errorText || "").toLowerCase();
-  return text.includes("fetch failed") || text.includes("socket hang up") || text.includes("econnreset") || text.includes("network error");
+  return text.includes("fetch failed") || text.includes("socket hang up") || text.includes("econnreset") || text.includes("network error") || isProxyConnectionFailureText(text);
 }
 
 function shouldRewindResumeTail(errorText: string): boolean {
@@ -2319,7 +2385,7 @@ export class DownloadManager extends EventEmitter {
 
   private backgroundAvailabilityAbortController: AbortController | null = null;
 
-  private backgroundAvailabilityItemIds = new Set<string>();
+  private backgroundAvailabilityItemIds = new Map<string, DownloadItem["onlineStatus"]>();
 
   private readonly backgroundAvailabilityChecksEnabled: boolean;
 
@@ -2366,12 +2432,81 @@ export class DownloadManager extends EventEmitter {
       || now - entry.cachedAt >= DownloadManager.DIRECT_LINK_CACHE_TTL_MS
       || entry.reuseCount >= DownloadManager.DIRECT_LINK_CACHE_MAX_REUSES
       || (entry.unrestricted.provider !== null && !this.isProviderConfigured(entry.unrestricted.provider))
+      || this.shouldReplaceRealDebridLink(item, entry.unrestricted.sourceAccountId, now)
     ) {
       this.cachedDirectLinkByItem.delete(item.id);
       return null;
     }
     entry.reuseCount += 1;
     return { unrestricted: entry.unrestricted, reuseCount: entry.reuseCount };
+  }
+
+  private countRealDebridDownloads(accountId: string): number {
+    let count = 0;
+    for (const itemId of this.activeTasks.keys()) {
+      const item = this.session.items[itemId];
+      if (item?.status === "downloading" && item.provider === "realdebrid" && item.providerAccountId === accountId) count += 1;
+    }
+    return count;
+  }
+
+  private hasOtherRealDebridAccount(item: DownloadItem, accountId: string, now = nowMs()): boolean {
+    return getAvailableRealDebridAccounts(this.settings, now).some((account) => account.id !== accountId && !refusesRealDebridDownload(account.id, item.url, now));
+  }
+
+  private shouldReplaceRealDebridLink(item: DownloadItem, accountId: string | undefined, now = nowMs()): boolean {
+    return Boolean(accountId)
+      && refusesRealDebridDownload(accountId!, item.url, now)
+      && !isRealDebridSustainedFairUse()
+      && this.hasOtherRealDebridAccount(item, accountId!, now);
+  }
+
+  private switchSlowDownloadsFromPausedAccounts(now: number): void {
+    if (!this.session.running || this.session.paused || this.getEffectiveSpeedLimitKbps() > 0) return;
+    for (const active of this.activeTasks.values()) {
+      const item = this.session.items[active.itemId];
+      if (!item
+        || item.status !== "downloading"
+        || item.provider !== "realdebrid"
+        || active.abortController.signal.aborted
+        || !this.shouldReplaceRealDebridLink(item, item.providerAccountId, now)) {
+        active.accountSwitchSample = undefined;
+        continue;
+      }
+      const bytes = Math.max(0, item.downloadedBytes || 0);
+      const sample = active.accountSwitchSample;
+      if (sample && now - sample.at < ACCOUNT_SWITCH_SAMPLE_MS) continue;
+      active.accountSwitchSample = { at: now, bytes };
+      if (!sample || now - (active.accountSwitchCheckedAt || 0) < ACCOUNT_SWITCH_RECHECK_MS) continue;
+      const bytesPerSecond = Math.max(0, bytes - sample.bytes) * 1000 / (now - sample.at);
+      const remainingSeconds = Math.max(0, (item.totalBytes || 0) - bytes) / Math.max(1, bytesPerSecond);
+      if (bytesPerSecond >= ACCOUNT_SWITCH_MIN_BYTES_PER_SECOND || remainingSeconds < ACCOUNT_SWITCH_MIN_REMAINING_SECONDS) continue;
+      active.accountSwitchCheckedAt = now;
+      void this.switchDownloadAccount(active, item);
+    }
+  }
+
+  private async switchDownloadAccount(active: ActiveTask, item: DownloadItem): Promise<void> {
+    const controller = active.abortController;
+    const previousAccountId = item.providerAccountId;
+    try {
+      const replacement = await this.debridService.unrestrictLink(item.url, controller.signal, undefined, "realdebrid");
+      if (controller.signal.aborted
+        || active.abortController !== controller
+        || this.activeTasks.get(item.id) !== active
+        || item.status !== "downloading"
+        || replacement.provider !== "realdebrid"
+        || !replacement.directUrl
+        || !replacement.sourceAccountId
+        || replacement.sourceAccountId === previousAccountId) return;
+      this.cachedDirectLinkByItem.set(item.id, { unrestricted: replacement, cachedAt: nowMs(), url: item.url, reuseCount: 0 });
+      active.abortReason = "account_switch";
+      controller.abort("account_switch");
+    } catch (error) {
+      this.logPackageForItem(item, "INFO", "Kein anderes Real-Debrid-Konto für laufenden Download", {
+        error: compactErrorText(error)
+      });
+    }
   }
 
   private dropCachedDirectLinkAfterFailedAttempts(item: DownloadItem): void {
@@ -2439,7 +2574,9 @@ export class DownloadManager extends EventEmitter {
       megaWebUnrestrict: options.megaWebUnrestrict,
       allDebridWebUnrestrict: options.allDebridWebUnrestrict,
       realDebridWebUnrestrict: options.realDebridWebUnrestrict,
-      bestDebridWebUnrestrict: options.bestDebridWebUnrestrict
+      bestDebridWebUnrestrict: options.bestDebridWebUnrestrict,
+      ddownloadWebCookieProvider: options.ddownloadWebCookieProvider,
+      realDebridActiveDownloads: (accountId) => this.countRealDebridDownloads(accountId)
     });
     this.invalidateMegaSessionFn = options.invalidateMegaSession;
     this.onHistoryEntryCallback = options.onHistoryEntry;
@@ -2456,6 +2593,7 @@ export class DownloadManager extends EventEmitter {
     }
     this.applyOnStartCleanupPolicy();
     this.normalizeSessionStatuses();
+    this.restoreRealDebridPackageLocks(startedAt);
     this.restoreTargetPathReservations();
     this.finalizeExistingResolvedMetadataTargets();
     this.resolveExistingQueuedOpaqueFilenames();
@@ -2855,9 +2993,7 @@ export class DownloadManager extends EventEmitter {
       || (previous.disabledProviders || []).join(",") !== (next.disabledProviders || []).join(",");
     if (!opts?.settingsOnlyImport && providerSetupChanged) {
       resetRealDebridFairUseRuntimeState();
-      this.realDebridPackageFairUseStreak.clear();
-      this.realDebridPackageDeferUntil.clear();
-      this.realDebridLockedPackages.clear();
+      this.clearRealDebridPackageLocks();
       this.realDebridRecoveryAttemptsByItem.clear();
       this.realDebridFairUseLocksByItem.clear();
       this.releaseRealDebridCooldownParks("geänderter Provider-Einstellungen");
@@ -2865,6 +3001,11 @@ export class DownloadManager extends EventEmitter {
 
     if (!opts?.settingsOnlyImport) {
       this.resolveExistingQueuedOpaqueFilenames();
+      if (previous.proxyDownloadEnabled !== next.proxyDownloadEnabled || previous.proxyListPath !== next.proxyListPath) {
+        this.checkExistingRapidgatorLinks();
+        this.checkExistingDdownloadLinks();
+        this.checkExistingOneFichierLinks();
+      }
       this.drainPostProcessWaiters();
       void this.cleanupExistingExtractedArchives().catch((err) => logger.warn(`cleanupExistingExtractedArchives Fehler (setSettings): ${compactErrorText(err)}`));
       if (!opts?.suppressRetroactiveCleanup && next.completedCleanupPolicy !== "never") {
@@ -2889,9 +3030,7 @@ export class DownloadManager extends EventEmitter {
     }
     this.lastRealDebridParisDayKey = currentParisDay;
     resetRealDebridFairUseRuntimeState();
-    this.realDebridPackageFairUseStreak.clear();
-    this.realDebridPackageDeferUntil.clear();
-    this.realDebridLockedPackages.clear();
+    this.clearRealDebridPackageLocks();
     this.realDebridRecoveryAttemptsByItem.clear();
     this.realDebridFairUseLocksByItem.clear();
     for (const key of [...this.providerFailures.keys()]) {
@@ -2923,6 +3062,35 @@ export class DownloadManager extends EventEmitter {
     this.realDebridPackageFairUseStreak.delete(packageId);
     this.realDebridPackageDeferUntil.delete(packageId);
     this.realDebridLockedPackages.delete(packageId);
+    delete this.session.packages[packageId]?.realDebridLockedUntil;
+  }
+
+  private clearRealDebridPackageLocks(keepForRestart = false): void {
+    this.realDebridPackageFairUseStreak.clear();
+    this.realDebridPackageDeferUntil.clear();
+    this.realDebridLockedPackages.clear();
+    if (keepForRestart) return;
+    for (const pkg of Object.values(this.session.packages)) delete pkg.realDebridLockedUntil;
+  }
+
+  private restoreRealDebridPackageLocks(now = nowMs()): void {
+    for (const pkg of Object.values(this.session.packages)) {
+      const until = pkg.realDebridLockedUntil || 0;
+      if (until <= now || until > now + REAL_DEBRID_LOCKED_PACKAGE_DEFER_MS) {
+        delete pkg.realDebridLockedUntil;
+        continue;
+      }
+      this.markRealDebridPackageLocked(pkg.id, until, now);
+    }
+  }
+
+  private markRealDebridPackageLocked(packageId: string, until: number, now: number): void {
+    const pkg = this.session.packages[packageId];
+    if (pkg) pkg.realDebridLockedUntil = until;
+    this.realDebridPackageDeferUntil.set(packageId, until);
+    this.realDebridLockedPackages.add(packageId);
+    const resetClock = new Date(now + msUntilNextRealDebridDailyReset(now)).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+    this.labelRealDebridLockedPackage(packageId, `Real-Debrid: Datei derzeit nicht freigegeben (Fair Use), Tagesreset um ${resetClock}`);
   }
 
   private isRealDebridProbeLimitReached(packageId: string, now: number): boolean {
@@ -2947,11 +3115,8 @@ export class DownloadManager extends EventEmitter {
     const streak = (this.realDebridPackageFairUseStreak.get(packageId) || 0) + 1;
     this.realDebridPackageFairUseStreak.set(packageId, streak);
     if (streak >= this.getRealDebridLockedFileLimit(packageId)) {
-      const deferMs = Math.min(10 * 60_000, msUntilNextRealDebridDailyReset(now));
-      this.realDebridPackageDeferUntil.set(packageId, now + deferMs);
-      this.realDebridLockedPackages.add(packageId);
-      const resetClock = new Date(now + msUntilNextRealDebridDailyReset(now)).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
-      this.labelRealDebridLockedPackage(packageId, `Real-Debrid: Datei derzeit nicht freigegeben (Fair Use), Tagesreset um ${resetClock}`);
+      const deferMs = Math.min(REAL_DEBRID_LOCKED_PACKAGE_DEFER_MS, msUntilNextRealDebridDailyReset(now));
+      this.markRealDebridPackageLocked(packageId, now + deferMs, now);
       this.realDebridPackageFairUseStreak.delete(packageId);
       const pkg = this.session.packages[packageId];
       logger.info(`Real-Debrid Fair-Use-Probe: Paket ${pkg?.name || packageId} nach ${streak} gesperrten Datei(en) für ${Math.max(1, Math.round(deferMs / 60_000))} min zurückgestellt, prüfe nächste Pakete`);
@@ -5053,9 +5218,9 @@ export class DownloadManager extends EventEmitter {
       clearTimeout(this.backgroundAvailabilityTimer);
       this.backgroundAvailabilityTimer = null;
     }
-    for (const itemId of this.backgroundAvailabilityItemIds) {
+    for (const [itemId, previousOnlineStatus] of this.backgroundAvailabilityItemIds) {
       const item = this.session.items[itemId];
-      if (item?.onlineStatus === "checking") item.onlineStatus = "online";
+      if (item?.onlineStatus === "checking") item.onlineStatus = previousOnlineStatus;
     }
     this.backgroundAvailabilityItemIds.clear();
     this.backgroundAvailabilityAbortController?.abort("shutdown");
@@ -5086,13 +5251,18 @@ export class DownloadManager extends EventEmitter {
       if (!pkg || pkg.cancelled || !pkg.enabled) continue;
       for (const itemId of pkg.itemIds) {
         const item = this.session.items[itemId];
-        if (!item || item.onlineStatus !== "online" || !this.isBackgroundAvailabilityPending(item)) continue;
+        if (!item || (item.onlineStatus !== "online" && item.onlineStatus !== undefined) || !this.isBackgroundAvailabilityPending(item)) continue;
         if (Number(item.onlineCheckedAt || 0) > staleBefore) continue;
         candidates.push(item);
       }
     }
     return candidates
-      .sort((left, right) => Number(left.onlineCheckedAt || 0) - Number(right.onlineCheckedAt || 0))
+      .sort((left, right) => {
+        const leftUnchecked = left.onlineStatus === undefined ? 0 : 1;
+        const rightUnchecked = right.onlineStatus === undefined ? 0 : 1;
+        if (leftUnchecked !== rightUnchecked) return leftUnchecked - rightUnchecked;
+        return Number(left.onlineCheckedAt || 0) - Number(right.onlineCheckedAt || 0);
+      })
       .slice(0, BACKGROUND_AVAILABILITY_BATCH_SIZE);
   }
 
@@ -5117,17 +5287,20 @@ export class DownloadManager extends EventEmitter {
 
   private applyBackgroundAvailabilityResult(
     itemId: string,
-    result: BackgroundAvailabilityResult | null
+    result: BackgroundAvailabilityResult | null,
+    previousOnlineStatus: DownloadItem["onlineStatus"]
   ): void {
     const item = this.session.items[itemId];
     if (!item) return;
     if (!this.isBackgroundAvailabilityPending(item)) {
-      if (item.onlineStatus === "checking") item.onlineStatus = "online";
+      if (item.onlineStatus === "checking") item.onlineStatus = previousOnlineStatus;
       return;
     }
     if (!result) {
-      item.onlineCheckedAt = nowMs();
-      if (item.onlineStatus === "checking") item.onlineStatus = "online";
+      item.onlineCheckedAt = previousOnlineStatus === undefined
+        ? nowMs() - BACKGROUND_AVAILABILITY_STALE_MS + 60_000
+        : nowMs();
+      if (item.onlineStatus === "checking") item.onlineStatus = previousOnlineStatus;
       return;
     }
     if (result.value.online) {
@@ -5156,9 +5329,11 @@ export class DownloadManager extends EventEmitter {
     const controller = new AbortController();
     this.backgroundAvailabilityAbortController = controller;
     const pendingByUrl = new Map<string, Promise<BackgroundAvailabilityResult | null>>();
+    const previousOnlineStatusById = new Map<string, DownloadItem["onlineStatus"]>();
     for (const item of candidates) {
+      previousOnlineStatusById.set(item.id, item.onlineStatus);
+      this.backgroundAvailabilityItemIds.set(item.id, item.onlineStatus);
       item.onlineStatus = "checking";
-      this.backgroundAvailabilityItemIds.add(item.id);
     }
     this.emitState();
 
@@ -5183,7 +5358,7 @@ export class DownloadManager extends EventEmitter {
           }
         }
         if (!this.metadataChecksActive || controller.signal.aborted) return;
-        this.applyBackgroundAvailabilityResult(candidate.id, result);
+        this.applyBackgroundAvailabilityResult(candidate.id, result, previousOnlineStatusById.get(candidate.id));
         this.persistSoon();
         this.emitState();
       });
@@ -5193,7 +5368,7 @@ export class DownloadManager extends EventEmitter {
       }
       for (const candidate of candidates) {
         const item = this.session.items[candidate.id];
-        if (item?.onlineStatus === "checking") item.onlineStatus = "online";
+        if (item?.onlineStatus === "checking") item.onlineStatus = previousOnlineStatusById.get(candidate.id);
         this.backgroundAvailabilityItemIds.delete(candidate.id);
       }
       this.persistSoon();
@@ -5245,13 +5420,27 @@ export class DownloadManager extends EventEmitter {
       }
       if (isDdownloadLink(item.url)) {
         const result = await checkDdownloadOnline(item.url, checkSignal);
-        if (result) item.onlineCheckedAt = checkedAt;
-        return result && !result.online ? "hoster" : null;
+        if (result) {
+          if (result.online) {
+            this.applyDdownloadCheckResult(item, result);
+            return null;
+          }
+          item.onlineCheckedAt = checkedAt;
+          return "hoster";
+        }
+        return null;
       }
       const results = await checkOneFichierLinks([item.url], checkSignal);
       const result = results.get(item.url);
-      if (result) item.onlineCheckedAt = checkedAt;
-      return result && !result.online ? "hoster" : null;
+      if (result) {
+        if (result.online) {
+          this.applyOneFichierCheckResult(item, result);
+          return null;
+        }
+        item.onlineCheckedAt = checkedAt;
+        return "hoster";
+      }
+      return null;
     } catch (error) {
       if (signal.aborted) {
         throw error;
@@ -5344,7 +5533,7 @@ export class DownloadManager extends EventEmitter {
     for (const itemId of itemIds) {
       const item = this.session.items[itemId];
       if (!item || !isDdownloadLink(item.url)) continue;
-      if (item.status !== "queued" && item.status !== "reconnect_wait" && item.status !== "completed") continue;
+      if (item.status !== "queued" && item.status !== "reconnect_wait" && item.status !== "completed" && item.status !== "failed") continue;
       item.onlineStatus = "checking";
       itemsToCheck.push({ itemId, url: item.url });
     }
@@ -5384,7 +5573,7 @@ export class DownloadManager extends EventEmitter {
     if (!result.online) {
       item.onlineStatus = "offline";
       item.updatedAt = nowMs();
-      if (item.status === "queued" || item.status === "reconnect_wait") {
+      if (item.status === "queued" || item.status === "reconnect_wait" || item.status === "failed") {
         item.status = "failed";
         item.fullStatus = "Offline";
         item.lastError = "Datei nicht gefunden auf DDownload";
@@ -5905,6 +6094,7 @@ export class DownloadManager extends EventEmitter {
           logger.info(`Archive nach dem Entpacken entfernt: pkg=${pkg.name}, entfernt=${removed}`);
           this.logPackageForPackage(pkg, "INFO", "Archive nach dem Entpacken entfernt", { removed });
           this.retryDiskWaitingPackages(nowMs(), true);
+          this.persistSoon();
         }
       })
       .catch((error) => {
@@ -8778,9 +8968,7 @@ export class DownloadManager extends EventEmitter {
     this.pacedStartReservationByItem.clear();
     this.retryStateByItem.clear();
     this.cachedDirectLinkByItem.clear();
-    this.realDebridPackageFairUseStreak.clear();
-    this.realDebridPackageDeferUntil.clear();
-    this.realDebridLockedPackages.clear();
+    this.clearRealDebridPackageLocks();
     this.realDebridRecoveryAttemptsByItem.clear();
     this.realDebridFairUseLocksByItem.clear();
     resetRealDebridFairUseRuntimeState();
@@ -8899,9 +9087,7 @@ export class DownloadManager extends EventEmitter {
     this.pacedStartReservationByItem.clear();
     this.retryStateByItem.clear();
     this.cachedDirectLinkByItem.clear();
-    this.realDebridPackageFairUseStreak.clear();
-    this.realDebridPackageDeferUntil.clear();
-    this.realDebridLockedPackages.clear();
+    this.clearRealDebridPackageLocks();
     this.realDebridRecoveryAttemptsByItem.clear();
     this.realDebridFairUseLocksByItem.clear();
     resetRealDebridFairUseRuntimeState();
@@ -9121,9 +9307,7 @@ export class DownloadManager extends EventEmitter {
     this.pacedStartReservationByItem.clear();
     this.retryStateByItem.clear();
     this.cachedDirectLinkByItem.clear();
-    this.realDebridPackageFairUseStreak.clear();
-    this.realDebridPackageDeferUntil.clear();
-    this.realDebridLockedPackages.clear();
+    this.clearRealDebridPackageLocks(parkForRestart);
     this.realDebridRecoveryAttemptsByItem.clear();
     this.realDebridFairUseLocksByItem.clear();
     this.lastGlobalProgressBytes = this.session.totalDownloadedBytes;
@@ -10367,13 +10551,18 @@ export class DownloadManager extends EventEmitter {
       return 0;
     }
 
+    const intactVolumes = new Set((failure.intactVolumes || []).map((name) => name.toLowerCase()));
+    const suspectArchiveItems = inspectedArchiveItems.filter(({ state }) =>
+      state.reason !== "ok" || !intactVolumes.has(path.basename(state.diskPath || "").toLowerCase()));
     const corruptArchiveItems = failure.category === "crc_error"
-      ? [...inspectedArchiveItems]
+      ? [...(suspectArchiveItems.length > 0 ? suspectArchiveItems : inspectedArchiveItems)]
       : inspectedArchiveItems.filter(({ state }) => state.reason !== "ok");
     if (failure.category === "crc_error") {
       logger.warn(
         `Auto-Recovery (${scope}): ${failure.archiveName} meldet CRC-Fehler, ` +
-        `erzwinge einmaligen Neu-Download aller ${archiveItems.length} Parts`
+        (corruptArchiveItems.length < archiveItems.length
+          ? `erzwinge einmaligen Neu-Download von ${corruptArchiveItems.length} der ${archiveItems.length} Parts, die übrigen sind nachweislich unbeschädigt`
+          : `erzwinge einmaligen Neu-Download aller ${archiveItems.length} Parts`)
       );
     }
 
@@ -10489,6 +10678,7 @@ export class DownloadManager extends EventEmitter {
       item.updatedAt = queuedAt;
       changed += 1;
     }
+    this.includeRequeuedItemsInActiveRun(pkg, corruptArchiveItems.map(({ item }) => item.id));
 
     for (const staged of stagedArchives) {
       try {
@@ -12129,10 +12319,24 @@ export class DownloadManager extends EventEmitter {
     }
   }
 
+  public onDdownloadSessionUpdated(): void {
+    this.debridService.clearDdownloadSessionCache();
+    for (const key of [...this.providerFailures.keys()]) {
+      if (key === "ddownload" || key.startsWith("ddownload:")) {
+        this.providerFailures.delete(key);
+      }
+    }
+    for (const [itemId, cached] of [...this.cachedDirectLinkByItem.entries()]) {
+      if (isDdownloadLink(cached.url)) {
+        this.cachedDirectLinkByItem.delete(itemId);
+      }
+    }
+  }
+
   private checkExistingDdownloadLinks(): void {
     const uncheckedIds: string[] = [];
     for (const item of Object.values(this.session.items)) {
-      if (item.status !== "queued" && item.status !== "reconnect_wait" && item.status !== "completed") continue;
+      if (item.status !== "queued" && item.status !== "reconnect_wait" && item.status !== "completed" && item.status !== "failed") continue;
       if (!isDdownloadLink(item.url) || item.onlineStatus === "offline") continue;
       const unresolvedFileName = looksLikeOpaqueFilename(item.fileName)
         || (!filenameFromDdownloadUrlPath(item.url) && item.fileName === filenameFromUrl(item.url));
@@ -12170,6 +12374,12 @@ export class DownloadManager extends EventEmitter {
 
   private findFallbackProviderNotInCooldown(item: DownloadItem): DebridProvider | null {
     const hosterKey = extractHosterKey(item.url);
+    if (isOneFichierLink(item.url) && this.isProviderConfigured("onefichier") && this.getProviderCooldownRemaining("onefichier") === 0) {
+      return "onefichier";
+    }
+    if (isDdownloadLink(item.url) && this.isProviderConfigured("ddownload") && this.getProviderCooldownRemaining("ddownload") === 0) {
+      return "ddownload";
+    }
     for (const provider of this.getProviderOrder()) {
       if (!this.isProviderConfigured(provider)) continue;
       const key = hosterKey && provider === "alldebrid" ? `${provider}:${hosterKey}` : provider;
@@ -12191,6 +12401,13 @@ export class DownloadManager extends EventEmitter {
     const routedProvider = hosterKey ? routing[hosterKey] : undefined;
     if (routedProvider && this.isProviderConfigured(routedProvider)) {
       return routedProvider;
+    }
+
+    if (isOneFichierLink(item.url) && this.isProviderConfigured("onefichier")) {
+      return "onefichier";
+    }
+    if (isDdownloadLink(item.url) && this.isProviderConfigured("ddownload")) {
+      return "ddownload";
     }
 
     const seen = new Set<DebridProvider>();
@@ -12623,6 +12840,7 @@ export class DownloadManager extends EventEmitter {
         this.updateStatisticsActivity(nowMs());
 
         this.runGlobalStallWatchdog(now);
+        this.switchSlowDownloadsFromPausedAccounts(now);
 
         const queuePresence = this.activeTasks.size === 0 ? this.getQueuePresence(now) : { hasImmediate: true, hasDelayed: false };
         const downloadsComplete = this.activeTasks.size === 0 && !queuePresence.hasImmediate && !queuePresence.hasDelayed;
@@ -12889,6 +13107,12 @@ export class DownloadManager extends EventEmitter {
         if (routed && isProviderUsableNow(routed)) {
           expectedProvider = routed;
         }
+      }
+      if (!expectedProvider && isOneFichierLink(item.url) && isProviderUsableNow("onefichier")) {
+        expectedProvider = "onefichier";
+      }
+      if (!expectedProvider && isDdownloadLink(item.url) && isProviderUsableNow("ddownload")) {
+        expectedProvider = "ddownload";
       }
       if (!expectedProvider) {
         expectedProvider = defaultOrderedProvider;
@@ -13345,6 +13569,7 @@ export class DownloadManager extends EventEmitter {
     const maxUnrestrictRetries = maxItemRetries;
     const maxStallRetries = maxItemRetries;
     const maxHttp416Retries = configuredRetryLimit <= 0 ? 3 : Math.max(1, Math.min(maxItemRetries, 3));
+    let transferStartedAt = 0;
     while (true) {
       try {
         const preflightReason = `${item.fullStatus || ""} ${item.lastError || ""}`.trim();
@@ -13533,9 +13758,7 @@ export class DownloadManager extends EventEmitter {
           this.realDebridFairUseLocksByItem.delete(item.id);
           this.sourcePageMissingByItem.delete(item.id);
           if (unrestricted.unlockedFromFairUse) {
-            this.realDebridPackageFairUseStreak.clear();
-            this.realDebridPackageDeferUntil.clear();
-            this.realDebridLockedPackages.clear();
+            this.clearRealDebridPackageLocks();
             this.realDebridRecoveryAttemptsByItem.clear();
             this.hadRealDebridFairUseOrCooldown = false;
             this.releaseRealDebridCooldownParks("Real-Debrid Fair-Use-Aufhebung");
@@ -13550,9 +13773,18 @@ export class DownloadManager extends EventEmitter {
         if (!usedCachedDirectLink) {
           item.retries += unrestricted.retriesUsed;
         }
-        const unrestrictedFileName = sanitizeFilename(unrestricted.fileName || filenameFromUrl(item.url));
-        if (!looksLikeOpaqueFilename(unrestrictedFileName) || looksLikeOpaqueFilename(item.fileName)) {
-          item.fileName = unrestrictedFileName;
+        const fileNameCandidates = [
+          unrestricted.fileName || "",
+          unrestricted.directUrl ? filenameFromUrl(unrestricted.directUrl) : ""
+        ];
+        for (const candidate of fileNameCandidates) {
+          if (shouldReplaceItemFileName(item.fileName || "", candidate, item.url)) {
+            item.fileName = sanitizeFilename(candidate);
+            break;
+          }
+        }
+        if (!item.fileName) {
+          item.fileName = sanitizeFilename(filenameFromUrl(item.url));
         }
         let directHost = "";
         try {
@@ -13651,6 +13883,7 @@ export class DownloadManager extends EventEmitter {
             item.updatedAt = nowMs();
             this.emitState();
           }
+          transferStartedAt = nowMs();
           const result = await this.downloadToFile(active, unrestricted.directUrl, item.targetPath, item.totalBytes, unrestricted.skipTlsVerify, pLabel, Boolean(unrestricted.bypassProxySegments));
           active.resumable = result.resumable;
           if (!active.resumable && !active.nonResumableCounted) {
@@ -13783,6 +14016,9 @@ export class DownloadManager extends EventEmitter {
         this.representationRelinksByItem.delete(item.id);
         this.markItemDirty(item.id, pkg.id);
         this.evaluateRemainingNotification();
+        if (item.provider === "realdebrid" && item.providerAccountId) {
+          noteRealDebridDownloadSuccess(item.providerAccountId, item.url, transferStartedAt);
+        }
         logger.info(`Download fertig: ${item.fileName} (${humanSize(item.downloadedBytes)}), pkg=${pkg.name}`);
         this.logPackageForItem(item, "INFO", "Download abgeschlossen", {
           downloadedBytes: item.downloadedBytes,
@@ -13879,6 +14115,24 @@ export class DownloadManager extends EventEmitter {
           });
         } else if (reason === "reset") {
           this.retryStateByItem.delete(item.id);
+        } else if (reason === "account_switch") {
+          this.logPackageForItem(item, "WARN", "Download wechselt das Real-Debrid-Konto", {
+            previousAccount: item.providerAccountLabel || "",
+            downloadedBytes: item.downloadedBytes
+          });
+          const partialPath = this.claimedTargetPathByItem.get(item.id) || String(item.targetPath || "").trim();
+          if (partialPath) {
+            try { fs.rmSync(partialPath, { force: true }); } catch {  }
+          }
+          this.releaseTargetPath(item.id);
+          item.downloadedBytes = 0;
+          item.progressPercent = 0;
+          item.totalBytes = null;
+          this.dropItemContribution(item.id);
+          this.queueRetry(item, active, 0, "Anderes Real-Debrid-Konto, Download startet neu");
+          this.persistSoon();
+          this.emitState();
+          return;
         } else if (reason === "offline_skip") {
           this.logPackageForItem(item, "WARN", "Download wegen Offline-Link im Zusammenhang übersprungen", {
             reason
@@ -13914,6 +14168,10 @@ export class DownloadManager extends EventEmitter {
           });
           const isSlowThroughput = stallErrorText.includes("slow_throughput");
           const wasValidating = item.status === "validating";
+          if (!wasValidating && item.downloadedBytes <= 0 && item.provider === "realdebrid") {
+            noteRealDebridDownloadWithoutData(item.providerAccountId || "", item.url);
+            if (this.hasOtherRealDebridAccount(item, item.providerAccountId || "")) this.cachedDirectLinkByItem.delete(item.id);
+          }
           active.stallRetries += 1;
           logger.warn(`Stall erkannt: item=${item.fileName || item.id}, phase=${wasValidating ? "validating" : "downloading"}, retry=${active.stallRetries}/${retryDisplayLimit}, bytes=${item.downloadedBytes}, error=${stallErrorText || "none"}, provider=${item.provider || "?"}`);
           const totalFailures = (active.stallRetries || 0) + (active.unrestrictRetries || 0) + (active.genericErrorRetries || 0);
@@ -14043,10 +14301,18 @@ export class DownloadManager extends EventEmitter {
           }
           if (error instanceof RealDebridDownloadBackoffError) {
             item.lastError = error.message;
+            const accountPauseMs = noteRealDebridDownloadRejection(item.providerAccountId || "", item.url, transferStartedAt);
+            if (accountPauseMs > 0) {
+              logger.warn(`Real-Debrid ${item.providerAccountLabel || "Account"}: Downloadserver lehnt Downloads ab (HTTP ${error.status}), andere Accounts werden ${Math.round(accountPauseMs / 60_000)} min bevorzugt`);
+            }
+            const replacesLink = this.shouldReplaceRealDebridLink(item, item.providerAccountId);
+            if (replacesLink) {
+              this.cachedDirectLinkByItem.delete(item.id);
+            }
             if (active.genericErrorRetries < maxGenericErrorRetries) {
               active.genericErrorRetries += 1;
               item.retries += 1;
-              const delayMs = getRealDebridDownloadRetryDelay(error, active.genericErrorRetries);
+              const delayMs = getRealDebridDownloadRetryDelay(error, replacesLink ? 1 : active.genericErrorRetries);
               const keepsCachedLink = this.cachedDirectLinkByItem.has(item.id);
               this.logPackageForItem(item, "WARN", "Real-Debrid-Downloadfehler: nur diese Datei wird wiederholt", {
                 status: error.status,
@@ -14602,6 +14868,30 @@ export class DownloadManager extends EventEmitter {
       }
       const suspiciousResumeFootprint = existingBytes > 0
         && existingBytes > persistedBytes + preallocMismatchThreshold;
+      if (existingBytes > 0 && !expectsHtmlFile(item.fileName || effectiveTargetPath)) {
+        try {
+          const fh = await fs.promises.open(effectiveTargetPath, "r");
+          try {
+            const headBuf = Buffer.alloc(Math.min(512, existingBytes));
+            const readRes = await fh.read(headBuf, 0, headBuf.length, 0);
+            if (looksLikeHtmlDownloadPrefix(headBuf.subarray(0, readRes.bytesRead))) {
+              await fh.close();
+              await fs.promises.rm(effectiveTargetPath, { force: true });
+              this.dropItemContribution(active.itemId);
+              existingBytes = 0;
+              item.downloadedBytes = 0;
+              item.progressPercent = 0;
+              logAttemptEvent("WARN", "HTML-Teil-Datei vor Resume verworfen", {
+                attempt,
+                targetPath: effectiveTargetPath
+              });
+            }
+          } finally {
+            await fh.close().catch(() => undefined);
+          }
+        } catch {
+        }
+      }
       const headers: Record<string, string> = {};
       if (existingBytes > 0) {
         headers.Range = `bytes=${existingBytes}-`;
@@ -14961,6 +15251,23 @@ export class DownloadManager extends EventEmitter {
         throw new Error(lastError);
       }
 
+      const responseContentType = String(response.headers.get("content-type") || "").toLowerCase();
+      if (
+        (responseContentType.includes("text/html") || responseContentType.includes("application/xhtml+xml"))
+        && !expectsHtmlFile(item.fileName || effectiveTargetPath)
+      ) {
+        try {
+          await response.body?.cancel();
+        } catch {
+        }
+        logAttemptEvent("WARN", "HTML-Antwort statt Dateidownload abgelehnt", {
+          attempt,
+          contentType: responseContentType,
+          directUrl
+        });
+        throw new Error("direct_link_retry_exhausted:unexpected_html_response");
+      }
+
       const acceptRanges = (response.headers.get("accept-ranges") || "").toLowerCase().includes("bytes");
       let preAllocated = false;
       let written = 0;
@@ -14968,12 +15275,7 @@ export class DownloadManager extends EventEmitter {
         if (existingBytes === 0) {
           const rawHeaderName = parseContentDispositionFilename(response.headers.get("content-disposition")).trim();
           const fromHeader = rawHeaderName ? sanitizeFilename(rawHeaderName) : "";
-          if (
-            fromHeader
-            && !looksLikeOpaqueFilename(fromHeader)
-            && fromHeader !== item.fileName
-            && !isMultipartSeparatorDriftOnly(item.fileName || "", fromHeader)
-          ) {
+          if (fromHeader && shouldReplaceItemFileName(item.fileName || "", fromHeader, item.url)) {
             const pkg = this.session.packages[item.packageId];
             if (pkg) {
               this.releaseTargetPath(item.id);
@@ -15172,16 +15474,12 @@ export class DownloadManager extends EventEmitter {
         const stallTimeoutMs = getDownloadStallTimeoutMs();
         const drainTimeoutMs = Math.max(30000, Math.min(300000, stallTimeoutMs > 0 ? stallTimeoutMs * 12 : 120000));
         let lastDiskBusyEmitAt = 0;
-        let diskBusySince = 0;
         const diskBusyStatusVisible = (nowTick: number): boolean => {
           const blockedSince = active.blockedOnDiskSince || 0;
-          if (blockedSince > 0 && nowTick - blockedSince >= DISK_BUSY_STATUS_THRESHOLD_MS) {
-            return true;
-          }
-          return diskBusySince > 0 && nowTick - diskBusySince >= DISK_BUSY_STATUS_THRESHOLD_MS;
+          return Boolean(active.blockedOnDiskWrite) && blockedSince > 0 && nowTick - blockedSince >= DISK_BUSY_STATUS_THRESHOLD_MS;
         };
 
-        const waitDrain = (): Promise<void> => new Promise((resolve, reject) => {
+        const awaitDiskWrite = (waitPromise: Promise<void>): Promise<void> => new Promise((resolve, reject) => {
           if (active.abortController.signal.aborted) {
             reject(new Error(`aborted:${active.abortReason}`));
             return;
@@ -15189,33 +15487,37 @@ export class DownloadManager extends EventEmitter {
 
           active.blockedOnDiskWrite = true;
           active.blockedOnDiskSince = nowMs();
-          if (item.status !== "paused" && !this.session.paused) {
-            const nowTick = nowMs();
-              if (diskBusyStatusVisible(nowTick) && nowTick - lastDiskBusyEmitAt >= 1200) {
-                item.status = "downloading";
-                item.speedBps = 0;
-                item.fullStatus = "Warte auf Festplatte";
-                item.updatedAt = nowTick;
-                this.emitState();
-                lastDiskBusyEmitAt = nowTick;
-                logAttemptEvent("WARN", "Schreibtask wartet auf Festplatte", {
-                  attempt,
-                  writableLength: stream.writableLength
-                });
-              }
-            }
 
           let settled = false;
-          let timeoutId: NodeJS.Timeout | null = setTimeout(() => {
-            if (settled) {
-              return;
+          let statusTimer: NodeJS.Timeout | null = setTimeout(() => {
+            if (settled || active.abortController.signal.aborted) return;
+            if (item.status === "paused" || this.session.paused) return;
+            const nowTick = nowMs();
+            if (nowTick - lastDiskBusyEmitAt >= 1200) {
+              item.status = "downloading";
+              item.speedBps = 0;
+              item.fullStatus = "Warte auf Festplatte";
+              item.updatedAt = nowTick;
+              this.emitState();
+              lastDiskBusyEmitAt = nowTick;
+              logAttemptEvent("WARN", "Schreibtask wartet auf Festplatte", {
+                attempt,
+                writableLength: stream.writableLength
+              });
             }
+          }, DISK_BUSY_STATUS_THRESHOLD_MS);
+          let timeoutId: NodeJS.Timeout | null = setTimeout(() => {
+            if (settled) return;
             settled = true;
             cleanup();
             reject(new Error("write_drain_timeout"));
           }, drainTimeoutMs);
 
           const cleanup = (): void => {
+            if (statusTimer) {
+              clearTimeout(statusTimer);
+              statusTimer = null;
+            }
             if (timeoutId) {
               clearTimeout(timeoutId);
               timeoutId = null;
@@ -15226,46 +15528,51 @@ export class DownloadManager extends EventEmitter {
             if (wasBlocked) {
               active.lastProgressAt = nowMs();
             }
-            stream.off("drain", onDrain);
-            stream.off("error", onError);
             active.abortController.signal.removeEventListener("abort", onAbort);
           };
 
-          const onDrain = (): void => {
-            if (settled) {
-              return;
-            }
-            settled = true;
-            cleanup();
-            resolve();
-          };
-          const onError = (streamError: Error): void => {
-            if (settled) {
-              return;
-            }
-            settled = true;
-            cleanup();
-            reject(streamError);
-          };
           const onAbort = (): void => {
-            if (settled) {
-              return;
-            }
+            if (settled) return;
             settled = true;
             cleanup();
             reject(new Error(`aborted:${active.abortReason}`));
           };
 
-          stream.once("drain", onDrain);
-          stream.once("error", onError);
           active.abortController.signal.addEventListener("abort", onAbort, { once: true });
+          waitPromise.then(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve();
+          }, (writeError) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(writeError);
+          });
         });
+
+        const waitDrain = (): Promise<void> => {
+          let onDrain!: () => void;
+          let onError!: (err: Error) => void;
+          const drainPromise = new Promise<void>((resolve, reject) => {
+            onDrain = () => resolve();
+            onError = (err: Error) => reject(err);
+            stream.once("drain", onDrain);
+            stream.once("error", onError);
+          });
+          return awaitDiskWrite(drainPromise).finally(() => {
+            stream.off("drain", onDrain);
+            stream.off("error", onError);
+          });
+        };
 
         let activeWriteBuf = Buffer.allocUnsafe(WRITE_BUFFER_SIZE);
         let spareWriteBuf = Buffer.allocUnsafe(WRITE_BUFFER_SIZE);
         let writeBufPos = 0;
         let lastFlushAt = nowMs();
         let pendingWriteFlush: Promise<void> | null = null;
+        let pendingWriteSettled = true;
         let pendingDirectTrafficBytes = 0;
         let lastDirectTrafficFlushAt = nowMs();
         const DIRECT_TRAFFIC_BATCH_BYTES = 256 * 1024;
@@ -15291,8 +15598,14 @@ export class DownloadManager extends EventEmitter {
 
         const alignedFlush = async (final = false): Promise<void> => {
           if (pendingWriteFlush) {
-            await pendingWriteFlush;
+            const currentPending = pendingWriteFlush;
+            if (pendingWriteSettled) {
+              await currentPending;
+            } else {
+              await awaitDiskWrite(currentPending);
+            }
             pendingWriteFlush = null;
+            pendingWriteSettled = true;
           }
           if (writeBufPos === 0) return;
           let toWrite = writeBufPos;
@@ -15310,12 +15623,14 @@ export class DownloadManager extends EventEmitter {
           const slice = flushBuf.subarray(0, toWrite);
           let writeCallbackDone!: () => void;
           let writeCallbackFail!: (err: Error) => void;
+          pendingWriteSettled = false;
           const writePromise = new Promise<void>((resolve, reject) => {
             writeCallbackDone = resolve;
             writeCallbackFail = reject;
           });
           writePromise.catch(() => {});
           const ok = stream.write(slice, (err) => {
+            pendingWriteSettled = true;
             if (err) {
               writeCallbackFail(err);
             } else {
@@ -15327,8 +15642,14 @@ export class DownloadManager extends EventEmitter {
             await waitDrain();
           }
           if (final && pendingWriteFlush) {
-            await pendingWriteFlush;
+            const finalPending = pendingWriteFlush;
+            if (pendingWriteSettled) {
+              await finalPending;
+            } else {
+              await awaitDiskWrite(finalPending);
+            }
             pendingWriteFlush = null;
+            pendingWriteSettled = true;
           }
           lastFlushAt = nowMs();
         };
@@ -15454,6 +15775,19 @@ export class DownloadManager extends EventEmitter {
               }
 
               const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+              if (existingBytes === 0 && written === 0 && !expectsHtmlFile(item.fileName || effectiveTargetPath) && looksLikeHtmlDownloadPrefix(buffer)) {
+                try { await reader.cancel(); } catch { }
+                stream.destroy();
+                try { await fs.promises.rm(effectiveTargetPath, { force: true }); } catch { }
+                this.dropItemContribution(active.itemId);
+                item.downloadedBytes = 0;
+                item.progressPercent = 0;
+                logAttemptEvent("WARN", "HTML-Body im Download-Stream abgelehnt", {
+                  attempt,
+                  directUrl
+                });
+                throw new Error("direct_link_retry_exhausted:unexpected_html_body");
+              }
               await this.applySpeedLimit(buffer.length, windowBytes, windowStarted, active);
               if (active.abortController.signal.aborted) {
                 throw new Error(`aborted:${active.abortReason}`);
@@ -15472,28 +15806,6 @@ export class DownloadManager extends EventEmitter {
               }
               if (writeBufPos > 0 && nowMs() - lastFlushAt >= WRITE_FLUSH_TIMEOUT_MS) {
                 await alignedFlush(false);
-              }
-
-              if (stream.writableLength > 0) {
-                if (diskBusySince === 0) diskBusySince = nowMs();
-                const busyMs = nowMs() - diskBusySince;
-                if (busyMs >= DISK_BUSY_STATUS_THRESHOLD_MS && item.status !== "paused" && !this.session.paused) {
-                  const nowTick = nowMs();
-                  if (nowTick - lastDiskBusyEmitAt >= 1200) {
-                    item.status = "downloading";
-                    item.speedBps = 0;
-                    item.fullStatus = "Warte auf Festplatte";
-                    item.updatedAt = nowTick;
-                    this.emitState();
-                    lastDiskBusyEmitAt = nowTick;
-                    logAttemptEvent("WARN", "Festplatten-Backpressure erkannt", {
-                      attempt,
-                      busyMs
-                    });
-                  }
-                }
-              } else {
-                diskBusySince = 0;
               }
 
               written += buffer.length;
@@ -15757,10 +16069,15 @@ export class DownloadManager extends EventEmitter {
           throw new Error(`disk_write_wait:${diskWaitReason}`);
         }
         if (
-          normalizedLastError.startsWith("range_ignored_on_resume:")
+          normalizedLastError.startsWith("direct_link_retry_exhausted:")
+          || normalizedLastError.startsWith("range_ignored_on_resume:")
           || normalizedLastError.startsWith("range_mismatch_on_resume:")
         ) {
-          throw new Error(`direct_link_retry_exhausted:${normalizedLastError}`);
+          throw new Error(
+            normalizedLastError.startsWith("direct_link_retry_exhausted:")
+              ? normalizedLastError
+              : `direct_link_retry_exhausted:${normalizedLastError}`
+          );
         }
         if (attempt < maxAttempts && written > existingBytes && shouldRewindResumeTail(normalizedLastError)) {
           resumeRewindBytesNextAttempt = Math.max(resumeRewindBytesNextAttempt, RESUME_REWIND_BYTES);
@@ -16076,6 +16393,19 @@ export class DownloadManager extends EventEmitter {
     }
     this.activeRunContextId = context.id;
     return context;
+  }
+
+  private includeRequeuedItemsInActiveRun(pkg: PackageEntry, itemIds: string[]): void {
+    if (!this.session.running || this.runPackageIds.size === 0 || itemIds.length === 0 || !pkg.enabled || pkg.cancelled) {
+      return;
+    }
+    for (const itemId of itemIds) {
+      this.runItemIds.add(itemId);
+    }
+    if (!this.runPackageIds.has(pkg.id)) {
+      this.runPackageIds.add(pkg.id);
+      this.trackActiveRunPackage(pkg.id);
+    }
   }
 
   private trackActiveRunPackage(packageId: string): void {
@@ -17421,6 +17751,7 @@ export class DownloadManager extends EventEmitter {
             if (archiveFinished) {
               const doneAt = nowMs();
               const startedAt = hybridStartTimes.get(progress.archiveName) || doneAt;
+              const replacementQueued = progress.archiveSuccess === false && autoRecoveredArchives.has(progress.archiveName);
               const doneLabel = progress.archiveSuccess === false
                 ? "Entpacken - Error"
                 : formatExtractDone(doneAt - startedAt);
@@ -17430,12 +17761,13 @@ export class DownloadManager extends EventEmitter {
               }
               for (const entry of archItems) {
                 if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus)) continue;
-                entry.fullStatus = doneLabel;
+                entry.fullStatus = replacementQueued ? `Fertig (${humanSize(entry.downloadedBytes)})` : doneLabel;
                 if (progress.archiveSuccess === true) entry.lastError = "";
                 entry.updatedAt = doneAt;
               }
               hybridResolvedItems.delete(progress.archiveName);
               hybridStartTimes.delete(progress.archiveName);
+              if (progress.archiveSuccess === true) this.queueExtractedArchiveCleanup(packageId);
               const done = currentCount;
               if (done < progress.total) {
                 pkg.postProcessLabel = `Entpacken (${done}/${progress.total}) - Nächstes Archiv...`;
@@ -17649,6 +17981,7 @@ export class DownloadManager extends EventEmitter {
           entry.updatedAt = updatedAt;
         }
       }
+      if (result.extracted > 0) this.queueExtractedArchiveCleanup(packageId);
       return result.extracted;
     } catch (error) {
       const errorText = String(error || "");
@@ -18050,12 +18383,13 @@ export class DownloadManager extends EventEmitter {
               if (archiveFinished) {
                 const doneAt = nowMs();
                 const startedAt = fullStartTimes.get(progress.archiveName) || doneAt;
+                const replacementQueued = progress.archiveSuccess === false && autoRecoveredArchives.has(progress.archiveName);
                 const doneLabel = progress.archiveSuccess === false
                   ? "Entpacken - Error"
                   : formatExtractDone(doneAt - startedAt);
                 for (const entry of archiveItems) {
                   if (entry.status !== "completed" || isExtractedLabel(entry.fullStatus)) continue;
-                  entry.fullStatus = doneLabel;
+                  entry.fullStatus = replacementQueued ? `Fertig (${humanSize(entry.downloadedBytes)})` : doneLabel;
                   if (progress.archiveSuccess === true) entry.lastError = "";
                   entry.updatedAt = doneAt;
                 }

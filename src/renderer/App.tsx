@@ -507,7 +507,7 @@ interface LinkPopupState {
   isPackage: boolean;
 }
 
-type AccountQuickAction = "realdebrid-login" | "bestdebrid-cookies" | "alldebrid-login" | "alldebrid-status";
+type AccountQuickAction = "realdebrid-login" | "bestdebrid-cookies" | "alldebrid-login" | "alldebrid-status" | "ddownload-login";
 interface AccountOption {
   kind: AccountKind;
   service: AccountService;
@@ -700,6 +700,8 @@ function getAccountQuickActionMeta(kind: AccountKind): { label: string; action: 
       return { label: "Status", action: "alldebrid-status" };
     case "alldebrid-web":
       return { label: "Login", action: "alldebrid-login" };
+    case "ddownload-login":
+      return { label: "Login", action: "ddownload-login" };
     default:
       return null;
   }
@@ -856,7 +858,7 @@ const ACCOUNT_OPTIONS: AccountOption[] = [
     serviceLabel: "DDownload",
     title: "DDownload Login",
     modeLabel: "Login",
-    pickerDescription: "Direkter Login für ddownload.com und ddl.to.",
+    pickerDescription: "Browser-Login oder xfss-Cookie für ddownload.com und ddl.to.",
     needsCredentials: true
   },
   {
@@ -1073,6 +1075,15 @@ export function buildAccountAddFields(dialog: AccountDialogState | null): Accoun
     ...((dialog.kind === "megadebrid-api" || dialog.kind === "megadebrid-web") ? [
       { id: "megaNewLogin", label: "Login / E-Mail", type: "text" as const, value: dialog.megaNewLogin },
       { id: "megaNewPassword", label: "Passwort", type: "password" as const, value: dialog.megaNewPassword }
+    ] : dialog.kind === "ddownload-login" ? [
+      { id: "login", label: "Login / E-Mail (optional bei Browser-Login)", type: "text" as const, value: dialog.login },
+      {
+        id: "password",
+        label: "Passwort oder xfss-Cookie (optional bei Browser-Login)",
+        type: "password" as const,
+        value: dialog.password,
+        help: "Passwort oder xfss-Cookie / Cookie-JSON (falls Browser-Login blockiert)"
+      }
     ] : option.needsCredentials ? [
       { id: "login", label: "Login / E-Mail", type: "text" as const, value: dialog.login },
       { id: "password", label: "Passwort", type: "password" as const, value: dialog.password }
@@ -1103,11 +1114,19 @@ function validateAccountDialog(dialog: AccountDialogState): string | null {
     return `${option.title}: Bitte Zugangstoken eintragen.`;
   }
   if (option.needsCredentials) {
-    if (!dialog.login.trim()) {
-      return `${option.title}: Bitte Login oder E-Mail eintragen.`;
-    }
-    if (!dialog.password) {
-      return `${option.title}: Bitte Passwort eintragen.`;
+    if (dialog.kind === "ddownload-login") {
+      const hasPassword = Boolean(dialog.password.trim());
+      const looksLikeCookie = /(?:^|[;\s])xfss=/i.test(dialog.password) || /^[\[{]/.test(dialog.password.trim());
+      if (hasPassword && !looksLikeCookie && !dialog.login.trim()) {
+        return `${option.title}: Bitte Login oder E-Mail eintragen.`;
+      }
+    } else {
+      if (!dialog.login.trim()) {
+        return `${option.title}: Bitte Login oder E-Mail eintragen.`;
+      }
+      if (!dialog.password) {
+        return `${option.title}: Bitte Passwort eintragen.`;
+      }
     }
   }
   if (dialog.dailyLimitGb.trim()) {
@@ -3157,7 +3176,9 @@ export function App(): ReactElement {
       } else {
         const serviceAccountId = entry.kind === "deepbrid-api"
           ? accountsOfKind(entry.kind, snapshot.accounts)[0]?.accountId || "svc-deepbrid"
-          : null;
+          : entry.kind === "ddownload-login"
+            ? accountsOfKind(entry.kind, snapshot.accounts)[0]?.accountId || "svc-ddownload"
+            : null;
         rows.push({
           rowKey: `svc-${entry.service}`,
           entry,
@@ -3522,6 +3543,10 @@ export function App(): ReactElement {
       case "alldebrid-status":
         await loadAllDebridHostInfo(false);
         return;
+      case "ddownload-login":
+        await window.rd.openDdownloadLogin();
+        showToast("DDownload Login-Fenster geöffnet", 2200);
+        return;
       default:
         return;
     }
@@ -3665,13 +3690,21 @@ export function App(): ReactElement {
           showToast("Real-Debrid Login-Fenster geöffnet", 2200);
           return;
         }
+        if (dialogSnapshot.kind === "ddownload-login" && !dialogSnapshot.password.trim()) {
+          await window.rd.openDdownloadLogin();
+          closeAccountDialog();
+          showToast("DDownload Login-Fenster geöffnet", 2200);
+          return;
+        }
         const command = buildAccountCreateCommand(dialogSnapshot);
         if (!command) throw new Error("Account-Payload ist ungültig");
         const result = await window.rd.createAccount(command);
         const persistedSettings = await window.rd.updateSettings(buildAccountCreateProviderOrderUpdate(result.settings));
         commitAuthoritativeAccountSnapshot(persistedSettings, result.accounts, result.settingsVersion);
         closeAccountDialog();
-        if (quickAction) {
+        const isDdownloadCookie = dialogSnapshot.kind === "ddownload-login"
+          && (/(?:^|[;\s])xfss=/i.test(dialogSnapshot.password) || /^[\[{]/.test(dialogSnapshot.password.trim()));
+        if (quickAction && !isDdownloadCookie) {
           await runAccountQuickAction(quickAction, result.accountId);
         } else if (selectedOption) {
           showToast(`${selectedOption.title} gespeichert`, 2200);
@@ -3718,7 +3751,9 @@ export function App(): ReactElement {
             ? () => window.rd.checkAccountCredentials({ kind: "debridlink-api", accountId: row.dlKey?.id })
             : row.entry.kind === "deepbrid-api"
               ? () => window.rd.checkAccountCredentials({ kind: "deepbrid-api", accountId: "svc-deepbrid" })
-              : undefined
+              : row.entry.kind === "ddownload-login"
+                ? () => window.rd.checkAccountCredentials({ kind: "ddownload-login", accountId: "svc-ddownload" })
+                : undefined
       : undefined;
     const nextPending = {
       ...pendingAccountTogglesRef.current,
@@ -3842,7 +3877,7 @@ export function App(): ReactElement {
 
   const checkAccountTableRow = (row: AccountTableRow): void => {
     setAccountContextMenu(null);
-    if ((row.entry.kind === "realdebrid-api" || row.entry.kind === "realdebrid-web") && row.accountId) {
+    if ((row.entry.kind === "realdebrid-api" || row.entry.kind === "realdebrid-web" || row.entry.kind === "ddownload-login") && row.accountId) {
       const kind = row.entry.kind;
       const accountId = row.accountId;
       void performQuickAction(async () => {
@@ -6657,9 +6692,12 @@ export function App(): ReactElement {
       { id: "login", label: "Login / E-Mail", type: "text" as const, value: accountEditDialog.login },
       {
         id: "password",
-        label: "Passwort",
+        label: accountEditDialog.target.kind === "ddownload-login" ? "Passwort oder xfss-Cookie" : "Passwort",
         type: "password" as const,
         value: accountEditDialog.password,
+        ...(accountEditDialog.target.kind === "ddownload-login"
+          ? { help: "Passwort oder xfss-Cookie / Cookie-JSON (falls Browser-Login blockiert)" }
+          : {}),
         storedSecret: accountEditHasStoredSecret,
         secretVisible: Boolean(accountEditSecretVisible.password),
         secretBusy: accountEditSecretBusy === "password"
@@ -6694,9 +6732,12 @@ export function App(): ReactElement {
     const editSnapshot = accountEditDialog;
     void performQuickAction(async () => {
       if (editSnapshot.target.type === "mega" || editSnapshot.target.type === "debridlink"
-        || editSnapshot.target.kind === "realdebrid-api" || editSnapshot.target.kind === "realdebrid-web") {
-        const secret = editSnapshot.target.type === "mega" ? editSnapshot.password : editSnapshot.token;
-        const kind = editSnapshot.target.kind as "realdebrid-api" | "realdebrid-web" | "megadebrid-api" | "megadebrid-web" | "debridlink-api";
+        || editSnapshot.target.kind === "realdebrid-api" || editSnapshot.target.kind === "realdebrid-web"
+        || editSnapshot.target.kind === "deepbrid-api" || editSnapshot.target.kind === "ddownload-login") {
+        const secret = editSnapshot.target.type === "mega" || editSnapshot.target.kind === "ddownload-login"
+          ? editSnapshot.password
+          : editSnapshot.token;
+        const kind = editSnapshot.target.kind as "realdebrid-api" | "realdebrid-web" | "megadebrid-api" | "megadebrid-web" | "debridlink-api" | "deepbrid-api" | "ddownload-login";
         const status = await window.rd.checkAccountCredentials({
           kind,
           accountId: editSnapshot.target.type === "mega"
@@ -6704,7 +6745,7 @@ export function App(): ReactElement {
             : editSnapshot.target.type === "debridlink"
               ? editSnapshot.target.keyId
               : editSnapshot.target.accountId,
-          identity: secret ? editSnapshot.login : undefined,
+          identity: secret || editSnapshot.target.kind === "ddownload-login" ? editSnapshot.login : undefined,
           secret: secret || undefined
         });
         if (!status.valid) throw new Error(status.message || "Zugangsdaten ungültig");
