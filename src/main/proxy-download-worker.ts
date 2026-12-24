@@ -62,6 +62,7 @@ interface SegmentedStartMessage {
   connections: number;
   totalConnectionLimit?: number;
   reservedProxyIndex?: number;
+  singleProxy?: boolean;
   skipTlsVerify?: boolean;
   minSegmentBytes?: number;
   announcedTotalBytes?: number;
@@ -437,6 +438,7 @@ function startSegmentedDownload(msg: SegmentedStartMessage): void {
         totalConnectionLimit: msg.totalConnectionLimit,
         downloadId,
         reservedProxyIndex: msg.reservedProxyIndex,
+        singleProxy: msg.singleProxy,
         signal: abortController.signal,
         skipTlsVerify: msg.skipTlsVerify,
         minSegmentBytes: msg.minSegmentBytes,

@@ -17708,6 +17708,7 @@ export class DownloadManager extends EventEmitter {
           downloadId: active.itemId,
           announcedTotalBytes: announcedTotalBytes || undefined,
           reservedProxyIndex: this.settings.proxyApiProxyIndex,
+          singleProxy: this.settings.proxySingleIp,
           signal: active.abortController.signal,
           skipTlsVerify,
           paused: Boolean(this.session.paused),

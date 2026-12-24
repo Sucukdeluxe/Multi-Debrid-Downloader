@@ -10,6 +10,7 @@ export const KIB = 1024;
 export const MIB = 1024 * KIB;
 
 export class LoopbackDownloads {
+  public readonly proxyTunnels: number[] = [];
   private readonly cleanups: Array<() => Promise<void>> = [];
 
   public async cleanup(): Promise<void> {
@@ -76,15 +77,18 @@ export class LoopbackDownloads {
   }
 
   public async createProxyList(directory: string, count: number): Promise<string> {
-    const ports = await Promise.all(Array.from({ length: count }, () => this.createConnectProxy()));
+    this.proxyTunnels.length = 0;
+    const ports = await Promise.all(Array.from({ length: count }, (_, index) => this.createConnectProxy(index)));
     const filePath = path.join(directory, `proxies-${count}.txt`);
     await fs.promises.writeFile(filePath, ports.map((port) => `127.0.0.1:${port}`).join("\n"), "utf8");
     return filePath;
   }
 
-  private async createConnectProxy(): Promise<number> {
+  private async createConnectProxy(index: number): Promise<number> {
     const server = http.createServer();
+    this.proxyTunnels[index] = 0;
     server.on("connect", (request, clientSocket, head) => {
+      this.proxyTunnels[index] += 1;
       const target = new URL(`http://${request.url}`);
       const upstream = net.connect(Number(target.port), target.hostname, () => {
         clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");

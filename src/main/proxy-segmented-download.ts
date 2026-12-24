@@ -92,6 +92,7 @@ function isOriginCertificateError(error: unknown): boolean {
 }
 const DEFAULT_CONNECTION_LIMIT = 32;
 const MAX_CONNECTION_LIMIT = 200;
+const SINGLE_PROXY_LANES_PER_CONNECTION = 2;
 const PROXY_PROBE_END = 1;
 const PLACEHOLDER_TOTAL_EXTRA_PROBES = 4;
 const EXACT_REPRESENTATION_ROUNDING_TOLERANCE_BYTES = 8_192;
@@ -182,6 +183,7 @@ export interface ProxySegmentedDownloadOptions {
   totalConnectionLimit?: number;
   downloadId?: string;
   reservedProxyIndex?: number;
+  singleProxy?: boolean;
   signal: AbortSignal;
   skipTlsVerify?: boolean;
   minSegmentBytes?: number;
@@ -261,6 +263,19 @@ function proxyEndpointKey(proxy: ProxyEndpoint): string {
     proxyEndpointKeys.set(proxy, key);
   }
   return key;
+}
+
+const singleProxyLanes = new WeakMap<ProxyEndpoint, ProxyEndpoint[]>();
+
+function getSingleProxyLanes(proxy: ProxyEndpoint, count: number): ProxyEndpoint[] {
+  const lanes = singleProxyLanes.get(proxy) ?? [];
+  singleProxyLanes.set(proxy, lanes);
+  while (lanes.length < count) {
+    const lane = { ...proxy };
+    proxyEndpointKeys.set(lane, `${proxyEndpointKey(proxy)}\0lane-${lanes.length}`);
+    lanes.push(lane);
+  }
+  return lanes.slice(0, count);
 }
 
 class OriginHttpError extends Error {
@@ -2125,16 +2140,21 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
   if (loaded.status === "empty") {
     return { status: "fallback", reason: "no_valid_proxies" };
   }
-  const poolKey = path.resolve(proxyPath);
+  const poolKey = `${path.resolve(proxyPath)}${options.singleProxy ? "\0single" : ""}`;
   const requestedConnections = normalizeProxyConnectionLimit(options.connections);
   const totalConnectionLimit = normalizeProxyConnectionLimit(options.totalConnectionLimit ?? requestedConnections, requestedConnections);
   sharedProxyCoordinator.setConnectionLimit(totalConnectionLimit);
   const reservedProxyIndex = Math.max(0, Math.floor(options.reservedProxyIndex || 0));
   const reservedProxy = reservedProxyIndex > 0 ? loaded.proxies[reservedProxyIndex - 1] : null;
+  if (options.singleProxy && !reservedProxy) {
+    return { status: "fallback", reason: "proxy_unavailable" };
+  }
   const reservedProxyKey = reservedProxy ? proxyEndpointKey(reservedProxy) : "";
-  const segmentProxies = reservedProxyKey
-    ? loaded.proxies.filter((proxy) => proxyEndpointKey(proxy) !== reservedProxyKey)
-    : loaded.proxies;
+  const segmentProxies = options.singleProxy && reservedProxy
+    ? getSingleProxyLanes(reservedProxy, totalConnectionLimit * SINGLE_PROXY_LANES_PER_CONNECTION)
+    : reservedProxyKey
+      ? loaded.proxies.filter((proxy) => proxyEndpointKey(proxy) !== reservedProxyKey)
+      : loaded.proxies;
 
   let target: URL;
   try {

@@ -8,13 +8,16 @@ import { parseRarListing, type AudioCleanupDuringExtraction, type CleanedVideo }
 import { processVideoFile } from "../src/main/video-processor";
 import { createArchive, createMovie, describeMovie, mediaToolsAvailable, packetHash } from "./support/dual-audio-archive";
 
-const faults = vi.hoisted(() => ({ ffmpeg: false }));
+const faults = vi.hoisted(() => ({ ffmpeg: false, stopAfterSeconds: 0 }));
 vi.mock("../src/main/video-processor", async (importActual) => {
   const actual = await importActual<typeof import("../src/main/video-processor")>();
   return {
     ...actual,
-    buildFfmpegRemuxArgs: (options: Parameters<typeof actual.buildFfmpegRemuxArgs>[0]) =>
-      faults.ffmpeg ? ["-kein-gueltiger-schalter"] : actual.buildFfmpegRemuxArgs(options)
+    buildFfmpegRemuxArgs: (options: Parameters<typeof actual.buildFfmpegRemuxArgs>[0]) => {
+      if (faults.ffmpeg) return ["-kein-gueltiger-schalter"];
+      const args = actual.buildFfmpegRemuxArgs(options);
+      return faults.stopAfterSeconds ? [...args.slice(0, -1), "-t", String(faults.stopAfterSeconds), ...args.slice(-1)] : args;
+    }
   };
 });
 
@@ -109,6 +112,7 @@ describe.skipIf(!mediaToolsAvailable)("audio cleanup while extracting", () => {
 
   afterEach(() => {
     faults.ffmpeg = false;
+    faults.stopAfterSeconds = 0;
     for (const directory of temporary.splice(0)) fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   });
 
@@ -158,6 +162,48 @@ describe.skipIf(!mediaToolsAvailable)("audio cleanup while extracting", () => {
     expect(await isVerifiedExtractionOutput(next.targetDir, output)).toBe(true);
     expect(fs.statSync(output).mtimeMs).toBe(new Date(2026, 5, 1, 12, 30, 15).getTime());
     expect(fs.readdirSync(path.dirname(next.targetDir)).filter(name => name.startsWith(".mdd-extract-"))).toEqual([]);
+  }, 60_000);
+
+  it.each([
+    { name: "with track lengths at the beginning", options: { layout: "ffmpeg" } },
+    { name: "with track lengths at the end", options: { layout: "tags-at-end", taggedDuration: "00:00:06.000000000" } }
+  ] as const)("cleans a film whose removed track runs longer than the picture, $name", async ({ options }) => {
+    const dirs = workspace();
+    const source = path.join(dirs.root, "quelle");
+    fs.mkdirSync(source);
+    createMovie(path.join(source, MOVIE), { ...options, foreignSeconds: 12 });
+    createArchive(path.join(dirs.packageDir, "film.rar"), source, [MOVIE], ["-m0"]);
+    const attempt = run(dirs);
+    expect(await attempt.result).toMatchObject({ extracted: 1, failed: 0 });
+    expect(attempt.cleaned).toHaveLength(1);
+    const output = path.join(dirs.targetDir, MOVIE);
+    expect(audioLanguages(output)).toEqual(["ger"]);
+    expect(Number(describeMovie(output).format.duration)).toBeCloseTo(6, 0);
+    expect(attempt.log.filter(line => line.includes("fehlgeschlagen"))).toEqual([]);
+
+    const reference = path.join(dirs.root, "bisher.German.DL.mkv");
+    fs.copyFileSync(path.join(source, MOVIE), reference);
+    expect(await processVideoFile(reference, { mode: "tag" })).toMatchObject({ action: "remuxed" });
+    expect(packetHash(output)).toBe(packetHash(reference));
+  }, 60_000);
+
+  it.each([
+    { name: "ffmpeg stops early", stopAfterSeconds: 2, options: { layout: "ffmpeg", foreignSeconds: 12 } },
+    { name: "ffmpeg stops early and the track lengths are at the end", stopAfterSeconds: 2, options: { layout: "tags-at-end", foreignSeconds: 12, taggedDuration: "00:00:06.000000000" } },
+    { name: "ffmpeg stops early and all tracks are equally long", stopAfterSeconds: 2, options: { layout: "tags-at-end" } },
+    { name: "the length of the kept tracks is unknown", stopAfterSeconds: 0, options: { layout: "tags-at-end", foreignSeconds: 12 } },
+    { name: "the kept tracks should be longer", stopAfterSeconds: 0, options: { layout: "tags-at-end", foreignSeconds: 12, taggedDuration: "00:00:09.000000000" } }
+  ] as const)("extracts normally when $name", async ({ stopAfterSeconds, options }) => {
+    const dirs = workspace();
+    const source = path.join(dirs.root, "quelle");
+    fs.mkdirSync(source);
+    createMovie(path.join(source, MOVIE), options);
+    createArchive(path.join(dirs.packageDir, "film.rar"), source, [MOVIE], ["-m0"]);
+    faults.stopAfterSeconds = stopAfterSeconds;
+    const attempt = run(dirs);
+    expect(await attempt.result).toMatchObject({ extracted: 1, failed: 0 });
+    expect(attempt.cleaned).toEqual([]);
+    expect(audioLanguages(path.join(dirs.targetDir, MOVIE))).toEqual(["eng", "ger"]);
   }, 60_000);
 
   it("cleans audio during extraction for nested episode RAR archives inside an outer RAR", async () => {

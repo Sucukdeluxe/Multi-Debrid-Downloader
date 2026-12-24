@@ -731,6 +731,13 @@ describe("settings storage", () => {
     expect(normalized.updateRepo).toBe(defaultSettings().updateRepo);
   });
 
+  it("loads through one address unless several were chosen", () => {
+    const { proxySingleIp: _missing, ...olderSettings } = defaultSettings();
+    expect(normalizeSettings(olderSettings as AppSettings).proxySingleIp).toBe(true);
+    expect(normalizeSettings({ ...defaultSettings(), proxySingleIp: false }).proxySingleIp).toBe(false);
+    expect(normalizeSettings({ ...defaultSettings(), proxySingleIp: true }).proxySingleIp).toBe(true);
+  });
+
   it("uses 32 total proxy connections as the default for new settings", () => {
     expect(defaultSettings().proxyConnectionsPerDownload).toBe(32);
   });

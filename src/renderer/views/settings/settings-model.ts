@@ -559,7 +559,7 @@ export function buildSettingsForms({
         {
           id: "speed-proxy",
           title: "Proxy-only",
-          description: "Leitet API-, Login- und Link-Anfragen über einen festen HTTP-Proxy. Downloads verwenden zusätzlich mehrere Proxys parallel. Bei aktivem Modus gibt es keinen direkten Rückfall über deine echte Verbindung.",
+          description: "Leitet API-, Login- und Link-Anfragen über einen festen HTTP-Proxy. Downloads laufen über denselben Proxy oder verteilt über die ganze Liste. Bei aktivem Modus gibt es keinen direkten Rückfall über deine echte Verbindung.",
           status: describeProxyProbe(proxyProbe, settings.proxyDownloadEnabled),
           fields: [
             {
@@ -590,6 +590,16 @@ export function buildSettingsForms({
               dependsOn: "proxyDownloadEnabled",
               disabled: !settings.proxyDownloadEnabled,
               help: "Dieser 1-basierte Eintrag bleibt für API, Login und Link-Auflösung fest. Ist er offline, wird nicht automatisch ein anderer Proxy oder die direkte Verbindung verwendet."
+            },
+            {
+              id: "proxySingleIp",
+              kind: "switch",
+              label: "Nur eine IP verwenden",
+              value: settings.proxySingleIp,
+              dependsOn: "proxyDownloadEnabled",
+              disabled: !settings.proxyDownloadEnabled,
+              keywords: "konto sperre warnung teilen mehrere ips",
+              help: "Alle Downloads laufen mit mehreren Verbindungen über den festen API-Proxy, der Dienst sieht also nur eine IP. Ausgeschaltet verteilen sie sich auf alle Proxys der Liste. Das kann bei Debrid-Diensten wie ein geteiltes Konto aussehen und zur Sperre führen."
             },
             {
               id: "proxyConnectionsPerDownload",
