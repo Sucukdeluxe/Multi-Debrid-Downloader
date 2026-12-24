@@ -34,7 +34,6 @@ class WorkerChild extends EventEmitter implements HostedChildProcess {
   constructor(
     private readonly id: number,
     private readonly send: (message: object) => void,
-    private readonly command: string,
     private readonly priority: ToolPriorityRequest
   ) {
     super();
@@ -46,7 +45,7 @@ class WorkerChild extends EventEmitter implements HostedChildProcess {
 
   started(pid: number | undefined): void {
     this.pid = pid;
-    trackRunningTool(pid, this.command, this.priority);
+    trackRunningTool(pid, this.priority);
   }
 
   kill(signal?: NodeJS.Signals): boolean {
@@ -62,7 +61,7 @@ class WorkerChild extends EventEmitter implements HostedChildProcess {
 let worker: Worker | null = null;
 let sequence = 0;
 const children = new Map<number, WorkerChild>();
-const execs = new Map<number, { callback: HostedExecCallback; command: string; priority: ToolPriorityRequest; pid?: number }>();
+const execs = new Map<number, { callback: HostedExecCallback; priority: ToolPriorityRequest; pid?: number }>();
 const transfers = new Map<number, (transfer: HostedPipelineTransfer) => void>();
 const emptyTransfer = (): HostedPipelineTransfer => ({ bytes: 0, delivered: 0, head: Buffer.alloc(0), tail: Buffer.alloc(0) });
 
@@ -101,7 +100,7 @@ function dispatch(message: HostMessage): void {
     const entry = execs.get(message.id);
     if (entry) {
       entry.pid = message.pid;
-      trackRunningTool(message.pid, entry.command, entry.priority);
+      trackRunningTool(message.pid, entry.priority);
     }
     return;
   }
@@ -167,14 +166,14 @@ export function spawnHosted(command: string, args: string[], options: HostedSpaw
   const priority: ToolPriorityRequest = { cpuPriority, ioPriority, pagePriority };
   if (!processHostEnabled()) {
     const child = spawn(command, args, spawnOptions);
-    trackRunningTool(child.pid, command, priority);
-    child.once("spawn", () => trackRunningTool(child.pid, command, priority));
+    trackRunningTool(child.pid, priority);
+    child.once("spawn", () => trackRunningTool(child.pid, priority));
     child.once("close", () => releaseRunningTool(child.pid));
     return child as unknown as HostedChildProcess;
   }
   const host = hostWorker();
   const id = ++sequence;
-  const child = new WorkerChild(id, message => { if (worker === host) host.postMessage(message); }, command, priority);
+  const child = new WorkerChild(id, message => { if (worker === host) host.postMessage(message); }, priority);
   children.set(id, child);
   host.postMessage({ type: "spawn", id, command, args, options: spawnOptions });
   return child;
@@ -186,8 +185,8 @@ export function spawnHostedPipeline(source: HostedPipelineCommand, target: Hoste
   const id = ++sequence;
   const sourceId = ++sequence;
   const targetId = ++sequence;
-  const hostedChild = (childId: number, { command, cpuPriority, ioPriority, pagePriority }: HostedPipelineCommand): WorkerChild =>
-    new WorkerChild(childId, send, command, { cpuPriority, ioPriority, pagePriority });
+  const hostedChild = (childId: number, { cpuPriority, ioPriority, pagePriority }: HostedPipelineCommand): WorkerChild =>
+    new WorkerChild(childId, send, { cpuPriority, ioPriority, pagePriority });
   const sourceChild = hostedChild(sourceId, source);
   const targetChild = hostedChild(targetId, target);
   children.set(sourceId, sourceChild);
@@ -230,12 +229,12 @@ export function execFileHosted(file: string, args: string[], options: HostedExec
     });
     pid = child?.pid;
     stop = () => { child?.kill(); };
-    trackRunningTool(pid, file, priority);
+    trackRunningTool(pid, priority);
     return;
   }
   const host = hostWorker();
   const id = ++sequence;
   stop = () => { if (worker === host) host.postMessage({ type: "kill", id }); };
-  execs.set(id, { callback: finish, command: file, priority });
+  execs.set(id, { callback: finish, priority });
   host.postMessage({ type: "exec", id, file, args, options: execOptions });
 }

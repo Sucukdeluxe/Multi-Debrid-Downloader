@@ -88,7 +88,6 @@ import {
   downloadWithProxySegmentsInWorker,
   openSingleProxyWorkerDownload,
   proxyDownloadWorkerEnabled,
-  registerProxyWorkerPidHook,
   setDiskPacingDirectories,
   setProxyWorkerDownloadPaused,
   setProxyWorkerSpeedLimits,
@@ -96,7 +95,6 @@ import {
 } from "./proxy-download-host";
 import { PacedShareWindow, sharedDiskWritePacer } from "./disk-write-pacer";
 import { isSameSpeedLimit, resolveEffectiveSpeedLimit, TransferSpeedAllocation } from "./transfer-speed-allocation";
-import { applyProcessIoAndPagePriority } from "./win-io-priority";
 import { downloadWorkerEnabled, openWorkerDownload, shutdownDownloadWorkers, type WorkerDownloadHandle } from "./download-worker-host";
 import { getNetworkProxyState } from "./network-proxy";
 import { DIRECT_HTTP_USER_AGENT } from "./direct-http-fallback";
@@ -1580,15 +1578,6 @@ const EMPTY_DIR_IGNORED_FILE_RE = /^\.rd_extract_progress(?:_[^.\\/]+)?\.json$/i
 const EXTRACTION_OUTPUT_METADATA_FILE_RE = /^\.rd_verified_extraction\.json(?:\..+\.tmp)?$/i;
 const STALE_REMUX_TEMP_RE = /^~rd[a-z0-9]+\.(mkv|mp4)$/i;
 const AUDIO_CLEANED_FILES_LIMIT = 2000;
-let proxyWorkerIoHookRegistered = false;
-
-function ensureProxyWorkerIoHookRegistered(): void {
-  if (proxyWorkerIoHookRegistered) return;
-  proxyWorkerIoHookRegistered = true;
-  registerProxyWorkerPidHook((pid) => {
-    void applyProcessIoAndPagePriority(pid, { ioPriority: "low", pagePriority: 1 });
-  });
-}
 
 function audioCleanupKey(file: { ino: bigint; size: number | bigint }): string {
   return `${file.ino}:${file.size}`;
@@ -2915,7 +2904,6 @@ export class DownloadManager extends EventEmitter {
 
   public constructor(settings: AppSettings, session: SessionState, storagePaths: StoragePaths, options: DownloadManagerOptions = {}) {
     super();
-    ensureProxyWorkerIoHookRegistered();
     const audioLimiter = this.deferredAudioStripLimiter;
     this.stopFollowingProcessingBudget = onProcessingBudgetChange((limits) => audioLimiter.updateLimit(limits.remux));
     this.settings = settings;

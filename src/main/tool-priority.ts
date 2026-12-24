@@ -1,5 +1,4 @@
 import os from "node:os";
-import path from "node:path";
 import type { ExtractCpuPriority } from "../shared/types";
 import { getDownloadsWritingState, onDownloadsWritingChange, type DownloadsWritingState } from "./processing-budget";
 import { applyProcessIoAndPagePriority, type WinIoPriorityOptions } from "./win-io-priority";
@@ -10,12 +9,10 @@ export interface ToolPriorityRequest extends WinIoPriorityOptions {
 
 interface RunningTool {
   request: ToolPriorityRequest;
-  followsDownloads: boolean;
   osPriority: number | null;
 }
 
 const CPU_BUDGET_PERCENT: Record<ExtractCpuPriority, number> = { high: 80, middle: 50, low: 25 };
-const DOWNLOAD_AWARE_TOOL_NAMES = new Set(["rar", "unrar", "winrar", "7z", "7za", "ffmpeg", "ffprobe", "java", "javaw"]);
 const runningTools = new Map<number, RunningTool>();
 
 export function normalizeToolCpuPriority(priority?: string): ExtractCpuPriority {
@@ -33,16 +30,6 @@ export function toolOsPriority(priority?: string, downloads: DownloadsWritingSta
   return os.constants.priority.PRIORITY_BELOW_NORMAL;
 }
 
-export function toolDiskPriority(downloads: DownloadsWritingState = getDownloadsWritingState()): Required<WinIoPriorityOptions> {
-  return downloads === "idle"
-    ? { ioPriority: "normal", pagePriority: 5 }
-    : { ioPriority: "low", pagePriority: 1 };
-}
-
-export function isDownloadAwareTool(command: string): boolean {
-  return DOWNLOAD_AWARE_TOOL_NAMES.has(path.basename(String(command || "")).toLowerCase().replace(/\.exe$/, ""));
-}
-
 function applyCpuPriority(pid: number, tool: RunningTool): void {
   if (process.platform !== "win32" || tool.request.cpuPriority === undefined) return;
   const next = toolOsPriority(tool.request.cpuPriority);
@@ -54,22 +41,18 @@ function applyCpuPriority(pid: number, tool: RunningTool): void {
   }
 }
 
-function applyDiskPriority(pid: number, tool: RunningTool): void {
-  const defaults: WinIoPriorityOptions = tool.followsDownloads ? toolDiskPriority() : {};
-  const ioPriority = tool.request.ioPriority ?? defaults.ioPriority;
-  const pagePriority = tool.request.pagePriority ?? defaults.pagePriority;
+function applyDiskPriority(pid: number, { ioPriority, pagePriority }: ToolPriorityRequest): void {
   if (ioPriority === undefined && pagePriority === undefined) return;
   void applyProcessIoAndPagePriority(pid, { ioPriority, pagePriority });
 }
 
-export function trackRunningTool(pid: number | undefined, command: string, request: ToolPriorityRequest): void {
+export function trackRunningTool(pid: number | undefined, request: ToolPriorityRequest): void {
   if (!pid || pid <= 0 || runningTools.has(pid)) return;
-  const followsDownloads = request.cpuPriority !== undefined || isDownloadAwareTool(command);
-  if (!followsDownloads && request.ioPriority === undefined && request.pagePriority === undefined) return;
-  const tool: RunningTool = { request, followsDownloads, osPriority: null };
+  if (request.cpuPriority === undefined && request.ioPriority === undefined && request.pagePriority === undefined) return;
+  const tool: RunningTool = { request, osPriority: null };
   runningTools.set(pid, tool);
   applyCpuPriority(pid, tool);
-  applyDiskPriority(pid, tool);
+  applyDiskPriority(pid, request);
 }
 
 export function releaseRunningTool(pid: number | undefined): void {
@@ -88,9 +71,5 @@ export function runningToolCount(): number {
 }
 
 onDownloadsWritingChange(() => {
-  for (const [pid, tool] of runningTools) {
-    if (!tool.followsDownloads) continue;
-    applyCpuPriority(pid, tool);
-    if (tool.request.ioPriority === undefined || tool.request.pagePriority === undefined) applyDiskPriority(pid, tool);
-  }
+  for (const [pid, tool] of runningTools) applyCpuPriority(pid, tool);
 });

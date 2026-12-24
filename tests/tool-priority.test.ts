@@ -50,30 +50,30 @@ describe("priority of extraction tools", () => {
     expect(tools.toolOsPriority("high")).toBe(PRIORITY_BELOW_NORMAL);
   });
 
-  it("gives repairs and extractions the same disk priority", () => {
-    tools.trackRunningTool(11, "C:\\WinRAR\\Rar.exe", {});
-    tools.trackRunningTool(12, "ffmpeg", { cpuPriority: "middle" });
-    expect(applied).toEqual([
-      { pid: 11, ioPriority: "low", pagePriority: 1 },
-      { pid: 12, ioPriority: "low", pagePriority: 1 }
-    ]);
+  it("leaves extractions their full share of the disk while downloads are written", async () => {
+    budget.setDownloadsWriting(true);
+    tools.trackRunningTool(11, {});
+    tools.trackRunningTool(12, { cpuPriority: "middle" });
+    await reportNoDownloads();
+    budget.setDownloadsWriting(true);
+    expect(applied).toEqual([]);
   });
 
   it("changes running tools once per change and leaves finished, fixed and foreign processes alone", async () => {
-    tools.trackRunningTool(21, "Rar.exe", { cpuPriority: "high" });
-    tools.trackRunningTool(22, "Rar.exe", { cpuPriority: "high" });
-    tools.trackRunningTool(23, "node.exe", { ioPriority: "very_low", pagePriority: 1 });
-    tools.trackRunningTool(24, "taskkill", {});
+    tools.trackRunningTool(21, { cpuPriority: "high" });
+    tools.trackRunningTool(22, { cpuPriority: "high" });
+    tools.trackRunningTool(23, { ioPriority: "very_low", pagePriority: 1 });
+    tools.trackRunningTool(24, {});
     tools.releaseRunningTool(22);
     expect(tools.runningToolCount()).toBe(2);
-    applied.length = 0;
+    expect(applied).toEqual([{ pid: 23, ioPriority: "very_low", pagePriority: 1 }]);
     osPriorities.length = 0;
     await reportNoDownloads();
-    expect(applied).toEqual([{ pid: 21, ioPriority: "normal", pagePriority: 5 }]);
     if (process.platform === "win32") expect(osPriorities).toEqual([[21, PRIORITY_NORMAL]]);
     budget.setDownloadsWriting(true);
     budget.setDownloadsWriting(true);
-    expect(applied).toEqual([{ pid: 21, ioPriority: "normal", pagePriority: 5 }, { pid: 21, ioPriority: "low", pagePriority: 1 }]);
+    if (process.platform === "win32") expect(osPriorities).toEqual([[21, PRIORITY_NORMAL], [21, PRIORITY_BELOW_NORMAL]]);
+    expect(applied).toHaveLength(1);
   });
 });
 
