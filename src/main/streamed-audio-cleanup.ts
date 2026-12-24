@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { SAMPLE_DIR_NAMES, SAMPLE_TOKEN_RE, SAMPLE_VIDEO_EXTENSIONS } from "./constants";
 import { toWindowsLongPathIfNeeded } from "./fs-retry";
-import { planMatroskaStream, restoreTrailingMatroskaTags } from "./matroska-metadata";
+import { planMatroskaStream, readKeptTracksDuration, restoreTrailingMatroskaTags } from "./matroska-metadata";
 import { execFileHosted, spawnHostedPipeline, type HostedChildProcess, type HostedPipelineCommand, type HostedPipelineOptions, type HostedPipelineTransfer } from "./process-host";
 import {
   buildFfmpegRemuxArgs,
@@ -247,6 +247,10 @@ function readDuration(ffprobeJson: string): number {
   }
 }
 
+function isSameDuration(seconds: number, expected: number): boolean {
+  return Math.abs(seconds - expected) <= Math.max(2, expected * 0.01);
+}
+
 function lastMessage(text: string): string {
   const lines = text.replace(/[\b]+/g, "\n").split(/\r?\n/)
     .map(line => line.replace(/\s*\d{1,3}%/g, "").trim())
@@ -254,7 +258,7 @@ function lastMessage(text: string): string {
   return lines.slice(-2).join(" | ").slice(0, 400);
 }
 
-async function verifyOutput(ffprobe: string, filePath: string, expectedSeconds: number, request: StreamedExtractionRequest): Promise<string> {
+async function verifyOutput(ffprobe: string, filePath: string, expectedSeconds: number, keptTracksSeconds: number, request: StreamedExtractionRequest): Promise<string> {
   const probeOutput = () => runVideoProcess(ffprobe, [
     "-v", "error", "-show_entries", "stream=codec_type:format=duration", "-of", "json", filePath
   ], { signal: request.signal, timeoutMs: streamedCleanupStepTimeoutMs(request.archiveBytes), cpuPriority: request.cpuPriority });
@@ -266,7 +270,7 @@ async function verifyOutput(ffprobe: string, filePath: string, expectedSeconds: 
   const types = ((JSON.parse(probe.stdout) as { streams?: Array<{ codec_type?: string }> }).streams || []).map(stream => stream.codec_type);
   if (types.join(",") !== "video,audio") return `unerwartete Spuren in der Ausgabe: ${types.join(",")}`;
   const seconds = readDuration(probe.stdout);
-  if (Number.isFinite(expectedSeconds) && !(Math.abs(seconds - expectedSeconds) <= Math.max(2, expectedSeconds * 0.01))) {
+  if (Number.isFinite(expectedSeconds) && !isSameDuration(seconds, expectedSeconds) && !isSameDuration(seconds, keptTracksSeconds)) {
     return `Laufzeit weicht ab: ${seconds} statt ${expectedSeconds} Sekunden`;
   }
   return "";
@@ -405,7 +409,8 @@ export async function extractVideoWithSingleAudioTrack(request: StreamedExtracti
     if (selection.tailBytes > 0) {
       await restoreTrailingMatroskaTags(temporaryPath, selection.head, run.transfer.tail, selection.audioRelIndex);
     }
-    const problem = await measureStep(timings, "verifyMs", () => verifyOutput(tooling.ffprobe, temporaryPath, selection.seconds, request));
+    const keptTracksSeconds = readKeptTracksDuration(selection.head, run.transfer.tail, selection.audioRelIndex);
+    const problem = await measureStep(timings, "verifyMs", () => verifyOutput(tooling.ffprobe, temporaryPath, selection.seconds, keptTracksSeconds, request));
     if (problem) return failed(problem);
 
     const outputPath = path.join(request.outputDir, video.name);

@@ -7,10 +7,10 @@ export const mediaToolsAvailable = Boolean(rarCommand)
   && spawnSync("ffmpeg", ["-version"], { windowsHide: true }).status === 0
   && spawnSync("ffprobe", ["-version"], { windowsHide: true }).status === 0;
 
-export type MovieOptions = { seconds?: number; audioLanguages?: string[]; layout?: "ffmpeg" | "tags-at-end" | "chapters-at-end"; bitrate?: string };
+export type MovieOptions = { seconds?: number; audioLanguages?: string[]; layout?: "ffmpeg" | "tags-at-end" | "chapters-at-end"; bitrate?: string; foreignSeconds?: number; taggedDuration?: string };
 
 export function createMovie(filePath: string, options: MovieOptions = {}): void {
-  const { seconds = 6, audioLanguages = ["eng", "ger"], layout = "ffmpeg", bitrate = "2M" } = options;
+  const { seconds = 6, audioLanguages = ["eng", "ger"], layout = "ffmpeg", bitrate = "2M", foreignSeconds = seconds, taggedDuration = "" } = options;
   const directory = path.dirname(filePath);
   const chapters = path.join(directory, "chapters.txt");
   const subtitles = path.join(directory, "subtitles.srt");
@@ -20,7 +20,7 @@ export function createMovie(filePath: string, options: MovieOptions = {}): void 
     "[CHAPTER]", "TIMEBASE=1/1000", `START=${seconds * 500}`, `END=${seconds * 1000}`, "title=Kapitel 2", ""
   ].join("\n"));
   fs.writeFileSync(subtitles, "1\n00:00:01,000 --> 00:00:02,000\nText\n");
-  const inputs = audioLanguages.flatMap((_, index) => ["-f", "lavfi", "-i", `sine=f=${440 * (index + 1)}:d=${seconds}`]);
+  const inputs = audioLanguages.flatMap((_, index) => ["-f", "lavfi", "-i", `sine=f=${440 * (index + 1)}:d=${index === 0 ? foreignSeconds : seconds}`]);
   const maps = audioLanguages.flatMap((language, index) => ["-map", `${index + 1}:a`, `-metadata:s:a:${index}`, `language=${language}`, `-metadata:s:a:${index}`, `title=Ton ${language}`]);
   const chapterInput = audioLanguages.length + 1;
   execFileSync("ffmpeg", [
@@ -33,7 +33,7 @@ export function createMovie(filePath: string, options: MovieOptions = {}): void 
   ], { windowsHide: true });
   fs.rmSync(chapters);
   fs.rmSync(subtitles);
-  if (layout !== "ffmpeg") moveMetadataToEnd(filePath, layout === "chapters-at-end");
+  if (layout !== "ffmpeg") moveMetadataToEnd(filePath, layout === "chapters-at-end", taggedDuration);
 }
 
 type Element = { id: number; start: number; payload: number; end: number };
@@ -70,7 +70,7 @@ function unsigned(id: string, value: number): Buffer {
   return element(id, payload);
 }
 
-function moveMetadataToEnd(filePath: string, chaptersAtEnd: boolean): void {
+function moveMetadataToEnd(filePath: string, chaptersAtEnd: boolean, taggedDuration: string): void {
   const buffer = fs.readFileSync(filePath);
   const [header, segment] = elements(buffer, 0, buffer.length);
   const parts = elements(buffer, segment.payload, segment.end);
@@ -83,6 +83,7 @@ function moveMetadataToEnd(filePath: string, chaptersAtEnd: boolean): void {
   const tags = element("1254c367", Buffer.concat(uids.map((uid, index) => element("7373", Buffer.concat([
     element("63c0", element("63c5", uid)),
     statistic("BPS", String(1000 + index)),
+    ...(taggedDuration ? [statistic("DURATION", taggedDuration)] : []),
     statistic("NUMBER_OF_FRAMES", String(2000 + index)),
     statistic("_STATISTICS_WRITING_APP", "mkvmerge v90.0")
   ])))));

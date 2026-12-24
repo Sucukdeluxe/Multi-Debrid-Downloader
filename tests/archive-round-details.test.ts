@@ -147,7 +147,7 @@ describe("the real name of a finished file", () => {
     await fixture.settled();
 
     expect(duringExtraction).toEqual([true, false]);
-    await waitUntil(() => fs.existsSync(renamedPath));
+    await waitUntil(() => fs.existsSync(renamedPath) && fixture.item("a1.rar").targetPath === renamedPath);
     expect(fixture.item("a1.rar").targetPath).toBe(renamedPath);
     expect(fixture.phases()["a1.rar"]).toBe("extracted");
     expect(extractorMock).toHaveBeenCalledTimes(1);

@@ -17,6 +17,9 @@ const ID = {
   chapters: 0x1043a770,
   tags: 0x1254c367,
   tag: 0x7373,
+  simpleTag: 0x67c8,
+  tagName: 0x45a3,
+  tagString: 0x4487,
   targets: 0x63c0,
   targetTrackUid: 0x63c5,
   targetEditionUid: 0x63c9,
@@ -146,6 +149,47 @@ export function planMatroskaStream(sourceHead: Buffer, fileBytes: number): Matro
     return { ok: true, tailBytes };
   } catch (error) {
     return { ok: false, reason: String((error as Error).message || error) };
+  }
+}
+
+function readText(buffer: Buffer, element: Element | undefined): string {
+  return element ? buffer.toString("utf8", element.payload, element.end).replace(/\0+$/, "") : "";
+}
+
+function readTaggedDurations(buffer: Buffer, tags: Element): Map<bigint, number> {
+  const durations = new Map<bigint, number>();
+  for (const tag of readChildren(buffer, tags).filter(child => child.id === ID.tag)) {
+    const parts = readChildren(buffer, tag);
+    const uids = parts.filter(part => part.id === ID.targets)
+      .flatMap(targets => readChildren(buffer, targets).filter(target => target.id === ID.targetTrackUid))
+      .map(target => readUnsigned(buffer, target));
+    for (const simple of parts.filter(part => part.id === ID.simpleTag)) {
+      const values = readChildren(buffer, simple);
+      if (readText(buffer, values.find(value => value.id === ID.tagName)) !== "DURATION") continue;
+      const time = /^(\d+):(\d+):(\d+(?:\.\d+)?)$/.exec(readText(buffer, values.find(value => value.id === ID.tagString)));
+      if (!time) continue;
+      for (const uid of uids) durations.set(uid, Number(time[1]) * 3600 + Number(time[2]) * 60 + Number(time[3]));
+    }
+  }
+  return durations;
+}
+
+export function readKeptTracksDuration(sourceHead: Buffer, sourceTail: Buffer, audioRelIndex: number): number {
+  try {
+    const head = readHead(sourceHead);
+    if (!head) return Number.NaN;
+    const kept = [
+      head.tracks.find(track => track.type === VIDEO_TRACK),
+      head.tracks.filter(track => track.type === AUDIO_TRACK)[audioRelIndex]
+    ];
+    const tail = sourceTail.length > 0 ? readElement(sourceTail, 0) : null;
+    const durations = new Map([
+      ...head.elements.filter(element => element.id === ID.tags).flatMap(tags => [...readTaggedDurations(sourceHead, tags)]),
+      ...(tail?.id === ID.tags ? readTaggedDurations(sourceTail, tail) : [])
+    ]);
+    return Math.max(...kept.map(track => track ? durations.get(track.uid) ?? Number.NaN : Number.NaN));
+  } catch {
+    return Number.NaN;
   }
 }
 
