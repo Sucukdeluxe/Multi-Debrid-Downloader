@@ -1239,6 +1239,7 @@ export async function downloadWithProxySegmentsInWorker(
       connections: options.connections,
       totalConnectionLimit: options.totalConnectionLimit,
       reservedProxyIndex: options.reservedProxyIndex,
+      singleProxy: options.singleProxy,
       skipTlsVerify: options.skipTlsVerify,
       minSegmentBytes: options.minSegmentBytes,
       announcedTotalBytes: options.announcedTotalBytes,

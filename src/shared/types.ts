@@ -176,6 +176,7 @@ export interface ProxyDownloadSettings {
   proxyDownloadEnabled: boolean;
   proxyListPath: string;
   proxyApiProxyIndex: number;
+  proxySingleIp: boolean;
   proxyConnectionsPerDownload: number;
 }
 

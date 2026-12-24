@@ -285,3 +285,22 @@ describe("speed limit of running proxy downloads", () => {
     expect(fs.existsSync(run.item("item-1").targetPath)).toBe(true);
   }, 90_000);
 });
+
+describe("addresses used by proxy downloads", () => {
+  it("loads through the fixed proxy only", async () => {
+    const run = await startRun({ items: 2, megabytes: 40, proxies: 6 });
+    await run.manager.start();
+    await expectFinished(run);
+    expect(run.manager.getSettings().proxySingleIp).toBe(true);
+    expect(loopback.proxyTunnels[0]).toBeGreaterThan(2);
+    expect(loopback.proxyTunnels.slice(1)).toEqual([0, 0, 0, 0, 0]);
+  }, 40_000);
+
+  it("spreads over the list when several addresses are allowed", async () => {
+    const run = await startRun({ items: 2, megabytes: 40, proxies: 6, settings: { proxySingleIp: false } });
+    await run.manager.start();
+    await expectFinished(run);
+    expect(loopback.proxyTunnels[0]).toBe(0);
+    expect(loopback.proxyTunnels.slice(1).filter((tunnels) => tunnels > 0).length).toBeGreaterThan(1);
+  }, 40_000);
+});

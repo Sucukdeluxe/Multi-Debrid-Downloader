@@ -625,6 +625,70 @@ describe("proxy segmented download", () => {
     expect(counters.every((counter) => ((counter as { maxActiveRequests?: number }).maxActiveRequests || 0) <= 1)).toBe(true);
   }, 20000);
 
+  describe("with one address for all connections", () => {
+    async function setup(fixedProxyWorks = true) {
+      const content = Buffer.allocUnsafe(512 * 1024);
+      for (let index = 0; index < content.length; index += 1) content[index] = index % 241;
+      const target = await createRangeServer(content);
+      const counters = Array.from({ length: 5 }, () => ({ value: 0, active: 0, maxActive: 0 }));
+      const proxies = await Promise.all(counters.map((counter, index) => index === 1 && !fixedProxyWorks
+        ? createRejectingProxy()
+        : createConnectProxy(`one${index}`, `pass${index}`, counter, 20)));
+      const directory = await createTempDirectory();
+      const proxyListPath = path.join(directory, "one-address.txt");
+      await fs.promises.writeFile(proxyListPath, proxies.map((proxy, index) => `one${index}:pass${index}@127.0.0.1:${proxy.port}`).join("\n"));
+      const download = (name: string, reservedProxyIndex = 2) => downloadWithProxySegments({
+        directUrl: `http://127.0.0.1:${target.port}/${name}`,
+        targetPath: path.join(directory, name),
+        proxyListPath,
+        connections: 6,
+        totalConnectionLimit: 6,
+        reservedProxyIndex,
+        singleProxy: true,
+        minSegmentBytes: 1,
+        connectTimeoutMs: 1_000,
+        signal: new AbortController().signal
+      });
+      return { content, counters, directory, download };
+    }
+
+    it("opens several connections through the fixed proxy and none through the others", async () => {
+      const { content, counters, directory, download } = await setup();
+
+      expect(await download("a.bin")).toEqual(expect.objectContaining({ status: "completed", connections: 6 }));
+
+      expect(await fs.promises.readFile(path.join(directory, "a.bin"))).toEqual(content);
+      expect(counters.map((counter) => counter.value > 0)).toEqual([false, true, false, false, false]);
+      expect(counters[1].maxActive).toBeGreaterThan(3);
+    }, 20_000);
+
+    it("shares the total number of connections between two files", async () => {
+      const { content, counters, directory, download } = await setup();
+
+      const results = await Promise.all([download("a.bin"), download("b.bin")]);
+
+      expect(results.map((result) => result.status)).toEqual(["completed", "completed"]);
+      for (const name of ["a.bin", "b.bin"]) expect(await fs.promises.readFile(path.join(directory, name))).toEqual(content);
+      expect(counters.map((counter) => counter.value > 0)).toEqual([false, true, false, false, false]);
+    }, 20_000);
+
+    it("does not move to another address when the fixed proxy refuses", async () => {
+      const { counters, download } = await setup(false);
+
+      expect((await download("a.bin")).status).toBe("fallback");
+
+      expect(counters.every((counter) => counter.value === 0)).toBe(true);
+    }, 20_000);
+
+    it("does not move to another address when the fixed entry is missing in the list", async () => {
+      const { counters, download } = await setup();
+
+      expect(await download("a.bin", 9)).toEqual({ status: "fallback", reason: "proxy_unavailable" });
+
+      expect(counters.every((counter) => counter.value === 0)).toBe(true);
+    }, 20_000);
+  });
+
   it("reduces new parallel range requests after a transient origin 503", async () => {
     const content = Buffer.allocUnsafe(192 * 1024);
     for (let index = 0; index < content.length; index += 1) content[index] = index % 227;

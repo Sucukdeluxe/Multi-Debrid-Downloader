@@ -721,8 +721,16 @@ describe("settings views", () => {
       "proxyDownloadEnabled",
       "proxyListPath",
       "proxyApiProxyIndex",
+      "proxySingleIp",
       "proxyConnectionsPerDownload"
     ]);
+    expect(proxyGroup?.fields.find((field) => field.id === "proxySingleIp")).toEqual(expect.objectContaining({
+      kind: "switch",
+      label: "Nur eine IP verwenden",
+      value: true,
+      dependsOn: "proxyDownloadEnabled",
+      disabled: false
+    }));
     expect(proxyGroup?.fields.find((field) => field.id === "proxyListPath")).toEqual(expect.objectContaining({
       value: "C:\\proxy-list.txt",
       actionLabel: "Datei wählen",

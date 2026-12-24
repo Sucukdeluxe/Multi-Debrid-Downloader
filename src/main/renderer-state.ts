@@ -224,6 +224,7 @@ export function createRendererSettings(
     proxyDownloadEnabled: settings.proxyDownloadEnabled,
     proxyListPath: settings.proxyListPath,
     proxyApiProxyIndex: settings.proxyApiProxyIndex,
+    proxySingleIp: settings.proxySingleIp,
     proxyConnectionsPerDownload: settings.proxyConnectionsPerDownload,
     updateRepo: settings.updateRepo,
     autoUpdateCheck: settings.autoUpdateCheck,

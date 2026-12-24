@@ -113,6 +113,7 @@ export function defaultSettings(): AppSettings {
     proxyDownloadEnabled: false,
     proxyListPath: "",
     proxyApiProxyIndex: 1,
+    proxySingleIp: true,
     proxyConnectionsPerDownload: 32,
     updateRepo: DEFAULT_UPDATE_REPO,
     autoUpdateCheck: true,
