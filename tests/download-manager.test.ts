@@ -5492,7 +5492,7 @@ describe("download manager", () => {
         return new Response(
           JSON.stringify({
             download: directUrl,
-            filename: "6f09df2984fe01378537c7cd8d7fa7ce",
+            filename: "cccccccccccccccccccccccccccccccc",
             filesize: binary.length
           }),
           {
@@ -5518,7 +5518,7 @@ describe("download manager", () => {
         createStoragePaths(path.join(root, "state"))
       );
 
-      manager.addPackages([{ name: "content-name", links: ["https://rapidgator.net/file/6f09df2984fe01378537c7cd8d7fa7ce"] }]);
+      manager.addPackages([{ name: "content-name", links: ["https://rapidgator.net/file/cccccccccccccccccccccccccccccccc"] }]);
       await manager.start();
       await waitFor(() => !manager.getSnapshot().session.running, 25000);
 

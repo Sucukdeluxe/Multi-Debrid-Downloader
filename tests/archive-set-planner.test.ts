@@ -18,22 +18,22 @@ function only(specs: Spec[], options?: Parameters<typeof planArchiveSets>[1]): A
 }
 
 const OPAQUE = "a9f8e7d6c5b4a3210987654321fedcba";
-const TULSA_E07 = "Tulsa.King.S04E07.German.DL.1080p.WEB.h264-WvF";
+const SHOW_E07 = "Example.Show.S04E07.German.DL.1080p.WEB.h264-GROUP";
 
 describe("archive sets of a package", () => {
   it("keeps the episodes of the season apart and counts only the parts of each one", () => {
     const { sets, setByItemId } = plan([
-      ["Tulsa.King.S04E02.German.DL.1080p.WEB.h264-WvF.part1.rar", "ready", 1000],
-      ["Tulsa.King.S04E02.German.DL.1080p.WEB.h264-WvF.part2.rar", "ready", 700],
-      [`${TULSA_E07}.part1.rar`, "open", 1000],
-      [`${TULSA_E07}.part2.rar`, "ready", 735]
+      ["Example.Show.S04E02.German.DL.1080p.WEB.h264-GROUP.part1.rar", "ready", 1000],
+      ["Example.Show.S04E02.German.DL.1080p.WEB.h264-GROUP.part2.rar", "ready", 700],
+      [`${SHOW_E07}.part1.rar`, "open", 1000],
+      [`${SHOW_E07}.part2.rar`, "ready", 735]
     ]);
 
     expect(sets.map((set) => [set.entryName, set.state, set.readyParts, set.totalParts])).toEqual([
-      ["Tulsa.King.S04E02.German.DL.1080p.WEB.h264-WvF.part1.rar", "ready", 2, 2],
-      [`${TULSA_E07}.part1.rar`, "waiting", 1, 2]
+      ["Example.Show.S04E02.German.DL.1080p.WEB.h264-GROUP.part1.rar", "ready", 2, 2],
+      [`${SHOW_E07}.part1.rar`, "waiting", 1, 2]
     ]);
-    expect(setByItemId.get(`${TULSA_E07}.part2.rar`)).toBe(sets[1]);
+    expect(setByItemId.get(`${SHOW_E07}.part2.rar`)).toBe(sets[1]);
     expect(sets[0].bytes).toBe(1700);
   });
 

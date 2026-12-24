@@ -2514,14 +2514,14 @@ describe("debrid service", () => {
       if (url.includes("api.real-debrid.com/rest/1.0/unrestrict/link")) {
         return new Response(JSON.stringify({
           download: "https://cdn.example/file.bin",
-          filename: "6f09df2984fe01378537c7cd8d7fa7ce",
+          filename: "cccccccccccccccccccccccccccccccc",
           filesize: 2048
         }), {
           status: 200,
           headers: { "Content-Type": "application/json" }
         });
       }
-      if (url.includes("rapidgator.net/file/6f09df2984fe01378537c7cd8d7fa7ce")) {
+      if (url.includes("rapidgator.net/file/cccccccccccccccccccccccccccccccc")) {
         return new Response("<html><head><title>download file Banshee.S04E01.German.DL.720p.part01.rar - Rapidgator</title></head></html>", {
           status: 200,
           headers: { "Content-Type": "text/html" }
@@ -2531,7 +2531,7 @@ describe("debrid service", () => {
     }) as typeof fetch;
 
     const service = new DebridService(settings);
-    const result = await service.unrestrictLink("https://rapidgator.net/file/6f09df2984fe01378537c7cd8d7fa7ce");
+    const result = await service.unrestrictLink("https://rapidgator.net/file/cccccccccccccccccccccccccccccccc");
     expect(result.provider).toBe("realdebrid");
     expect(result.fileName).toBe("Banshee.S04E01.German.DL.720p.part01.rar");
   });
@@ -2794,7 +2794,7 @@ describe("normalizeResolvedFilename", () => {
   it("returns empty for opaque or non-filename values", () => {
     expect(normalizeResolvedFilename("")).toBe("");
     expect(normalizeResolvedFilename("just some text")).toBe("");
-    expect(normalizeResolvedFilename("e51f6809bb6ca615601f5ac5db433737")).toBe("");
+    expect(normalizeResolvedFilename("dddddddddddddddddddddddddddddddd")).toBe("");
     expect(normalizeResolvedFilename("download.bin")).toBe("");
   });
 
@@ -3331,7 +3331,7 @@ describe("filenameFromRapidgatorUrlPath", () => {
   });
 
   it("returns empty for hash-only URL paths", () => {
-    expect(filenameFromRapidgatorUrlPath("https://rapidgator.net/file/e51f6809bb6ca615601f5ac5db433737"))
+    expect(filenameFromRapidgatorUrlPath("https://rapidgator.net/file/dddddddddddddddddddddddddddddddd"))
       .toBe("");
   });
 

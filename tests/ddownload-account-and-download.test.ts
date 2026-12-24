@@ -216,9 +216,9 @@ describe("DDownload standalone unrestrict and error preservation", () => {
           headers: { location: "https://s99.dstorage.org/d/xyz/sample.part01.rar" }
         });
       }
-      expect(url).toBe("https://ddownload.com/1qk7uhgwr057");
+      expect(url).toBe("https://ddownload.com/aaaa1111bbbb");
       return new Response(
-        `<html><h2 class="dk-dl-name">sample.part01.rar</h2><span class="dk-dl-size">1.5 GB</span><input name="id" value="1qk7uhgwr057" /><input name="rand" value="r123" /></html>`,
+        `<html><h2 class="dk-dl-name">sample.part01.rar</h2><span class="dk-dl-size">1.5 GB</span><input name="id" value="aaaa1111bbbb" /><input name="rand" value="r123" /></html>`,
         { status: 200, headers: { "content-type": "text/html" } }
       );
     });
@@ -237,7 +237,7 @@ describe("DDownload standalone unrestrict and error preservation", () => {
       },
       { ddownloadWebCookieProvider: async () => "login=user; xfss=session_tok_1" }
     );
-    const result = await service.unrestrictLink("https://ddownload.com/1qk7uhgwr057");
+    const result = await service.unrestrictLink("https://ddownload.com/aaaa1111bbbb");
     expect(result.provider).toBe("ddownload");
     expect(result.directUrl).toBe("https://s99.dstorage.org/d/xyz/sample.part01.rar");
     expect(result.fileName).toBe("sample.part01.rar");
@@ -267,7 +267,7 @@ describe("DDownload standalone unrestrict and error preservation", () => {
       }
       expect(headers.get("cookie")).toBe(`xfss=${bareToken}`);
       return new Response(
-        `<html><h2 class="dk-dl-name">bare_cookie.part01.rar</h2><span class="dk-dl-size">1.00 GB</span><input name="id" value="1qk7uhgwr057" /><input name="rand" value="r999" /></html>`,
+        `<html><h2 class="dk-dl-name">bare_cookie.part01.rar</h2><span class="dk-dl-size">1.00 GB</span><input name="id" value="aaaa1111bbbb" /><input name="rand" value="r999" /></html>`,
         { status: 200, headers: { "content-type": "text/html" } }
       );
     }));
@@ -287,7 +287,7 @@ describe("DDownload standalone unrestrict and error preservation", () => {
       ddownloadLogin: "user@example.test",
       ddownloadPassword: bareToken
     });
-    const result = await service.unrestrictLink("https://ddownload.com/1qk7uhgwr057");
+    const result = await service.unrestrictLink("https://ddownload.com/aaaa1111bbbb");
     expect(result.provider).toBe("ddownload");
     expect(result.directUrl).toBe("https://s99.dstorage.org/d/xyz/bare_cookie.part01.rar");
     expect(result.fileName).toBe("bare_cookie.part01.rar");
@@ -307,8 +307,8 @@ describe("DDownload standalone unrestrict and error preservation", () => {
         ddownloadPassword: "normal-password"
       }
     );
-    await expect(service.unrestrictLink("https://ddownload.com/1qk7uhgwr057")).rejects.toThrow(/HTTP 403/i);
-    await expect(service.unrestrictLink("https://ddownload.com/1qk7uhgwr057")).rejects.not.toThrow(/Kein Debrid-Provider konfiguriert/i);
+    await expect(service.unrestrictLink("https://ddownload.com/aaaa1111bbbb")).rejects.toThrow(/HTTP 403/i);
+    await expect(service.unrestrictLink("https://ddownload.com/aaaa1111bbbb")).rejects.not.toThrow(/Kein Debrid-Provider konfiguriert/i);
   });
 });
 
@@ -325,7 +325,7 @@ describe("DDownload online check 429 retry and background availability checks", 
         { status: 200, headers: { "content-type": "text/html" } }
       );
     }));
-    const result = await checkDdownloadOnline("https://ddownload.com/1qk7uhgwr057");
+    const result = await checkDdownloadOnline("https://ddownload.com/aaaa1111bbbb");
     expect(calls).toBe(2);
     expect(result).not.toBeNull();
     expect(result?.online).toBe(true);
@@ -351,7 +351,7 @@ describe("DDownload online check 429 retry and background availability checks", 
 
     const manager = new DownloadManager(settings, emptySession(), storagePaths, { enableBackgroundAvailabilityChecks: false });
     try {
-      manager.addPackages([{ name: "DD-Test", links: ["https://ddownload.com/1qk7uhgwr057"] }]);
+      manager.addPackages([{ name: "DD-Test", links: ["https://ddownload.com/aaaa1111bbbb"] }]);
       await new Promise((resolve) => setTimeout(resolve, 40));
 
       const sessionBefore = manager.getSession();
@@ -516,8 +516,8 @@ describe("DDownload live DOM v2, srv flapping, filename preservation, HTML guard
           }
         });
       }
-      expect(url).toBe("https://ddownload.com/ewq7jjugpr17");
-      return new Response(`<html><input name="id" value="ewq7jjugpr17" /><input name="rand" value="r1" /></html>`, {
+      expect(url).toBe("https://ddownload.com/cccc2222dddd");
+      return new Response(`<html><input name="id" value="cccc2222dddd" /><input name="rand" value="r1" /></html>`, {
         status: 200,
         headers: { "content-type": "text/html" }
       });
@@ -531,7 +531,7 @@ describe("DDownload live DOM v2, srv flapping, filename preservation, HTML guard
       ddownloadLogin: "user@example.test",
       ddownloadPassword: "xfss=valid_tok_payments"
     });
-    const result = await service.unrestrictLink("https://ddownload.com/ewq7jjugpr17");
+    const result = await service.unrestrictLink("https://ddownload.com/cccc2222dddd");
     expect(postCalls).toBe(3);
     expect(seenPostCookies.every((c) => c.includes("xfss=valid_tok_payments"))).toBe(true);
     expect(result.directUrl).toContain("zeuscdn.org:183");
@@ -544,12 +544,12 @@ describe("DDownload live DOM v2, srv flapping, filename preservation, HTML guard
           { status: 200, headers: { "content-type": "text/html" } }
         );
       }
-      return new Response(`<html><input name="id" value="ewq7jjugpr17" /><input name="rand" value="r2" /></html>`, {
+      return new Response(`<html><input name="id" value="cccc2222dddd" /><input name="rand" value="r2" /></html>`, {
         status: 200,
         headers: { "content-type": "text/html" }
       });
     }));
-    const htmlResolved = await service.unrestrictLink("https://ddownload.com/ewq7jjugpr17");
+    const htmlResolved = await service.unrestrictLink("https://ddownload.com/cccc2222dddd");
     expect(htmlResolved.directUrl).toBe("https://node1.zeuscdn.org:183/d/abc12345678901234567890/file.part01.rar");
     expect(htmlResolved.fileName).toBe("file.part01.rar");
   });
@@ -569,7 +569,7 @@ describe("DDownload live DOM v2, srv flapping, filename preservation, HTML guard
     vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 403 })));
     const manager = new DownloadManager(settings, emptySession(), storagePaths, { enableBackgroundAvailabilityChecks: false });
     try {
-      manager.addPackages([{ name: "DD-File", links: ["https://ddownload.com/ewq7jjugpr17"] }]);
+      manager.addPackages([{ name: "DD-File", links: ["https://ddownload.com/cccc2222dddd"] }]);
       await new Promise((resolve) => setTimeout(resolve, 20));
       const session = manager.getSession();
       const itemId = Object.keys(session.items)[0];
@@ -637,7 +637,7 @@ describe("DDownload live DOM v2, srv flapping, filename preservation, HTML guard
           headers: {
             "content-type": "application/octet-stream",
             "content-length": String(rarBytes.length),
-            "content-disposition": `attachment; filename="ewq7jjugpr17"`,
+            "content-disposition": `attachment; filename="cccc2222dddd"`,
             "accept-ranges": "bytes"
           }
         });
@@ -668,7 +668,7 @@ describe("DDownload live DOM v2, srv flapping, filename preservation, HTML guard
       status: 200,
       headers: { "content-type": "text/html; charset=UTF-8" }
     })));
-    const result = await checkDdownloadOnline("https://ddownload.com/vi8eg25l7816");
+    const result = await checkDdownloadOnline("https://ddownload.com/eeee3333ffff");
     expect(result).toEqual({
       online: true,
       fileName: "108BD-CFS01.part07.rar",
@@ -682,7 +682,7 @@ describe("DDownload live DOM v2, srv flapping, filename preservation, HTML guard
     vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 403 })));
     const manager = new DownloadManager(settings, emptySession(), storagePaths, { enableBackgroundAvailabilityChecks: false });
     try {
-      manager.addPackages([{ name: "DeltaPkg", links: ["https://ddownload.com/vi8eg25l7816/108BD-CFS01.part07.rar"] }]);
+      manager.addPackages([{ name: "DeltaPkg", links: ["https://ddownload.com/eeee3333ffff/108BD-CFS01.part07.rar"] }]);
       const full = manager.getSnapshotForEmit(true);
       expect(full.payloadKind).toBe("full");
       const itemId = Object.keys(full.session.items)[0];

@@ -33,7 +33,7 @@ function texts(fixture: ManagerFixture): Record<string, string> {
   return Object.fromEntries(Object.values(fixture.session.items).map((item) => [item.id, item.fullStatus]));
 }
 
-const KING = "Tulsa.King.S04";
+const KING = "Example.Show.S04";
 const kingPart = (episode: string, part: number): string => `${KING}${episode}.German.DL.1080p.WEB.h264-WvF.part${part}.rar`;
 
 describe("the text of loaded archive parts", () => {
