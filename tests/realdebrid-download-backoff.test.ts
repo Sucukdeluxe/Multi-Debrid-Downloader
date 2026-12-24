@@ -83,7 +83,7 @@ describe("Real-Debrid download failure isolation", () => {
     expect(fs.readFileSync(items[0].targetPath)).toEqual(payload);
   });
 
-  it.each(["bytes_limit_reached", "failed_generation"])("asks for a new link when the server no longer serves the old one: %s", async (reason) => {
+  it.each(["bytes_limit_reached", "failed_generation", "unauthorized"])("asks for a new link when the server no longer serves the old one: %s", async (reason) => {
     const { internal, items, tasks } = fixture();
     const payload = Buffer.alloc(65536, 37);
     let conversions = 0;

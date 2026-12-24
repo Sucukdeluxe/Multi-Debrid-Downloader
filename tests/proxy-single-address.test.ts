@@ -192,7 +192,7 @@ describe("proxy downloads through one address", () => {
 });
 
 describe("links the download server no longer serves", () => {
-  it.each(["bytes_limit_reached", "failed_generation"])("asks once and keeps all connections for other files: %s", async (linkError) => {
+  it.each(["bytes_limit_reached", "failed_generation", "unauthorized"])("asks once and keeps all connections for other files: %s", async (linkError) => {
     const content = bytes(300 * 1024);
     let asked = 0;
     const { download, maxActive } = await setup(({ name }) => {

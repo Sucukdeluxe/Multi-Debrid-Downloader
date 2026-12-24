@@ -60,7 +60,7 @@ import { REQUEST_RETRIES, SAMPLE_TOKEN_RE, SAMPLE_VIDEO_EXTENSIONS, SPEED_WINDOW
 import { parseCollectorInput } from "./link-parser";
 import { chooseFocusedPackageCandidate, choosePackageCandidate, type PackageFocusCandidate } from "./package-spread";
 import { noteRealDebridDownloadRejection, noteRealDebridDownloadSuccess, noteRealDebridDownloadWithoutData, noteRealDebridLinkError, refusesRealDebridDownload } from "./realdebrid-download-rejections";
-import { RealDebridDownloadBackoffError, RealDebridRepresentationChangedError, getRealDebridDownloadRetryDelay, readLinkError, shouldRelinkAfterRepresentationChange } from "./download-server-backoff";
+import { RealDebridDownloadBackoffError, RealDebridRepresentationChangedError, concernsOnlyTheLink, getRealDebridDownloadRetryDelay, readLinkError, shouldRelinkAfterRepresentationChange } from "./download-server-backoff";
 import { beginBackgroundDiskWork, getProcessingBudget, onProcessingBudgetChange } from "./processing-budget";
 import { DownloadWritingSignal } from "./download-writing-signal";
 import { isAbandonedRecoveryFolder, RAR_RECOVERY_FOLDER_PREFIX } from "./stale-recovery-folders";
@@ -17053,8 +17053,9 @@ export class DownloadManager extends EventEmitter {
           }
           if (error instanceof RealDebridDownloadBackoffError) {
             item.lastError = error.message;
-            if (error.linkError) noteRealDebridLinkError(item.providerAccountId || "", item.url);
-            const accountPauseMs = error.linkError ? 0 : noteRealDebridDownloadRejection(item.providerAccountId || "", item.url, transferStartedAt);
+            const onlyThisLink = concernsOnlyTheLink(error.linkError);
+            if (onlyThisLink) noteRealDebridLinkError(item.providerAccountId || "", item.url);
+            const accountPauseMs = onlyThisLink ? 0 : noteRealDebridDownloadRejection(item.providerAccountId || "", item.url, transferStartedAt);
             if (accountPauseMs > 0) {
               logger.warn(`Real-Debrid ${item.providerAccountLabel || "Account"}: Downloadserver lehnt Downloads ab (HTTP ${error.status}), andere Accounts werden ${Math.round(accountPauseMs / 60_000)} min bevorzugt`);
             }

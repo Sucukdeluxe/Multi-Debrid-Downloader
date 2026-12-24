@@ -1,8 +1,12 @@
-const LINK_ONLY_ERRORS = new Set(["bytes_limit_reached", "failed_generation"]);
+const LINK_ERRORS = new Set(["bytes_limit_reached", "failed_generation", "unauthorized"]);
 
 export function readLinkError(value: unknown): string {
   const reason = String(value || "").trim().toLowerCase();
-  return LINK_ONLY_ERRORS.has(reason) ? reason : "";
+  return LINK_ERRORS.has(reason) ? reason : "";
+}
+
+export function concernsOnlyTheLink(linkError: string): boolean {
+  return Boolean(linkError) && linkError !== "unauthorized";
 }
 
 export class RealDebridDownloadBackoffError extends Error {
