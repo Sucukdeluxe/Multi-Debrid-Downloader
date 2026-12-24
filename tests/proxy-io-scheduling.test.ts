@@ -99,9 +99,11 @@ describe("proxy disk and connection scheduling", () => {
     const download = test.download("bounded.bin", new AbortController().signal, undefined, true);
     try {
       await expect.poll(() => getProcessingBudget().downloadWrites.waiting + getProxyTransferSnapshot().readback.waiting, { timeout: 10000 }).toBeGreaterThan(0);
-      await expect.poll(() => maxReads, { timeout: 10000 }).toBe(8);
+      await expect.poll(() => maxReads, { timeout: 10000 }).toBe(3);
+      await expect.poll(() => getProxyTransferSnapshot().readback.active, { timeout: 10000 }).toBe(8);
       expect(getProxyTransferSnapshot().readback).toMatchObject({ active: 8, limit: 8 });
-      expect(maxReads).toBe(8);
+      expect(getProcessingBudget().downloadWrites).toMatchObject({ active: 3, limit: 3 });
+      expect(maxReads).toBe(3);
     } finally { release(); }
     expect((await download).status).toBe("completed");
     expect(getProxyTransferSnapshot().readback).toMatchObject({ active: 0, waiting: 0 });

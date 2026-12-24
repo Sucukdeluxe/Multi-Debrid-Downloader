@@ -48,7 +48,7 @@ import {
   isProviderDailyLimitReached,
   isRealDebridAccountDailyLimitReached
 } from "../shared/provider-daily-limits";
-import { REQUEST_RETRIES, SAMPLE_VIDEO_EXTENSIONS, SPEED_WINDOW_SECONDS, WRITE_BUFFER_SIZE, WRITE_FLUSH_TIMEOUT_MS, ALLOCATION_UNIT_SIZE, STREAM_HIGH_WATER_MARK, DISK_BUSY_THRESHOLD_MS, DISK_BUSY_STATUS_THRESHOLD_MS } from "./constants";
+import { REQUEST_RETRIES, SAMPLE_TOKEN_RE, SAMPLE_VIDEO_EXTENSIONS, SPEED_WINDOW_SECONDS, WRITE_BUFFER_SIZE, WRITE_FLUSH_TIMEOUT_MS, ALLOCATION_UNIT_SIZE, STREAM_HIGH_WATER_MARK, DISK_BUSY_THRESHOLD_MS, DISK_BUSY_STATUS_THRESHOLD_MS } from "./constants";
 import { parseCollectorInput } from "./link-parser";
 import { chooseFocusedPackageCandidate, choosePackageCandidate, type PackageFocusCandidate } from "./package-spread";
 import { noteRealDebridDownloadRejection, noteRealDebridDownloadSuccess, noteRealDebridDownloadWithoutData, refusesRealDebridDownload } from "./realdebrid-download-rejections";
@@ -71,7 +71,18 @@ function releaseTlsSkip(): void {
 }
 import { cleanupCancelledPackageArtifactsAsync, removeDownloadLinkArtifacts, removeSampleArtifacts } from "./cleanup";
 import { planDownloadCompletion, reconcileFinalizedSize, validateDownloadedFileCompletion } from "./download-completion";
-import { downloadWithProxySegments, type ProxyFallbackReason } from "./proxy-segmented-download";
+import { type ProxyFallbackReason } from "./proxy-segmented-download";
+import {
+  configureProxyWorker,
+  downloadWithProxySegmentsInWorker,
+  openSingleProxyWorkerDownload,
+  proxyDownloadWorkerEnabled,
+  registerProxyWorkerPidHook,
+  setProxyWorkerDownloadPaused,
+  setProxyWorkerSpeedLimit,
+  shutdownProxyDownloadWorker
+} from "./proxy-download-host";
+import { applyProcessIoAndPagePriority } from "./win-io-priority";
 import { downloadWorkerEnabled, openWorkerDownload, shutdownDownloadWorkers, type WorkerDownloadHandle } from "./download-worker-host";
 import { getNetworkProxyState } from "./network-proxy";
 import { DIRECT_HTTP_USER_AGENT } from "./direct-http-fallback";
@@ -85,6 +96,7 @@ import { forgetVerifiedExtractionOutput, forgetVerifiedExtractionOutputs, isExtr
 import { classifyDiskError } from "./fs-error";
 import { listBlockingPaths, retryFsOp, rmdirWithRetry, rmWithRetry, toWindowsLongPathIfNeeded, unlinkWithRetry } from "./fs-retry";
 import { ExtractionLimiter } from "./extraction-limiter";
+import type { AudioCleanupDuringExtraction, CleanedVideo } from "./streamed-audio-cleanup";
 import { processVideoFile, resolveVideoTooling, stripDualLangMarker, hasDualLangMarker, isRemuxableVideoFile, type GermanAudioMode, type VideoProcessResult } from "./video-processor";
 import { logger } from "./logger";
 import { getRecentRotationEvents, runWithRotationItemSink, setRotationEventListener } from "./account-rotation-log";
@@ -1358,6 +1370,20 @@ const EMPTY_DIR_IGNORED_FILE_NAMES = new Set([
 const EMPTY_DIR_IGNORED_FILE_RE = /^\.rd_extract_progress(?:_[^.\\/]+)?\.json$/i;
 const EXTRACTION_OUTPUT_METADATA_FILE_RE = /^\.rd_verified_extraction\.json(?:\..+\.tmp)?$/i;
 const STALE_REMUX_TEMP_RE = /^~rd[a-z0-9]+\.(mkv|mp4)$/i;
+const AUDIO_CLEANED_FILES_LIMIT = 2000;
+let proxyWorkerIoHookRegistered = false;
+
+function ensureProxyWorkerIoHookRegistered(): void {
+  if (proxyWorkerIoHookRegistered) return;
+  proxyWorkerIoHookRegistered = true;
+  registerProxyWorkerPidHook((pid) => {
+    void applyProcessIoAndPagePriority(pid, { ioPriority: "low", pagePriority: 1 });
+  });
+}
+
+function audioCleanupKey(file: { ino: bigint; size: number | bigint }): string {
+  return `${file.ino}:${file.size}`;
+}
 
 function isIgnorableEmptyDirFileName(fileName: string): boolean {
   const normalized = String(fileName || "").trim().toLowerCase();
@@ -2248,6 +2274,7 @@ export class DownloadManager extends EventEmitter {
   private schedulerGeneration = 0;
 
   private persistTimer: NodeJS.Timeout | null = null;
+  private persistTimerUrgent = false;
 
   private speedEvents: Array<{ at: number; bytes: number; pid: string; itemId: string }> = [];
 
@@ -2524,6 +2551,7 @@ export class DownloadManager extends EventEmitter {
   private lastDiskWaitPackageCheckAt = 0;
 
   private deferredAudioStripLimiter = new ExtractionLimiter("aborted:deferred", 4);
+  private audioCleanedDuringExtraction = new Map<string, CleanedVideo>();
 
   private remuxDiskRetryDelayMs = 15_000;
 
@@ -2681,6 +2709,7 @@ export class DownloadManager extends EventEmitter {
 
   public constructor(settings: AppSettings, session: SessionState, storagePaths: StoragePaths, options: DownloadManagerOptions = {}) {
     super();
+    ensureProxyWorkerIoHookRegistered();
     this.settings = settings;
     this.backgroundAvailabilityChecksEnabled = options.enableBackgroundAvailabilityChecks ?? !process.env.VITEST;
     const startedAt = nowMs();
@@ -3045,6 +3074,7 @@ export class DownloadManager extends EventEmitter {
       this.invalidateMegaSessionFn?.();
     }
     this.debridService.setSettings(next);
+    this.syncProxyWorkerControlState();
     for (const accountId of reenabledRealDebridAccountIds) {
       if (releaseRealDebridAccountCooldown(accountId)) {
         logger.info(`Settings-Update: Real-Debrid-Cooldown für reaktivierten Account freigegeben (${accountId})`);
@@ -4432,7 +4462,7 @@ export class DownloadManager extends EventEmitter {
       oldName: previousName,
       newName: pkg.name
     });
-    this.persistSoon();
+    this.persistSoon(true);
     this.emitState(true);
   }
 
@@ -4447,7 +4477,7 @@ export class DownloadManager extends EventEmitter {
     });
     const remaining = this.session.packageOrder.filter((id) => !seen.has(id));
     this.session.packageOrder = [...valid, ...remaining];
-    this.persistSoon();
+    this.persistSoon(true);
     this.emitState(true);
   }
 
@@ -4831,7 +4861,7 @@ export class DownloadManager extends EventEmitter {
       return;
     }
     this.runTotalsCache = null;
-    this.persistSoon();
+    this.persistSoon(true);
     this.emitState(true);
   }
 
@@ -4871,7 +4901,7 @@ export class DownloadManager extends EventEmitter {
       this.releaseTargetPath(itemId);
     }
     this.runTotalsCache = null;
-    this.persistSoon();
+    this.persistSoon(true);
     this.emitState(true);
   }
 
@@ -4943,7 +4973,7 @@ export class DownloadManager extends EventEmitter {
     }
 
     pkg.updatedAt = nowMs();
-    this.persistSoon();
+    this.persistSoon(true);
     this.emitState(true);
   }
 
@@ -5200,7 +5230,7 @@ export class DownloadManager extends EventEmitter {
       const pkgNames = packages.filter((p) => p.links.length > 0).map((p) => p.name).join(", ");
       logger.info(`Pakete hinzugefügt: ${addedPackages} Paket(e), ${addedLinks} Link(s) [${pkgNames}]`);
     }
-    this.persistSoon();
+    this.persistSoon(true);
     this.emitState();
     if (unresolvedByLink.size > 0) {
       void this.resolveQueuedFilenames(unresolvedByLink).catch((err) => logger.warn(`resolveQueuedFilenames Fehler (addPackages): ${compactErrorText(err)}`));
@@ -7424,6 +7454,93 @@ export class DownloadManager extends EventEmitter {
     });
   }
 
+  private audioCleanupDuringExtraction(pkg: PackageEntry): AudioCleanupDuringExtraction | undefined {
+    if (!this.settings.keepGermanAudioOnly || !pkg.extractDir) {
+      return undefined;
+    }
+    return {
+      mode: this.settings.germanAudioMode === "first" ? "first" : "tag",
+      resolveFinalName: (relativePath, size) => this.predictAudioStripFileName(pkg, relativePath, size),
+      onCleaned: (video) => {
+        this.audioCleanedDuringExtraction.set(audioCleanupKey(video), video);
+        for (const oldest of this.audioCleanedDuringExtraction.keys()) {
+          if (this.audioCleanedDuringExtraction.size <= AUDIO_CLEANED_FILES_LIMIT) break;
+          this.audioCleanedDuringExtraction.delete(oldest);
+        }
+      }
+    };
+  }
+
+  private predictAudioStripFileName(pkg: PackageEntry, relativePath: string, _size: number): string | null {
+    const extractDir = pkg.extractDir;
+    const mkvLibraryDir = String(this.settings.mkvLibraryDir || "").trim();
+    if (mkvLibraryDir && (isPathInsideDir(mkvLibraryDir, extractDir) || isPathInsideDir(extractDir, mkvLibraryDir))) {
+      return null;
+    }
+    const sourcePath = path.join(extractDir, relativePath);
+    const sourceName = path.basename(sourcePath);
+    const sourceExt = path.extname(sourceName);
+    const sourceBaseName = path.basename(sourceName, sourceExt);
+    const parentDirName = path.basename(path.dirname(sourcePath));
+    if (SAMPLE_TOKEN_RE.test(sourceName) || /[._\-]s$/i.test(sourceBaseName) || ["sample", "samples"].includes(parentDirName.toLowerCase())) {
+      return null;
+    }
+    if (!this.settings.autoRename4sf4sj || isBonusContent(sourcePath, extractDir, sourceBaseName)) {
+      return sourceName;
+    }
+    const decision = decideAutoRenameBaseName(
+      this.autoRenameFolderCandidates(sourcePath, extractDir, pkg),
+      sourceName,
+      sourceBaseName,
+      parentDirName,
+      path.basename(extractDir)
+    );
+    if (decision.kind === "skip") {
+      return sourceName;
+    }
+    const targetPath = this.buildSafeAutoRenameTargetPath(sourcePath, decision.baseName, sourceExt);
+    const targetName = targetPath ? path.basename(targetPath) : "";
+    if (!targetName || SAMPLE_TOKEN_RE.test(targetName)) {
+      return null;
+    }
+    return !hasDualLangMarker(sourceName) && stripDualLangMarker(targetName).toLowerCase() === sourceName.toLowerCase()
+      ? sourceName
+      : targetName;
+  }
+
+  private autoRenameFolderCandidates(sourcePath: string, extractDir: string, pkg?: PackageEntry): string[] {
+    const folderCandidates: string[] = [];
+    let currentDir = path.dirname(sourcePath);
+    while (currentDir && isPathInsideDir(currentDir, extractDir)) {
+      folderCandidates.push(path.basename(currentDir));
+      const parent = path.dirname(currentDir);
+      if (!parent || parent === currentDir) {
+        break;
+      }
+      currentDir = parent;
+    }
+    const outputBase = path.basename(pkg?.outputDir || "");
+    if (outputBase && !folderCandidates.some((candidate) => candidate.toLowerCase() === outputBase.toLowerCase())) {
+      folderCandidates.push(outputBase);
+    }
+    return folderCandidates;
+  }
+
+  private async audioCleanedVideo(filePath: string): Promise<CleanedVideo | undefined> {
+    if (this.audioCleanedDuringExtraction.size === 0) {
+      return undefined;
+    }
+    const stat = await fs.promises.stat(toWindowsLongPathIfNeeded(filePath), { bigint: true }).catch(() => null);
+    return stat ? this.audioCleanedDuringExtraction.get(audioCleanupKey(stat)) : undefined;
+  }
+
+  private async needsAudioStripSlot(targets: string[]): Promise<boolean> {
+    for (const target of targets) {
+      if (!await this.audioCleanedVideo(target)) return true;
+    }
+    return false;
+  }
+
   private async keepGermanAudioOnly(
     extractDir: string,
     pkg?: PackageEntry,
@@ -7572,8 +7689,18 @@ export class DownloadManager extends EventEmitter {
       try {
         try {
           const sourceBytes = (await fs.promises.stat(sourcePath)).size;
+          const cleaned = await this.audioCleanedVideo(sourcePath);
+          if (cleaned) {
+            result = {
+              action: "remuxed",
+              reason: `${cleaned.reason}, beim Entpacken`,
+              keptTrackIndex: cleaned.keptTrackIndex,
+              totalAudioTracks: cleaned.totalAudioTracks,
+              audioLanguages: cleaned.audioLanguages
+            };
+          }
           const canWaitForDisk = this.session.running || this.hasAnyDeferredPostProcessPending();
-          const maxDiskAttempts = canWaitForDisk ? 4 : 1;
+          const maxDiskAttempts = cleaned ? 0 : canWaitForDisk ? 4 : 1;
           for (let diskAttempt = 1; diskAttempt <= maxDiskAttempts; diskAttempt += 1) {
             if (shouldAbort?.() || signal?.aborted) {
               result = { action: "aborted", reason: "aborted" };
@@ -7815,14 +7942,6 @@ export class DownloadManager extends EventEmitter {
     }
     let renamed = 0;
 
-    const packageExtraCandidates: string[] = [];
-    if (pkg) {
-      const outputBase = path.basename(pkg.outputDir || "");
-      if (outputBase) {
-        packageExtraCandidates.push(outputBase);
-      }
-    }
-
     const sampleTokenRe = /(^|[._\-\s])sample([._\-\s]|$)/i;
     const sampleDirNames = new Set(["sample", "samples"]);
     const sampleSuffixRe = /[._\-]s$/i;
@@ -7865,23 +7984,7 @@ export class DownloadManager extends EventEmitter {
       if (isBonusContent(sourcePath, extractDir, sourceBaseName)) {
         continue;
       }
-      const folderCandidates: string[] = [];
-      let currentDir = path.dirname(sourcePath);
-      while (currentDir && isPathInsideDir(currentDir, extractDir)) {
-        folderCandidates.push(path.basename(currentDir));
-        const parent = path.dirname(currentDir);
-        if (!parent || parent === currentDir) {
-          break;
-        }
-        currentDir = parent;
-      }
-      const seen = new Set(folderCandidates.map(c => c.toLowerCase()));
-      for (const extra of packageExtraCandidates) {
-        if (!seen.has(extra.toLowerCase())) {
-          seen.add(extra.toLowerCase());
-          folderCandidates.push(extra);
-        }
-      }
+      const folderCandidates = this.autoRenameFolderCandidates(sourcePath, extractDir, pkg);
       const decision = decideAutoRenameBaseName(
         folderCandidates,
         sourceName,
@@ -9407,7 +9510,7 @@ export class DownloadManager extends EventEmitter {
       order.splice(insertAt, 0, packageId);
     }
 
-    this.persistSoon();
+    this.persistSoon(true);
     this.markPackageDirty(packageId);
     this.emitState(true);
   }
@@ -9536,6 +9639,8 @@ export class DownloadManager extends EventEmitter {
     this.claimedTargetPathByItem.clear();
     this.session.running = true;
     this.session.paused = false;
+    setProxyWorkerDownloadPaused(false);
+    setProxyWorkerSpeedLimit(this.getEffectiveProxyWorkerSpeedLimitBps());
     this.session.runStartedAt = nowMs();
     this.beginActiveRunContext(this.runPackageIds, this.session.runStartedAt);
     this.session.totalDownloadedBytes = 0;
@@ -9655,6 +9760,8 @@ export class DownloadManager extends EventEmitter {
     this.claimedTargetPathByItem.clear();
     this.session.running = true;
     this.session.paused = false;
+    setProxyWorkerDownloadPaused(false);
+    setProxyWorkerSpeedLimit(this.getEffectiveProxyWorkerSpeedLimitBps());
     this.session.runStartedAt = nowMs();
     this.beginActiveRunContext(this.runPackageIds, this.session.runStartedAt);
     this.session.totalDownloadedBytes = 0;
@@ -9814,6 +9921,8 @@ export class DownloadManager extends EventEmitter {
 
     this.session.running = true;
     this.session.paused = false;
+    setProxyWorkerDownloadPaused(false);
+    setProxyWorkerSpeedLimit(this.getEffectiveProxyWorkerSpeedLimitBps());
     this.session.runStartedAt = nowMs();
     this.beginActiveRunContext(this.runPackageIds, this.session.runStartedAt);
     this.session.totalDownloadedBytes = 0;
@@ -9859,6 +9968,7 @@ export class DownloadManager extends EventEmitter {
     this.notifyScheduler();
     this.session.running = false;
     this.session.paused = false;
+    setProxyWorkerDownloadPaused(false);
     this.session.reconnectUntil = 0;
     this.session.reconnectReason = "";
     this.retryAfterByItem.clear();
@@ -9926,7 +10036,7 @@ export class DownloadManager extends EventEmitter {
     this.runPackageIds.clear();
     this.runOutcomes.clear();
     this.runCompletedPackages.clear();
-    this.persistSoon();
+    this.persistSoon(true);
     this.emitState(true);
   }
 
@@ -9939,6 +10049,7 @@ export class DownloadManager extends EventEmitter {
     this.metadataChecksActive = false;
     this.stopBackgroundAvailabilityChecks();
     void shutdownDownloadWorkers();
+    void shutdownProxyDownloadWorker();
     this.clearPersistTimer();
     if (this.stateEmitTimer) {
       clearTimeout(this.stateEmitTimer);
@@ -9946,6 +10057,7 @@ export class DownloadManager extends EventEmitter {
     }
     this.session.running = false;
     this.session.paused = false;
+    setProxyWorkerDownloadPaused(false);
     this.session.reconnectUntil = 0;
     this.session.reconnectReason = "";
     this.lastGlobalProgressBytes = this.session.totalDownloadedBytes;
@@ -10037,6 +10149,7 @@ export class DownloadManager extends EventEmitter {
       this.ensureUsableDownloadAccount();
     }
     this.session.paused = !this.session.paused;
+    setProxyWorkerDownloadPaused(Boolean(this.session.paused));
 
     if (!wasPaused && this.session.paused) {
       this.speedEvents = [];
@@ -10075,7 +10188,7 @@ export class DownloadManager extends EventEmitter {
       });
     }
 
-    this.persistSoon();
+    this.persistSoon(true);
     this.emitState(true);
     return this.session.paused;
   }
@@ -10083,6 +10196,7 @@ export class DownloadManager extends EventEmitter {
   private normalizeSessionStatuses(): void {
     this.session.running = false;
     this.session.paused = false;
+    setProxyWorkerDownloadPaused(false);
     this.session.reconnectUntil = 0;
     this.session.reconnectReason = "";
 
@@ -10313,34 +10427,48 @@ export class DownloadManager extends EventEmitter {
 
   public clearPersistTimer(): void {
     if (!this.persistTimer) {
+      this.persistTimerUrgent = false;
       return;
     }
     clearTimeout(this.persistTimer);
     this.persistTimer = null;
+    this.persistTimerUrgent = false;
   }
 
-  private persistSoon(): void {
-    if (this.persistTimer || this.blockAllPersistence) {
+  private persistSoon(urgent = false): void {
+    if (this.blockAllPersistence) {
       return;
+    }
+    if (this.persistTimer) {
+      if (!urgent || this.persistTimerUrgent) {
+        return;
+      }
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
     }
 
     const itemCount = this.itemCount;
-    const minGapMs = this.session.running
-      ? itemCount >= 5000
-        ? 15000
-        : itemCount >= 1500
-          ? 12000
+    const activeWork = (this.session.running && !this.session.paused)
+      || this.packagePostProcessActive > 0
+      || this.hasAnyDeferredPostProcessPending();
+    const minGapMs = urgent
+      ? 300
+      : activeWork
+        ? itemCount >= 1500
+          ? 30_000
           : itemCount >= 700
             ? 4000
             : itemCount >= 250
               ? 2000
               : 800
-      : 300;
+        : 300;
     const sinceLastPersist = nowMs() - this.lastPersistAt;
     const delay = Math.max(120, minGapMs - sinceLastPersist);
 
+    this.persistTimerUrgent = urgent;
     this.persistTimer = setTimeout(() => {
       this.persistTimer = null;
+      this.persistTimerUrgent = false;
       this.persistNow();
     }, delay);
   }
@@ -16792,9 +16920,9 @@ export class DownloadManager extends EventEmitter {
           );
           this.recordSpeed(delta, item.packageId, active.itemId);
         };
-        let proxyResult: Awaited<ReturnType<typeof downloadWithProxySegments>>;
+        let proxyResult: Awaited<ReturnType<typeof downloadWithProxySegmentsInWorker>>;
         try {
-          proxyResult = await downloadWithProxySegments({
+          proxyResult = await downloadWithProxySegmentsInWorker({
           directUrl,
           targetPath: effectiveTargetPath,
           proxyListPath: this.settings.proxyListPath,
@@ -16805,6 +16933,8 @@ export class DownloadManager extends EventEmitter {
           reservedProxyIndex: this.settings.proxyApiProxyIndex,
           signal: active.abortController.signal,
           skipTlsVerify,
+          speedLimitBps: this.getEffectiveProxyWorkerSpeedLimitBps(),
+          paused: Boolean(this.session.paused),
           onDiskActivity: (blocked) => {
             const wasBlocked = Boolean(active.blockedOnDiskWrite);
             active.blockedOnDiskWrite = blocked;
@@ -16965,9 +17095,14 @@ export class DownloadManager extends EventEmitter {
         });
       }
 
-      const useWorkerStream = downloadWorkerEnabled()
+      const useProxyWorkerSingle = this.settings.proxyDownloadEnabled
+        && proxyDownloadWorkerEnabled()
+        && Boolean(String(this.settings.proxyListPath || "").trim());
+      const useWorkerStream = useProxyWorkerSingle || (
+        downloadWorkerEnabled()
         && !this.settings.proxyDownloadEnabled
-        && getNetworkProxyState().status === "disabled";
+        && getNetworkProxyState().status === "disabled"
+      );
       let workerHandle: WorkerDownloadHandle | null = null;
       let response: {
         status: number;
@@ -16984,13 +17119,24 @@ export class DownloadManager extends EventEmitter {
       if (!useWorkerStream && skipTlsVerify) acquireTlsSkip();
       try {
         if (useWorkerStream) {
-          workerHandle = await openWorkerDownload({
-            url: directUrl,
-            headers,
-            skipTlsVerify,
-            connectTimeoutMs,
-            signal: active.abortController.signal
-          });
+          workerHandle = useProxyWorkerSingle
+            ? await openSingleProxyWorkerDownload({
+              url: directUrl,
+              headers,
+              proxyListPath: this.settings.proxyListPath,
+              proxyIndex: this.settings.proxyApiProxyIndex,
+              downloadId: active.itemId,
+              skipTlsVerify,
+              connectTimeoutMs,
+              signal: active.abortController.signal
+            })
+            : await openWorkerDownload({
+              url: directUrl,
+              headers,
+              skipTlsVerify,
+              connectTimeoutMs,
+              signal: active.abortController.signal
+            });
           const handleRef = workerHandle;
           response = {
             status: handleRef.status,
@@ -19210,6 +19356,21 @@ export class DownloadManager extends EventEmitter {
     this.globalSpeedLimitNextAt = 0;
   }
 
+  private getEffectiveProxyWorkerSpeedLimitBps(): number {
+    const limitKbps = this.getEffectiveSpeedLimitKbps();
+    return limitKbps > 0 ? speedLimitBytesPerSecond(limitKbps) : 0;
+  }
+
+  private syncProxyWorkerControlState(): void {
+    const speedLimitBps = this.getEffectiveProxyWorkerSpeedLimitBps();
+    configureProxyWorker({
+      totalConnectionLimit: this.settings.proxyConnectionsPerDownload,
+      speedLimitBps,
+      paused: Boolean(this.session.paused)
+    });
+    setProxyWorkerSpeedLimit(speedLimitBps);
+  }
+
   private getEffectiveSpeedLimitKbps(): number {
     if (!this.settings.speedLimitEnabled && this.settings.bandwidthSchedules.length === 0) {
       return 0;
@@ -19729,6 +19890,7 @@ export class DownloadManager extends EventEmitter {
         skipPostCleanup: true,
         packageId,
         hybridMode: true,
+        audioCleanup: this.audioCleanupDuringExtraction(pkg),
         maxParallel: this.settings.maxParallelExtract || 2,
         extractCpuPriority: this.settings.extractCpuPriority || "below_normal",
         onLog: (level, message) => this.logExtractionForItems(pkg, items, "Hybrid-Extractor", level, message),
@@ -20057,6 +20219,7 @@ export class DownloadManager extends EventEmitter {
         skipPostCleanup: true,
         packageId,
         hybridMode: true,
+        audioCleanup: this.audioCleanupDuringExtraction(pkg),
         maxParallel: this.settings.maxParallelExtract || 2,
         extractCpuPriority: this.settings.extractCpuPriority || "below_normal",
         onLog: (level, message) => this.logExtractionForItems(pkg, items, "Hybrid-Extractor", level, message),
@@ -20322,8 +20485,10 @@ export class DownloadManager extends EventEmitter {
                 const remuxLimit = Math.max(1, getProcessingBudget().remux.limit);
                 let releaseHybridAudioSlot: (() => void) | null = null;
                 try {
-                  this.setHybridPostProcessPhaseLabel(packageId, pkg, hybridController, "Tonspur-Bereinigung (Warteschlange)");
-                  releaseHybridAudioSlot = await this.deferredAudioStripLimiter.acquire(remuxLimit, hybridController.signal);
+                  if (await this.needsAudioStripSlot(audioTargets)) {
+                    this.setHybridPostProcessPhaseLabel(packageId, pkg, hybridController, "Tonspur-Bereinigung (Warteschlange)");
+                    releaseHybridAudioSlot = await this.deferredAudioStripLimiter.acquire(remuxLimit, hybridController.signal);
+                  }
                   if (!hybridShouldAbort()) {
                     this.setHybridPostProcessPhaseLabel(packageId, pkg, hybridController, "Tonspur-Bereinigung");
                     await this.keepGermanAudioOnlyImpl(
@@ -20825,6 +20990,7 @@ export class DownloadManager extends EventEmitter {
             resolveArchiveItemsFromList(path.basename(archivePath), completedItems).some((item) => (item.archiveRecoveryRedownloads || 0) > 0)
           )),
           skipPostCleanup: true,
+          audioCleanup: this.audioCleanupDuringExtraction(pkg),
           maxParallel: this.settings.maxParallelExtract || 2,
           extractCpuPriority: this.settings.extractCpuPriority || "below_normal",
           onLog: (level, message) => this.logExtractionForItems(pkg, completedItems, "Extractor", level, message),
@@ -21427,6 +21593,7 @@ export class DownloadManager extends EventEmitter {
               packageDir: nestedDir,
               targetDir: pkg.extractDir,
               outputSubdir,
+              audioCleanup: this.audioCleanupDuringExtraction(pkg),
               cleanupMode: "none",
               conflictMode: this.settings.extractConflictMode,
               removeLinks: false,
@@ -21593,11 +21760,13 @@ export class DownloadManager extends EventEmitter {
               );
             }
             const remuxLimit = Math.max(1, getProcessingBudget().remux.limit);
-            this.setPackagePostProcessLabel(packageId, pkg, "Tonspur-Bereinigung (Warteschlange)", true);
-            throwIfAborted();
             let releaseAudioSlot: (() => void) | null = null;
             try {
-              releaseAudioSlot = await this.deferredAudioStripLimiter.acquire(remuxLimit, deferredController.signal);
+              if (await this.needsAudioStripSlot(audioTargets)) {
+                this.setPackagePostProcessLabel(packageId, pkg, "Tonspur-Bereinigung (Warteschlange)", true);
+                throwIfAborted();
+                releaseAudioSlot = await this.deferredAudioStripLimiter.acquire(remuxLimit, deferredController.signal);
+              }
               throwIfAborted();
               this.setPackagePostProcessLabel(packageId, pkg, "Tonspur-Bereinigung");
               await this.keepGermanAudioOnly(pkg.extractDir, pkg, shouldAbort, deferredController.signal, (current, total) => {
@@ -21824,6 +21993,7 @@ export class DownloadManager extends EventEmitter {
     const completedAt = nowMs();
     this.session.running = false;
     this.session.paused = false;
+    setProxyWorkerDownloadPaused(false);
     this.session.runStartedAt = 0;
     const total = this.runItemIds.size;
     const outcomes = Array.from(this.runOutcomes.values());

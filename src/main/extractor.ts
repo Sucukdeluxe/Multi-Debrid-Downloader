@@ -11,9 +11,11 @@ import { isExtractionStagingDirectoryName, isVerifiedExtractionOutput, withStage
 import { recordArchivePasswordAttempt } from "./archive-password-diagnostics";
 import { planRarVolumeAliases, withRarVolumeAliases } from "./archive-volume-names";
 import { excludeIntactVolumes, hasRarRecoveryRecord, isRarSetUnrecoverable, markRarSetUnrecoverable, rarRecoveryAttemptTimeoutMs, rarRecoveryTotalTimeoutMs, repairRarWithPasswords, selectRarRepairPasswords, withRecoveredRar } from "./rar-recovery";
-import { keepFilePageCacheWarm } from "./file-cache-warmup";
+import { warmFilePageCache } from "./file-cache-warmup";
 import { checkRarVolumeCrc } from "./rar-volume-integrity";
-import { crc32Buffer } from "./integrity";
+import { crc32Buffer, filesHaveEqualContent } from "./integrity";
+import { extractVideoWithSingleAudioTrack, type AudioCleanupDuringExtraction } from "./streamed-audio-cleanup";
+import { applyProcessIoAndPagePriority, type WinIoPriority } from "./win-io-priority";
 import { rmdirWithRetry, rmWithRetry, toWindowsLongPathIfNeeded } from "./fs-retry";
 
 import crypto from "node:crypto";
@@ -88,6 +90,7 @@ export interface ExtractOptions {
   onNestedArchiveExtracted?: (archivePath: string) => Promise<void> | void;
   onOuterArchiveExtracted?: (archivePath: string) => Promise<void> | void;
   drainNestedOnly?: boolean;
+  audioCleanup?: AudioCleanupDuringExtraction;
 }
 
 export interface ExtractProgressUpdate {
@@ -170,6 +173,7 @@ export class ExtractionError extends Error {
 
 type ExtractionErrorWithHints = Error & {
   confirmedArchiveDamage?: boolean;
+  highProgressCorrupt?: boolean;
   intactVolumes?: string[];
   suggestRedownload?: boolean;
   jvmFailureReason?: string;
@@ -1375,9 +1379,26 @@ function appendJvmDiagnosticLine(output: string, line: string): string {
   return appendLimited(output, `${line}\n`);
 }
 
+export const HIGH_PROGRESS_CORRUPT_PERCENT = 50;
+
+function isHighProgressCorruptFailure(
+  percent: number,
+  errorText: string,
+  category: ExtractErrorCategory
+): boolean {
+  if (!Number.isFinite(percent) || percent < HIGH_PROGRESS_CORRUPT_PERCENT) {
+    return false;
+  }
+  if (category === "crc_error") {
+    return true;
+  }
+  return category === "wrong_password" && (CRC_FAILURE_RE.test(errorText) || /corrupt/i.test(errorText));
+}
+
 function withExtractionErrorHints(
   error: unknown,
   hints: {
+    highProgressCorrupt?: boolean;
     suggestRedownload?: boolean;
     jvmFailureReason?: string;
     legacyBestPercent?: number;
@@ -1386,6 +1407,9 @@ function withExtractionErrorHints(
 ): Error {
   const base = error instanceof Error ? error : new Error(String(error || "Entpacken fehlgeschlagen"));
   const enhanced = base as ExtractionErrorWithHints;
+  if (hints.highProgressCorrupt) {
+    enhanced.highProgressCorrupt = true;
+  }
   if (hints.suggestRedownload) {
     enhanced.suggestRedownload = true;
   }
@@ -1468,6 +1492,9 @@ export function shouldFallbackLegacyRarToJvm(
 
   const text = String(errorText || "").toLowerCase();
   if (text.includes("cannot create")) {
+    return false;
+  }
+  if (isHighProgressCorruptFailure(bestPercent, errorText, category)) {
     return false;
   }
 
@@ -2384,9 +2411,15 @@ async function findAlternativeExtractor(currentCommand: string, archivePath = ""
   return null;
 }
 
-function jvmMaxHeapArg(): string {
-  const totalGb = os.totalmem() / (1024 ** 3);
-  const heapGb = Math.max(1, Math.min(Math.floor(totalGb - 4), 16));
+export function jvmMaxHeapArg(totalBytes = os.totalmem()): string {
+  const totalGb = totalBytes / (1024 ** 3);
+  if (totalGb <= 16.5) {
+    return totalGb < 6 ? "-Xmx1g" : "-Xmx2g";
+  }
+  if (totalGb <= 32.5) {
+    return "-Xmx4g";
+  }
+  const heapGb = Math.max(4, Math.min(Math.floor(totalGb / 4), 8));
   return `-Xmx${heapGb}g`;
 }
 
@@ -2454,7 +2487,11 @@ function extractorThreadSwitch(hybridMode = false, priority?: string): string {
   return `-mt${threadCount}`;
 }
 
-function lowerExtractProcessPriority(childPid: number | undefined, cpuPriority?: string): void {
+function lowerExtractProcessPriority(
+  childPid: number | undefined,
+  cpuPriority?: string,
+  ioPriority: WinIoPriority = "low"
+): void {
   if (process.platform !== "win32") {
     return;
   }
@@ -2466,6 +2503,7 @@ function lowerExtractProcessPriority(childPid: number | undefined, cpuPriority?:
     os.setPriority(pid, extractOsPriority(cpuPriority));
   } catch {
   }
+  void applyProcessIoAndPagePriority(pid, { ioPriority, pagePriority: 1 });
 }
 
 function killProcessTree(child: { pid?: number; kill: () => void }): void {
@@ -2537,7 +2575,8 @@ function runExtractCommand(
   onChunk?: (chunk: string) => void,
   signal?: AbortSignal,
   timeoutMs?: number,
-  passwordAttempt?: PasswordAttemptDetails
+  passwordAttempt?: PasswordAttemptDetails,
+  ioPriority: WinIoPriority = "low"
 ): Promise<ExtractSpawnResult> {
   if (signal?.aborted) {
     return Promise.resolve({ ok: false, missingCommand: false, aborted: true, timedOut: false, errorText: "aborted:extract" });
@@ -2548,9 +2587,9 @@ function runExtractCommand(
     let output = "";
     let diagnosticOutput = "";
     let diagnosticCategory: ExtractErrorCategory = "unknown";
-    const child = spawnHosted(command, args, { windowsHide: true });
+    const child = spawnHosted(command, args, { windowsHide: true, ioPriority, pagePriority: 1 });
     const activePasswordAttempt = passwordAttempt ? beginPasswordAttempt(passwordAttempt) : undefined;
-    child.once("spawn", () => lowerExtractProcessPriority(child.pid, currentExtractCpuPriority));
+    child.once("spawn", () => lowerExtractProcessPriority(child.pid, currentExtractCpuPriority, ioPriority));
     let timeoutId: NodeJS.Timeout | null = null;
     let timedOutByWatchdog = false;
     let abortedBySignal = false;
@@ -2817,6 +2856,8 @@ function parseJvmLine(
   }
 }
 
+export const JVM_DAEMON_IDLE_SHUTDOWN_MS = 3 * 60 * 1000;
+
 let daemonProcess: HostedChildProcess | null = null;
 let daemonReady = false;
 let daemonBusy = false;
@@ -2825,10 +2866,32 @@ let daemonStdoutBuffer = "";
 let daemonStderrBuffer = "";
 let daemonOutput = "";
 let daemonTimeoutId: NodeJS.Timeout | null = null;
+let daemonIdleTimer: NodeJS.Timeout | null = null;
 let daemonAbortHandler: (() => void) | null = null;
 let daemonLayout: JvmExtractorLayout | null = null;
 
+function clearDaemonIdleTimer(): void {
+  if (daemonIdleTimer) {
+    clearTimeout(daemonIdleTimer);
+    daemonIdleTimer = null;
+  }
+}
+
+function scheduleDaemonIdleShutdown(): void {
+  clearDaemonIdleTimer();
+  if (!daemonProcess || daemonBusy) return;
+  daemonIdleTimer = setTimeout(() => {
+    daemonIdleTimer = null;
+    if (daemonProcess && !daemonBusy) {
+      logger.info("JVM Daemon nach 3 Minuten Leerlauf beendet");
+      shutdownDaemon();
+    }
+  }, JVM_DAEMON_IDLE_SHUTDOWN_MS);
+  daemonIdleTimer.unref?.();
+}
+
 export function shutdownDaemon(): void {
+  clearDaemonIdleTimer();
   if (daemonCurrentRequest) finishJvmPasswordDiagnostics(daemonCurrentRequest.parseState, "aborted");
   if (daemonProcess) {
     try { daemonProcess.stdin?.end(); } catch {  }
@@ -2860,6 +2923,9 @@ function finishDaemonRequest(result: JvmExtractResult): void {
     req.signal.removeEventListener("abort", daemonAbortHandler);
     daemonAbortHandler = null;
   }
+  if (daemonProcess && daemonReady) {
+    scheduleDaemonIdleShutdown();
+  }
   req.resolve(result);
 }
 
@@ -2885,6 +2951,7 @@ function handleDaemonLine(line: string): void {
 
   if (trimmed === "RD_DAEMON_READY") {
     daemonReady = true;
+    scheduleDaemonIdleShutdown();
     logger.info("JVM Daemon bereit (persistent)");
     return;
   }
@@ -2947,7 +3014,7 @@ async function startDaemon(layout: JvmExtractorLayout): Promise<boolean> {
   const args = [
     "-Dfile.encoding=UTF-8",
     `-Djava.io.tmpdir=${jvmTmpDir}`,
-    "-Xms1g",
+    "-Xms128m",
     jvmMaxHeapArg(),
     "-XX:+UseG1GC",
     "-XX:MaxGCPauseMillis=50",
@@ -3007,6 +3074,7 @@ async function startDaemon(layout: JvmExtractorLayout): Promise<boolean> {
     child.on("close", () => {
       fs.rm(jvmTmpDir, { recursive: true, force: true }, () => {});
       if (daemonProcess !== child) return;
+      clearDaemonIdleTimer();
       if (daemonCurrentRequest) {
         const req = daemonCurrentRequest;
         flushDaemonParseBuffers(req);
@@ -3067,6 +3135,7 @@ function sendDaemonRequest(
     const parseState = createJvmParseState(archivePath, passwordCandidates, diagnosticContext);
     const archiveName = path.basename(archivePath);
 
+    clearDaemonIdleTimer();
     daemonBusy = true;
     daemonOutput = "";
     daemonCurrentRequest = {
@@ -3180,7 +3249,7 @@ async function runJvmExtractCommand(
   const args = [
     "-Dfile.encoding=UTF-8",
     `-Djava.io.tmpdir=${jvmTmpDir}`,
-    "-Xms1g",
+    "-Xms128m",
     jvmMaxHeapArg(),
     "-XX:+UseG1GC",
     "-XX:MaxGCPauseMillis=50",
@@ -3441,6 +3510,7 @@ async function runExternalExtractInner(
   const summarizeResultError = (errorText: string): string => cleanErrorText(errorText);
   let createErrorText = "";
   let createErrorPassword = "";
+  let highProgressCorruptDetected = false;
 
   if (forceFlatMode) {
     logger.info(`Flat-Modus direkt (gespeichert vom vorherigen Archiv): ${path.basename(archivePath)}`);
@@ -3466,7 +3536,8 @@ async function runExternalExtractInner(
       }
       const attemptCategory = classifyExtractionError(result.errorText);
       const unencryptedCrcFailure = await isUnencryptedCrcAttempt(result.errorText, attemptCategory);
-      if ((passwordAttempt === passwords.length || unencryptedCrcFailure) && ["crc_error", "wrong_password"].includes(attemptCategory)) {
+      const highProgressCorrupt = isHighProgressCorruptFailure(attemptPercent, result.errorText, attemptCategory);
+      if ((passwordAttempt === passwords.length || unencryptedCrcFailure || highProgressCorrupt) && ["crc_error", "wrong_password"].includes(attemptCategory)) {
         const damage = await checkDamage?.();
         if (damage) throw damage;
       }
@@ -3478,6 +3549,14 @@ async function runExternalExtractInner(
         }
         break;
       }
+      if (highProgressCorrupt) {
+        highProgressCorruptDetected = true;
+        if (passwordAttempt < passwords.length) {
+          logger.info(`CRC-/Datenbeschädigung bei ${attemptPercent}% erkannt: weitere Passwortversuche übersprungen (${passwordAttempt}/${passwords.length}): ${path.basename(archivePath)}`);
+          onLog?.("INFO", `CRC-/Datenbeschädigung bei ${attemptPercent}% erkannt: weitere Passwortversuche übersprungen (${passwordAttempt}/${passwords.length}): ${path.basename(archivePath)}`);
+        }
+        break;
+      }
       if (unencryptedCrcFailure) {
         if (passwordAttempt < passwords.length) {
           logger.info(`Unverschlüsseltes RAR mit CRC-Fehler: weitere Passwortversuche übersprungen (${passwordAttempt}/${passwords.length}): ${path.basename(archivePath)}`);
@@ -3486,7 +3565,11 @@ async function runExternalExtractInner(
         break;
       }
     }
-    throw withExtractionErrorHints(new Error(lastError || "Entpacken fehlgeschlagen (flat-mode)"), { legacyBestPercent: bestPercent, legacyExtractor: extractorName });
+    throw withExtractionErrorHints(new Error(lastError || "Entpacken fehlgeschlagen (flat-mode)"), {
+      highProgressCorrupt: highProgressCorruptDetected,
+      legacyBestPercent: bestPercent,
+      legacyExtractor: extractorName
+    });
   }
 
   for (const password of passwords) {
@@ -3558,8 +3641,9 @@ async function runExternalExtractInner(
 
     const attemptCategory = classifyExtractionError(result.errorText);
     const unencryptedCrcFailure = await isUnencryptedCrcAttempt(result.errorText, attemptCategory);
+    const highProgressCorrupt = isHighProgressCorruptFailure(attemptPercent, result.errorText, attemptCategory);
 
-    if ((passwordAttempt === passwords.length || unencryptedCrcFailure) && ["crc_error", "wrong_password"].includes(attemptCategory)) {
+    if ((passwordAttempt === passwords.length || unencryptedCrcFailure || highProgressCorrupt) && ["crc_error", "wrong_password"].includes(attemptCategory)) {
       const damage = await checkDamage?.();
       if (damage) throw damage;
     }
@@ -3581,6 +3665,15 @@ async function runExternalExtractInner(
       break;
     }
 
+    if (highProgressCorrupt) {
+      highProgressCorruptDetected = true;
+      if (passwordAttempt < passwords.length) {
+        logger.info(`CRC-/Datenbeschädigung bei ${attemptPercent}% erkannt: weitere Passwortversuche übersprungen (${passwordAttempt}/${passwords.length}): ${path.basename(archivePath)}`);
+        onLog?.("INFO", `CRC-/Datenbeschädigung bei ${attemptPercent}% erkannt: weitere Passwortversuche übersprungen (${passwordAttempt}/${passwords.length}): ${path.basename(archivePath)}`);
+      }
+      break;
+    }
+
     if (createErrorText && !ENCRYPTED_OR_PASSWORD_ERROR_RE.test(result.errorText) && attemptCategory !== "wrong_password") {
       if (passwordAttempt < passwords.length) {
         logger.info(`Entpack-Pfadfehler erkannt: weitere Passwortversuche übersprungen (${passwordAttempt}/${passwords.length}): ${path.basename(archivePath)}`);
@@ -3598,7 +3691,7 @@ async function runExternalExtractInner(
     }
   }
 
-  const pathCreateError = missingPartsError ? "" : (createErrorText || (lastError.includes("Cannot create") ? lastError : ""));
+  const pathCreateError = missingPartsError || highProgressCorruptDetected ? "" : (createErrorText || (lastError.includes("Cannot create") ? lastError : ""));
   if (pathCreateError) {
     const flatPasswords = createErrorPassword
       ? prioritizePassword(passwords, createErrorPassword)
@@ -3611,16 +3704,12 @@ async function runExternalExtractInner(
     for (const password of flatPasswords) {
       if (signal?.aborted) throw new Error("aborted:extract");
       passwordAttempt += 1;
+      attemptPercent = 0;
       logger.info(`Flach-Extraktion Versuch ${passwordAttempt}/${passwords.length} für ${path.basename(archivePath)} (password=<redacted>)`);
       onLog?.("INFO", `Flach-Extraktion Versuch ${passwordAttempt}/${flatPasswords.length}: archive=${path.basename(archivePath)}, password=<redacted>`);
       const args = buildExternalExtractArgs(command, archivePath, targetDir, conflictMode, password, usePerformanceFlags, hybridMode, true);
       await prepareTarget?.();
-      const result = await runExtractCommand(command, args, (chunk) => {
-        const parsed = parseProgressPercent(chunk);
-        if (parsed === null) return;
-        const next = nextArchivePercent(bestPercent, parsed);
-        if (next !== bestPercent) { bestPercent = next; onArchiveProgress?.(bestPercent); }
-      }, signal, timeoutMs, attemptDetails(password, passwordAttempt, flatPasswords.length, "/flat"));
+      const result = await runExtractCommand(command, args, reportAttemptProgress, signal, timeoutMs, attemptDetails(password, passwordAttempt, flatPasswords.length, "/flat"));
       logger.info(`Flach-Extraktion Versuch ${passwordAttempt}/${passwords.length}: ok=${result.ok}, bestPercent=${bestPercent}`);
       onLog?.("INFO", `Flach-Extraktion Ergebnis ${passwordAttempt}/${flatPasswords.length}: archive=${path.basename(archivePath)}, ok=${result.ok}, timedOut=${result.timedOut}, missingCommand=${result.missingCommand}, bestPercent=${bestPercent}`);
       if (result.ok) { if (flatModeResult) flatModeResult.needed = true; onArchiveProgress?.(100); return password; }
@@ -3631,16 +3720,25 @@ async function runExternalExtractInner(
       }
       const attemptCategory = classifyExtractionError(result.errorText);
       const unencryptedCrcFailure = await isUnencryptedCrcAttempt(result.errorText, attemptCategory);
-      if ((passwordAttempt === flatPasswords.length || unencryptedCrcFailure) && ["crc_error", "wrong_password"].includes(attemptCategory)) {
+      const highProgressCorrupt = isHighProgressCorruptFailure(attemptPercent, result.errorText, attemptCategory);
+      if ((passwordAttempt === flatPasswords.length || unencryptedCrcFailure || highProgressCorrupt) && ["crc_error", "wrong_password"].includes(attemptCategory)) {
         const damage = await checkDamage?.();
         if (damage) throw damage;
       }
       rememberError(result.errorText);
+      if (highProgressCorrupt) {
+        highProgressCorruptDetected = true;
+        break;
+      }
       if (attemptCategory === "missing_parts" || unencryptedCrcFailure) break;
     }
   }
 
-  throw withExtractionErrorHints(new Error(lastError || "Entpacken fehlgeschlagen"), { legacyBestPercent: bestPercent, legacyExtractor: extractorName });
+  throw withExtractionErrorHints(new Error(lastError || "Entpacken fehlgeschlagen"), {
+    highProgressCorrupt: highProgressCorruptDetected,
+    legacyBestPercent: bestPercent,
+    legacyExtractor: extractorName
+  });
 }
 
 function isFinalRarRecoveryFailure(error: unknown): boolean {
@@ -3700,18 +3798,24 @@ async function runExternalExtract(
         const repairPasswords = await selectRarRepairPasswords(source, passwordCandidates, recoverySignal);
         if (!repairPasswords.length) throw new Error("RAR-Wiederherstellung: kein gültiger Header-Schlüssel");
         await repairRarWithPasswords(source, destination, repairPasswords, async (file, attempt, password) => {
-          const warmSource = keepFilePageCacheWarm(file, { signal: recoverySignal });
-          try {
-            const result = await runExtractCommand(command, ["r", "-y", password ? `-p${password}` : "-p-", "-idq", file, `${attempt}${path.sep}`], undefined, recoverySignal, rarRecoveryAttemptTimeoutMs(volumeBytes.get(file) || 0));
-            if (result.aborted || recoverySignal?.aborted) throw new Error("aborted:extract");
-            if (result.timedOut) {
-              repairTimedOut = true;
-              throw new Error(`RAR-Wiederherstellung abgebrochen: ${result.errorText}`);
-            }
-            return result.ok;
-          } finally {
-            await warmSource.stop();
+          const fileSize = volumeBytes.get(file) ?? await fs.promises.stat(file).then((stat) => stat.size, () => 0);
+          await warmFilePageCache(file, fileSize, { signal: recoverySignal });
+          if (recoverySignal?.aborted) throw new Error("aborted:extract");
+          const result = await runExtractCommand(
+            command,
+            ["r", "-y", password ? `-p${password}` : "-p-", "-idq", file, `${attempt}${path.sep}`],
+            undefined,
+            recoverySignal,
+            rarRecoveryAttemptTimeoutMs(fileSize),
+            undefined,
+            "very_low"
+          );
+          if (result.aborted || recoverySignal?.aborted) throw new Error("aborted:extract");
+          if (result.timedOut) {
+            repairTimedOut = true;
+            throw new Error(`RAR-Wiederherstellung abgebrochen: ${result.errorText}`);
           }
+          return result.ok;
         }, recoverySignal, true);
       }, async (source, recoverySignal) => {
         const password = await extract(source, recoverySignal);
@@ -3871,9 +3975,18 @@ async function runExternalExtractUnrepaired(
         );
       } catch (primaryError) {
         if ((primaryError as ExtractionErrorWithHints).confirmedArchiveDamage) throw primaryError;
+        const primaryHints = primaryError as ExtractionErrorWithHints;
         const isRar = /\.rar$/i.test(archiveName) || /\.r\d{2,3}$/i.test(archiveName);
         const errText = String((primaryError as Error)?.message || primaryError || "");
         const primaryCategory = classifyExtractionError(errText);
+        const primaryBestPercent = Number.isFinite(primaryHints.legacyBestPercent) ? Number(primaryHints.legacyBestPercent || 0) : 0;
+        if (primaryHints.highProgressCorrupt || isHighProgressCorruptFailure(primaryBestPercent, errText, primaryCategory)) {
+          const damage = await checkDamage();
+          if (damage) throw damage;
+          logger.info(`Legacy-Alternativ-Entpacker übersprungen (CRC-/Datenbeschädigung bei ${primaryBestPercent}%): ${archiveName}`);
+          onLog?.("INFO", `Legacy-Alternativ-Entpacker übersprungen (CRC-/Datenbeschädigung bei ${primaryBestPercent}%): ${archiveName}`);
+          throw primaryError;
+        }
         const isPasswordOrCorrupt = primaryCategory !== "missing_parts" && /wrong.password|checksum error|corrupt/i.test(errText);
         if (isRar && isPasswordOrCorrupt && !signal?.aborted) {
           const alt = await findAlternativeExtractor(command, archivePath);
@@ -3904,10 +4017,22 @@ async function runExternalExtractUnrepaired(
         ? Number(initialLegacyHints.legacyBestPercent || 0)
         : 0;
       const isCrcOrWrongPw = initialLegacyCategory === "crc_error" || initialLegacyCategory === "wrong_password";
+      const isHighProgressLegacyCorrupt = initialLegacyHints.highProgressCorrupt === true
+        || isHighProgressCorruptFailure(initialLegacyBestPercent, initialLegacyText, initialLegacyCategory);
       const alreadyTriedAlternativeExtractor = usedCommand !== command;
       let finalLegacyError: Error;
 
-      if (isCrcOrWrongPw && !alreadyTriedAlternativeExtractor && !signal?.aborted) {
+      if (isHighProgressLegacyCorrupt && !signal?.aborted) {
+        const damage = await checkDamage();
+        if (damage) throw damage;
+        logger.info(`Legacy-Retry übersprungen (CRC-/Datenbeschädigung bei ${initialLegacyBestPercent}%): ${archiveName}`);
+        onLog?.("INFO", `Legacy-Retry übersprungen (CRC-/Datenbeschädigung bei ${initialLegacyBestPercent}%): ${archiveName}`);
+        finalLegacyError = withExtractionErrorHints(legacyError, {
+          highProgressCorrupt: true,
+          suggestRedownload: true,
+          jvmFailureReason: jvmFailureReason || undefined
+        });
+      } else if (isCrcOrWrongPw && !alreadyTriedAlternativeExtractor && !signal?.aborted) {
         onActivity?.("retrying");
         const retryDelayMs = 2500;
         logger.warn(
@@ -4738,6 +4863,61 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     activePercents: Map<string, number>;
     maxOverallPct: number;
   }
+  const extractWithAudioCleanup = async (
+    archivePath: string,
+    stagingDir: string,
+    relativeRoot: string,
+    archiveConflictMode: ConflictMode,
+    passwords: string[],
+    onOutput: (text: string) => void
+  ): Promise<string | null> => {
+    if (!options.audioCleanup || packageNeedsFlatMode || !isRarArchivePath(archivePath) || extractorBackendModeForArchive(archivePath) !== "legacy") {
+      return null;
+    }
+    const command = await resolveExtractorCommand(archivePath);
+    if (!isRarNativeCommand(command) || /^winrar/i.test(path.basename(command))) {
+      return null;
+    }
+    const streamed = await extractVideoWithSingleAudioTrack({
+      command,
+      switches: externalExtractorSupportsPerfFlags && shouldUseExtractorPerformanceFlags()
+        ? ["-idc", extractorThreadSwitch(Boolean(options.hybridMode), options.extractCpuPriority)]
+        : [],
+      archivePath,
+      outputDir: stagingDir,
+      relativeRoot,
+      passwords,
+      cleanup: options.audioCleanup,
+      timeoutMs: await computeExtractTimeoutMs(archivePath),
+      signal: options.signal,
+      cpuPriority: options.extractCpuPriority,
+      isUnencrypted: () => isUnencryptedRarArchive(archivePath, options.signal),
+      prioritize: (child) => lowerExtractProcessPriority(child.pid, options.extractCpuPriority, "low"),
+      terminate: killProcessTree,
+      onExtractorOutput: onOutput,
+      onLog: (level, message) => emitExtractLog(options.onLog, level, message),
+      beginAttempt: (password) => {
+        const attempt = beginPasswordAttempt({
+          packageId: options.packageId, archivePath, backend: "legacy/stream", password,
+          attempt: passwords.indexOf(password) + 1, total: passwords.length
+        });
+        return (outcome) => finishPasswordAttempt(attempt, outcome);
+      }
+    });
+    if (!streamed) {
+      return null;
+    }
+    if (archiveConflictMode === "skip" || archiveConflictMode === "ask") {
+      const existing = toWindowsLongPathIfNeeded(path.join(options.targetDir, relativeRoot, path.relative(stagingDir, streamed.outputPath)));
+      const exists = await fs.promises.access(existing).then(() => true, () => false);
+      if (exists && !await filesHaveEqualContent(toWindowsLongPathIfNeeded(streamed.outputPath), existing, () => options.signal?.aborted === true)) {
+        return null;
+      }
+    }
+    options.audioCleanup.onCleaned(streamed.video);
+    return streamed.password;
+  };
+
   const extractOneNestedArchive = async (
     nestedArchive: string,
     depth: number,
@@ -4844,7 +5024,51 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
               rememberLearnedPassword(usedPw);
             }
           } else {
-            const usedPw = await runExternalExtract(nestedArchive, nestedStagingDir, "overwrite", passwordCandidates, (v) => { nestedPercent = nextArchivePercent(nestedPercent, v); }, options.signal, hybrid, undefined, false, undefined, options.onLog, resetNestedStage, { packageId: options.packageId });
+            currentExtractCpuPriority = options.extractCpuPriority;
+            const nestedFilenamePasswords = archiveFilenamePasswords(nestedName);
+            const nestedNonEmptyBase = passwordCandidates.filter((p) => p !== "");
+            const nestedOrderedNonEmpty = learnedPassword
+              ? [learnedPassword, ...nestedNonEmptyBase.filter((p) => p !== learnedPassword), ...nestedFilenamePasswords]
+              : [...nestedFilenamePasswords, ...nestedNonEmptyBase];
+            const nestedPasswordCandidates = learnedPassword
+              ? Array.from(new Set([...nestedOrderedNonEmpty, ""]))
+              : Array.from(new Set(["", ...nestedOrderedNonEmpty]));
+            const usedPw = await withRarVolumeAliases(nestedArchive, async (readableNestedArchive) => {
+              const cleanedPassword = await extractWithAudioCleanup(
+                readableNestedArchive,
+                nestedStagingDir,
+                safeNestedRelDir,
+                options.conflictMode,
+                nestedPasswordCandidates,
+                (text) => {
+                  const parsed = parseProgressPercent(text);
+                  if (parsed !== null) nestedPercent = nextArchivePercent(nestedPercent, parsed);
+                }
+              );
+              if (cleanedPassword !== null) {
+                nestedPercent = 100;
+                return cleanedPassword;
+              }
+              if (options.audioCleanup) {
+                nestedPercent = 0;
+                await resetNestedStage();
+              }
+              return runExternalExtract(
+                readableNestedArchive,
+                nestedStagingDir,
+                "overwrite",
+                nestedPasswordCandidates,
+                (v) => { nestedPercent = nextArchivePercent(nestedPercent, v); },
+                options.signal,
+                hybrid,
+                undefined,
+                false,
+                undefined,
+                options.onLog,
+                resetNestedStage,
+                { packageId: options.packageId }
+              );
+            }, options.signal);
             rememberLearnedPassword(usedPw);
           }
         } finally {
@@ -5399,9 +5623,27 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
             }
           } else {
             const flatResult = { needed: false };
-            const usedPassword = await withRarVolumeAliases(archivePath, (readableArchivePath) => runExternalExtract(readableArchivePath, extractStagingDir, "overwrite", archivePasswordCandidates, (value) => {
-              reportArchiveProgress(value);
-            }, options.signal, hybrid, onPwAttempt, packageNeedsFlatMode, flatResult, options.onLog, resetExtractStage, { packageId: options.packageId }, onActivity), options.signal);
+            const usedPassword = await withRarVolumeAliases(archivePath, async (readableArchivePath) => {
+              const cleanedPassword = await extractWithAudioCleanup(
+                readableArchivePath,
+                extractStagingDir,
+                safeOutputSubdir,
+                archiveConflictMode,
+                archivePasswordCandidates,
+                (text) => {
+                  const parsed = parseProgressPercent(text);
+                  if (parsed !== null) reportArchiveProgress(parsed);
+                }
+              );
+              if (cleanedPassword !== null) return cleanedPassword;
+              if (options.audioCleanup) {
+                archivePercent = 0;
+                await resetExtractStage();
+              }
+              return runExternalExtract(readableArchivePath, extractStagingDir, "overwrite", archivePasswordCandidates, (value) => {
+                reportArchiveProgress(value);
+              }, options.signal, hybrid, onPwAttempt, packageNeedsFlatMode, flatResult, options.onLog, resetExtractStage, { packageId: options.packageId }, onActivity);
+            }, options.signal);
             rememberLearnedPassword(usedPassword);
             if (flatResult.needed) packageNeedsFlatMode = true;
           }

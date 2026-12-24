@@ -2,20 +2,46 @@ import { ExtractionLimiter } from "./extraction-limiter";
 import { runtimePerformance } from "./runtime-performance";
 
 type Stage = "downloadWrites" | "remux";
-const limits = { downloadWrites: 8, remux: 1 };
+export interface ProcessingBudgetLimits {
+  downloadWrites: number;
+  remux: number;
+}
+export interface ExternalDownloadWritesSnapshot {
+  active: number;
+  waiting: number;
+}
+
+const limits: ProcessingBudgetLimits = { downloadWrites: 3, remux: 1 };
 const queues = {
   downloadWrites: new ExtractionLimiter("aborted", 32),
   remux: new ExtractionLimiter("aborted", 4)
 };
+let externalDownloadWritesProvider: (() => ExternalDownloadWritesSnapshot | null) | null = null;
+const budgetChangeListeners = new Set<(current: ProcessingBudgetLimits) => void>();
+
+export function registerExternalDownloadWritesProvider(provider: (() => ExternalDownloadWritesSnapshot | null) | null): void {
+  externalDownloadWritesProvider = provider;
+}
+
+export function onProcessingBudgetChange(listener: (current: ProcessingBudgetLimits) => void): () => void {
+  budgetChangeListeners.add(listener);
+  return () => budgetChangeListeners.delete(listener);
+}
 
 export function getProcessingBudget() {
+  const localDownloadWrites = queues.downloadWrites.snapshot();
+  const externalDownloadWrites = externalDownloadWritesProvider?.();
   return {
-    downloadWrites: { ...queues.downloadWrites.snapshot(), limit: limits.downloadWrites },
+    downloadWrites: {
+      active: localDownloadWrites.active + (externalDownloadWrites?.active || 0),
+      waiting: localDownloadWrites.waiting + (externalDownloadWrites?.waiting || 0),
+      limit: limits.downloadWrites
+    },
     remux: { ...queues.remux.snapshot(), limit: limits.remux }
   };
 }
 
-export function setProcessingBudget(patch: Partial<typeof limits>) {
+export function setProcessingBudget(patch: Partial<ProcessingBudgetLimits>) {
   for (const stage of ["downloadWrites", "remux"] as const) {
     const value = patch[stage];
     if (value !== undefined && (!Number.isInteger(value) || value < 1 || value > (stage === "remux" ? 4 : 32))) {
@@ -27,6 +53,10 @@ export function setProcessingBudget(patch: Partial<typeof limits>) {
   }
   queues.downloadWrites.updateLimit(limits.downloadWrites);
   queues.remux.updateLimit(limits.remux);
+  const snapshot: ProcessingBudgetLimits = { ...limits };
+  for (const listener of budgetChangeListeners) {
+    try { listener(snapshot); } catch {}
+  }
   return getProcessingBudget();
 }
 

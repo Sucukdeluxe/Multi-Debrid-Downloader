@@ -6,9 +6,12 @@ import { DownloadManager } from "../src/main/download-manager";
 import { defaultSettings } from "../src/main/constants";
 import { createStoragePaths, emptySession } from "../src/main/storage";
 import { RealDebridDownloadBackoffError, getRealDebridDownloadRetryDelay } from "../src/main/download-server-backoff";
-import { downloadWithProxySegments } from "../src/main/proxy-segmented-download";
+import { downloadWithProxySegmentsInWorker } from "../src/main/proxy-download-host";
 
-vi.mock("../src/main/proxy-segmented-download", () => ({ downloadWithProxySegments: vi.fn() }));
+vi.mock("../src/main/proxy-download-host", async (importActual) => {
+  const actual = await importActual<typeof import("../src/main/proxy-download-host")>();
+  return { ...actual, downloadWithProxySegmentsInWorker: vi.fn() };
+});
 
 const roots: string[] = [];
 const managers: DownloadManager[] = [];
@@ -140,10 +143,10 @@ describe("Real-Debrid download failure isolation", () => {
     internal.settings.proxyDownloadEnabled = true;
     internal.settings.proxyListPath = "test-proxies.txt";
     internal.settings.speedLimitEnabled = false;
-    vi.mocked(downloadWithProxySegments).mockResolvedValue({ status: "fallback", reason: "origin_http_error", httpStatus: 503 });
+    vi.mocked(downloadWithProxySegmentsInWorker).mockResolvedValue({ status: "fallback", reason: "origin_http_error", httpStatus: 503 });
     vi.stubGlobal("fetch", vi.fn(async () => new Response("busy", { status: 503 })));
     await expect(internal.downloadToFile(tasks[0], "https://download.example.test/failing", items[0].targetPath, 65536)).rejects.toBeInstanceOf(RealDebridDownloadBackoffError);
-    expect(downloadWithProxySegments).toHaveBeenCalledOnce();
+    expect(downloadWithProxySegmentsInWorker).toHaveBeenCalledOnce();
     expect(tasks[1].abortController.signal.aborted).toBe(false);
     expect(internal.session.reconnectUntil).toBe(0);
   });

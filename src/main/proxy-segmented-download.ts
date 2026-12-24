@@ -108,8 +108,10 @@ const MAX_SEGMENTS = 4_096;
 const MAX_PROXY_FILE_BYTES = 8 * 1024 * 1024;
 const SEGMENT_READBACK_BUFFER_BYTES = 1024 * 1024;
 const SEGMENT_WRITE_BUFFER_BYTES = 4 * 1024 * 1024;
+const SEGMENT_WRITE_MIN_PARTIAL_FLUSH_BYTES = 2 * 1024 * 1024;
 const MAX_POOLED_WRITE_BUFFERS = 64;
 const SEGMENT_WRITE_FLUSH_INTERVAL_MS = 2_000;
+const SEGMENT_WRITE_STALE_FLUSH_INTERVAL_MS = 10_000;
 const TRAFFIC_BATCH_BYTES = 2 * 1024 * 1024;
 const TRAFFIC_BATCH_INTERVAL_MS = 500;
 const SHORT_ERROR_DRAIN_MAX_BYTES = 16 * 1024;
@@ -392,6 +394,13 @@ export class SharedProxyCoordinator {
       failureReasons: Object.fromEntries(this.failureReasons),
       originResponses: Object.fromEntries(this.originResponses)
     };
+  }
+
+  public resetStats(): void {
+    this.leaseSuccesses = 0;
+    this.leaseFailures = 0;
+    this.failureReasons.clear();
+    this.originResponses.clear();
   }
 
   private countCoolingProxies(): number {
@@ -821,8 +830,33 @@ const sharedProxyCoordinator = new SharedProxyCoordinator();
 const sharedReadbackLimiter = new ProxyReadbackLimiter(8);
 const sparseAllocations = { ok: 0, failed: 0 };
 
-export function getProxyTransferSnapshot() {
+function readLocalProxyTransferSnapshot() {
   return { ...sharedProxyCoordinator.snapshot(), readback: sharedReadbackLimiter.snapshot(), sparseAllocations: { ...sparseAllocations }, representationChanges: representationChanges.map(entry => ({ ...entry })) };
+}
+
+export type ProxyTransferSnapshot = ReturnType<typeof readLocalProxyTransferSnapshot>;
+
+let externalTransferSnapshotProvider: (() => ProxyTransferSnapshot | null) | null = null;
+
+export function registerProxyTransferSnapshotProvider(provider: (() => ProxyTransferSnapshot | null) | null): void {
+  externalTransferSnapshotProvider = provider;
+}
+
+export function getProxyTransferSnapshot(): ProxyTransferSnapshot {
+  const external = externalTransferSnapshotProvider?.();
+  if (external) return external;
+  return readLocalProxyTransferSnapshot();
+}
+
+export function resetProxyTransferStats(): void {
+  sharedProxyCoordinator.resetStats();
+  sparseAllocations.ok = 0;
+  sparseAllocations.failed = 0;
+  representationChanges.length = 0;
+}
+
+export function setProxyCoordinatorConnectionLimit(limit: number): void {
+  sharedProxyCoordinator.setConnectionLimit(limit);
 }
 
 class SegmentWriteBufferPool {
@@ -1746,7 +1780,7 @@ async function downloadSegmentOnce(
   proxy: ProxyEndpoint,
   signal: AbortSignal,
   options: Required<Pick<ProxySegmentedDownloadOptions, "skipTlsVerify" | "connectTimeoutMs" | "idleTimeoutMs" | "verifyDiskReadback">>,
-  callbacks: Pick<ProxySegmentedDownloadOptions, "waitWhilePaused" | "throttle" | "onTrafficBytes" | "onProgress"> & { onTransferWritten?: () => void; withDiskActivity: DiskOperation },
+  callbacks: Pick<ProxySegmentedDownloadOptions, "waitWhilePaused" | "throttle" | "isSpeedLimited" | "onTrafficBytes" | "onProgress"> & { onTransferWritten?: () => void; withDiskActivity: DiskOperation },
   totalBytes: number,
   currentProgress: () => number,
   liveState?: ActiveSegmentTransfer,
@@ -1879,10 +1913,13 @@ async function downloadSegmentOnce(
       resumeIdle(elapsed);
     }
   };
-  const flushBuffered = async (): Promise<void> => {
+  const flushBuffered = async (flushAll = true): Promise<void> => {
     if (!bufferedBytes) return;
     if (signal.aborted) throw abortError();
-    const length = bufferedBytes;
+    const length = !flushAll && bufferedBytes > SEGMENT_WRITE_MIN_PARTIAL_FLUSH_BYTES
+      ? bufferedBytes - (bufferedBytes % SEGMENT_WRITE_MIN_PARTIAL_FLUSH_BYTES)
+      : bufferedBytes;
+    if (length <= 0) return;
     const block = writeBuffer.subarray(0, length);
     if (suspiciousZeroRanges.length < MAX_ZERO_RUN_VERIFICATIONS_PER_SEGMENT) {
       trailingZeros = collectSuspiciousZeroRanges(
@@ -1905,7 +1942,11 @@ async function downloadSegmentOnce(
       resumeIdle(elapsed);
     }
     writtenBytes += length;
-    bufferedBytes = 0;
+    const remainder = bufferedBytes - length;
+    if (remainder > 0) {
+      writeBuffer.copyWithin(0, length, bufferedBytes);
+    }
+    bufferedBytes = remainder;
     lastFlushAt = performance.now();
     callbacks.onProgress?.(length, currentProgress() + length, totalBytes);
   };
@@ -1944,9 +1985,18 @@ async function downloadSegmentOnce(
         chunk.copy(writeBuffer, bufferedBytes, offset, offset + length);
         bufferedBytes += length;
         offset += length;
-        if (bufferedBytes === writeBuffer.length) await flushBuffered();
+        if (bufferedBytes === writeBuffer.length) await flushBuffered(true);
       }
-      if (bufferedBytes > 0 && chunkNow - lastFlushAt >= SEGMENT_WRITE_FLUSH_INTERVAL_MS) await flushBuffered();
+      if (bufferedBytes > 0) {
+        if (chunkNow - lastFlushAt >= SEGMENT_WRITE_STALE_FLUSH_INTERVAL_MS) {
+          await flushBuffered(true);
+        } else if (
+          bufferedBytes >= SEGMENT_WRITE_MIN_PARTIAL_FLUSH_BYTES
+          && chunkNow - lastFlushAt >= SEGMENT_WRITE_FLUSH_INTERVAL_MS
+        ) {
+          await flushBuffered(false);
+        }
+      }
       if (trimmedAtSplit || received >= segment.end - segment.start + 1) {
         break;
       }
@@ -1959,7 +2009,7 @@ async function downloadSegmentOnce(
       throw new Error("proxy_segment_underflow");
     }
     await settleTraffic();
-    await flushBuffered();
+    await flushBuffered(true);
   } finally {
     if (slowWatchdog) clearInterval(slowWatchdog);
     reportTraffic();
@@ -2252,6 +2302,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
             {
               waitWhilePaused: options.waitWhilePaused,
               throttle: options.throttle,
+              isSpeedLimited: options.isSpeedLimited,
               withDiskActivity,
               onTrafficBytes: options.onTrafficBytes,
               onTransferWritten: () => {

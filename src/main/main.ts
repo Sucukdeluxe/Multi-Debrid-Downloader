@@ -11,6 +11,9 @@ import { sendNotification } from "./notify";
 import { APP_NAME } from "./constants";
 import { extractHttpLinksFromText } from "./utils";
 import { cleanupStaleSubstDrives, shutdownDaemon } from "./extractor";
+import { applyProcessIoAndPagePriority, shutdownWinIoPriorityHelper } from "./win-io-priority";
+import { registerProxyWorkerPidHook, shutdownProxyDownloadWorker } from "./proxy-download-host";
+import { pinProcessWorkingSet } from "./working-set";
 import { revealHistoryEntry } from "./history-reveal";
 import { DEV_SERVER_URL } from "./dev-server-url";
 import { resolveAppIconPath } from "./app-icon";
@@ -1383,6 +1386,12 @@ app.whenReady().then(async () => {
   controller = new AppController();
   runtimePerformance.start((sample) => logger.warn(`Hauptthread verzögert: maxDelayMs=${sample.maxDelayMs}, timerDelayMs=${sample.timerDelayMs}, cpuPercent=${sample.cpuPercent}`));
   installBlockingIoMonitor(runtimePerformance);
+  registerProxyWorkerPidHook((pid) => {
+    void applyProcessIoAndPagePriority(pid, { ioPriority: "low", pagePriority: 1 });
+  });
+  void pinProcessWorkingSet(process.pid).catch((error) => {
+    logger.warn(`Working-Set-Pinning übersprungen: ${String(error)}`);
+  });
   controller.retireLegacyRemoteDiagnostics();
   dailyStartScheduler = new DailyStartScheduler(controller);
   await cleanupStaleSubstDrives();
@@ -1466,7 +1475,9 @@ app.on("window-all-closed", () => {
 const confirmApplicationQuit = createConfirmedQuitHandler({
   requestQuit: () => app.quit(),
   forceQuit: () => {
+    void shutdownProxyDownloadWorker();
     shutdownDaemon();
+    shutdownWinIoPriorityHelper();
     app.exit(0);
   },
   onQuit: (listener) => app.once("quit", listener),
@@ -1492,13 +1503,17 @@ app.on("before-quit", createBeforeQuitHandler({
         await controller.shutdown();
       }
     } finally {
+      await shutdownProxyDownloadWorker().catch(() => undefined);
       shutdownDaemon();
+      shutdownWinIoPriorityHelper();
       await flushArchivePasswordDiagnostics();
     }
   },
   continueQuit: confirmApplicationQuit,
   forceQuit: () => {
+    void shutdownProxyDownloadWorker();
     shutdownDaemon();
+    shutdownWinIoPriorityHelper();
     app.exit(0);
   },
   onError: (error) => {

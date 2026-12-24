@@ -6,6 +6,7 @@ import crypto from "node:crypto";
 import { spawnHosted } from "./process-host";
 import { rmWithRetry } from "./fs-retry";
 import { warmFilePageCache } from "./file-cache-warmup";
+import { applyProcessIoAndPagePriority } from "./win-io-priority";
 
 export { warmFilePageCache } from "./file-cache-warmup";
 
@@ -187,15 +188,16 @@ export function buildFfprobeArgs(input: string): string[] {
   ];
 }
 
-export function buildFfmpegRemuxArgs(opts: { input: string; output: string; audioRelIndex: number; keepSubs?: boolean }): string[] {
+export function buildFfmpegRemuxArgs(opts: { input: string; output: string; audioRelIndex: number; keepSubs?: boolean; reproducible?: boolean }): string[] {
   const args = ["-i", opts.input, "-map", "0:v:0", "-map", `0:a:${opts.audioRelIndex}`];
   if (opts.keepSubs) {
-    // Optional (not enabled by current settings): keep German subtitle tracks only.
     args.push("-map", "0:s:m:language:ger?", "-map", "0:s:m:language:deu?");
   }
-  // Stream-copy and keep metadata (so the kept track's language tag survives;
-  // unlike the original script's -map_metadata -1 which dropped it).
-  args.push("-c", "copy", "-disposition:a:0", "default", "-y", opts.output);
+  args.push("-c", "copy", "-disposition:a:0", "default");
+  if (opts.reproducible) {
+    args.push("-fflags", "+bitexact");
+  }
+  args.push("-y", opts.output);
   return args;
 }
 
@@ -289,6 +291,7 @@ function applyChildPriority(pid: number | undefined, cpuPriority?: string): void
     os.setPriority(numeric, level);
   } catch {
   }
+  void applyProcessIoAndPagePriority(numeric, { ioPriority: "low", pagePriority: 1 });
 }
 
 function killChildTree(child: { pid?: number; kill: () => void }): void {
