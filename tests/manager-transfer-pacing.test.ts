@@ -207,7 +207,7 @@ describe("segmented downloads", () => {
     active.lastProgressAt = 1;
     options.onTrafficBytes(0);
     expect(active.lastProgressAt).toBe(1);
-    options.onTrafficBytes(512);
+    options.onTrafficBytes(4_096);
     expect(active.lastProgressAt).toBeGreaterThan(Date.now() - 1_000);
     expect(item("teil").statusInfo?.phase).toBe("downloading");
 

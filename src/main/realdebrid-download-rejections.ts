@@ -42,6 +42,10 @@ export function noteRealDebridDownloadWithoutData(accountId: string, link: strin
   if (accountId) noteLinkRejection(accountId, link, now, LINK_REJECTIONS_BEFORE_SWITCH, LINK_WITHOUT_DATA_AVOID_MS);
 }
 
+export function noteRealDebridLinkError(accountId: string, link: string, now = Date.now()): void {
+  if (accountId) noteLinkRejection(accountId, link, now, 1, LINK_AVOID_MS);
+}
+
 export function noteRealDebridDownloadRejection(accountId: string, link: string, startedAt: number, now = Date.now()): number {
   if (!accountId) return 0;
   noteLinkRejection(accountId, link, now, 1, LINK_AVOID_MS);

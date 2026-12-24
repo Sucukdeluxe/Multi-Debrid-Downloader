@@ -1,7 +1,14 @@
+const LINK_ONLY_ERRORS = new Set(["bytes_limit_reached", "failed_generation"]);
+
+export function readLinkError(value: unknown): string {
+  const reason = String(value || "").trim().toLowerCase();
+  return LINK_ONLY_ERRORS.has(reason) ? reason : "";
+}
+
 export class RealDebridDownloadBackoffError extends Error {
   readonly retryAfterMs: number;
 
-  constructor(readonly status: number, retryAfter: string | number | null, now = Date.now()) {
+  constructor(readonly status: number, retryAfter: string | number | null, now = Date.now(), readonly linkError = "") {
     super(`Real-Debrid Downloadserver: HTTP ${status}`);
     this.name = "RealDebridDownloadBackoffError";
     let delay = 0;

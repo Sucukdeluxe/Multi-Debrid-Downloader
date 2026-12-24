@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { DownloadManager } from "../src/main/download-manager";
 import { defaultSettings } from "../src/main/constants";
@@ -65,4 +68,22 @@ it("retains legacy extraction-error labels without operation telemetry", () => {
   manager.session.items.item.fullStatus = "Entpack-Fehler [archive.rar]: CRC";
   manager.normalizeSessionStatuses();
   expect(pkg.status).toBe("failed");
+});
+
+it.each([
+  ["EBUSY: resource busy or locked, unlink 'C:\\out\\.mdd-extract-0123456789ab-AbCdEf\\show.mkv'", 1],
+  ["Checksum/CRC-Fehler im Archiv", 0]
+])("repeats an extraction only when closing the app interrupted it: %s", (detail, runs) => {
+  const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), "mdd-interrupted-"));
+  try {
+    const targetPath = path.join(outputDir, "show.part01.rar");
+    fs.writeFileSync(targetPath, "archive");
+    const { manager, pkg } = recoveredManager("failed");
+    Object.assign(pkg, { outputDir, extractDir: path.join(outputDir, "out") });
+    Object.assign(manager.session.items.item, { fileName: "show.part01.rar", targetPath, fullStatus: `Entpacken - Error (neuer Versuch möglich) [show.part01.rar]: ${detail}` });
+    manager.recoverPostProcessingOnStartup();
+    expect(manager.runPackagePostProcessing).toHaveBeenCalledTimes(runs);
+  } finally {
+    fs.rmSync(outputDir, { recursive: true, force: true });
+  }
 });

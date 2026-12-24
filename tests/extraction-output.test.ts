@@ -1,7 +1,8 @@
+import nodeFs from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { withStagedExtraction, isVerifiedExtractionOutput, moveVerifiedExtractionOutput, forgetVerifiedExtractionOutput } from "../src/main/extraction-output";
 
 const roots: string[] = [];
@@ -42,6 +43,23 @@ describe("verified extraction output", () => {
       abort.abort();
     }, abort.signal)).rejects.toThrow("aborted:extract");
     expect(await fs.readFile(file, "utf8")).toBe("existing");
+  });
+
+  it("reports the interruption and not the temporary file that is still in use", async () => {
+    const { target } = await setup();
+    const abort = new AbortController();
+    const busy = Object.assign(new Error("EBUSY: resource busy or locked, unlink"), { code: "EBUSY" });
+    const remove = vi.spyOn(nodeFs.promises, "rm").mockRejectedValue(busy);
+    try {
+      await expect(withStagedExtraction(target, "overwrite", async stage => {
+        await fs.writeFile(path.join(stage, "episode.mkv"), "partial");
+        abort.abort();
+        throw new Error("aborted:extract");
+      }, abort.signal)).rejects.toThrow("aborted:extract");
+      expect(remove).toHaveBeenCalled();
+    } finally {
+      remove.mockRestore();
+    }
   });
 
   it.each(["skip", "ask", "overwrite", "rename"] as const)("preserves %s conflict semantics after validation", async mode => {

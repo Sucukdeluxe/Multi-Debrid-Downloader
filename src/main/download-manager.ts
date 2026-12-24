@@ -59,8 +59,8 @@ import {
 import { REQUEST_RETRIES, SAMPLE_TOKEN_RE, SAMPLE_VIDEO_EXTENSIONS, SPEED_WINDOW_SECONDS, WRITE_BUFFER_SIZE, WRITE_FLUSH_TIMEOUT_MS, ALLOCATION_UNIT_SIZE, STREAM_HIGH_WATER_MARK, DISK_BUSY_THRESHOLD_MS, DISK_BUSY_STATUS_THRESHOLD_MS } from "./constants";
 import { parseCollectorInput } from "./link-parser";
 import { chooseFocusedPackageCandidate, choosePackageCandidate, type PackageFocusCandidate } from "./package-spread";
-import { noteRealDebridDownloadRejection, noteRealDebridDownloadSuccess, noteRealDebridDownloadWithoutData, refusesRealDebridDownload } from "./realdebrid-download-rejections";
-import { RealDebridDownloadBackoffError, RealDebridRepresentationChangedError, getRealDebridDownloadRetryDelay, shouldRelinkAfterRepresentationChange } from "./download-server-backoff";
+import { noteRealDebridDownloadRejection, noteRealDebridDownloadSuccess, noteRealDebridDownloadWithoutData, noteRealDebridLinkError, refusesRealDebridDownload } from "./realdebrid-download-rejections";
+import { RealDebridDownloadBackoffError, RealDebridRepresentationChangedError, getRealDebridDownloadRetryDelay, readLinkError, shouldRelinkAfterRepresentationChange } from "./download-server-backoff";
 import { beginBackgroundDiskWork, getProcessingBudget, onProcessingBudgetChange } from "./processing-budget";
 import { DownloadWritingSignal } from "./download-writing-signal";
 import { isAbandonedRecoveryFolder, RAR_RECOVERY_FOLDER_PREFIX } from "./stale-recovery-folders";
@@ -355,6 +355,8 @@ const ARCHIVE_SETTLE_POLL_MS = 250;
 
 const ARCHIVE_SETTLE_MAX_WAIT_MS = 5000;
 
+const COMPLETE_FILE_RECHECK_BYTES = 1024 * 1024;
+const COMPLETE_FILE_SIZE_TOLERANCE_BYTES = 8 * 1024;
 const MAX_SAME_DIRECT_URL_ATTEMPTS = 3;
 const SOURCE_PAGE_MISSING_MIN_CONFIRMATIONS = 4;
 const SOURCE_PAGE_MISSING_MIN_DURATION_MS = 60 * 60_000;
@@ -1435,9 +1437,12 @@ function archiveVolumesOrAll(items: readonly DownloadItem[]): readonly DownloadI
   return volumes.length > 0 ? volumes : items;
 }
 
+const INTERRUPTED_CLEANUP_ERROR = /^EBUSY: .*\.mdd-extract-/i;
+
 function isRecoverableDiskExtractError(item: DownloadItem): boolean {
   const info = resolveItemStatus(item);
   if (isExtractedPhase(info.phase)) return false;
+  if (isExtractErrorPhase(info.phase) && INTERRUPTED_CLEANUP_ERROR.test(info.detail || "")) return true;
   if (isExtractErrorPhase(info.phase) && info.detail && !isDiskSpaceExtractError(info.detail)) return false;
   return isDiskSpaceExtractError(item.lastError, info.detail);
 }
@@ -17048,12 +17053,13 @@ export class DownloadManager extends EventEmitter {
           }
           if (error instanceof RealDebridDownloadBackoffError) {
             item.lastError = error.message;
-            const accountPauseMs = noteRealDebridDownloadRejection(item.providerAccountId || "", item.url, transferStartedAt);
+            if (error.linkError) noteRealDebridLinkError(item.providerAccountId || "", item.url);
+            const accountPauseMs = error.linkError ? 0 : noteRealDebridDownloadRejection(item.providerAccountId || "", item.url, transferStartedAt);
             if (accountPauseMs > 0) {
               logger.warn(`Real-Debrid ${item.providerAccountLabel || "Account"}: Downloadserver lehnt Downloads ab (HTTP ${error.status}), andere Accounts werden ${Math.round(accountPauseMs / 60_000)} min bevorzugt`);
             }
             const replacesLink = this.shouldReplaceRealDebridLink(item, item.providerAccountId);
-            if (replacesLink) {
+            if (replacesLink || error.linkError) {
               this.cachedDirectLinkByItem.delete(item.id);
             }
             if (active.genericErrorRetries < maxGenericErrorRetries) {
@@ -17551,6 +17557,11 @@ export class DownloadManager extends EventEmitter {
         existingBytes = stat.size;
       } catch {
       }
+      if (attempt === 1 && item.provider === "realdebrid" && knownTotal && existingBytes > COMPLETE_FILE_RECHECK_BYTES
+        && item.downloadedBytes >= existingBytes
+        && Math.abs(existingBytes - knownTotal) <= COMPLETE_FILE_SIZE_TOLERANCE_BYTES) {
+        resumeRewindBytesNextAttempt = COMPLETE_FILE_RECHECK_BYTES;
+      }
       if (existingBytes > 0 && resumeRewindBytesNextAttempt > 0) {
         const previousBytes = existingBytes;
         const rewindBytes = Math.min(existingBytes, resumeRewindBytesNextAttempt);
@@ -17679,6 +17690,7 @@ export class DownloadManager extends EventEmitter {
         let lastProxyTrafficFlushAt = nowMs();
         const PROXY_TRAFFIC_BATCH_BYTES = 256 * 1024;
         const PROXY_TRAFFIC_BATCH_INTERVAL_MS = 250;
+        const PROXY_LIVE_TRAFFIC_MIN_BYTES = 1024;
         const flushProxyTraffic = (force = false): void => {
           if (pendingProxyTrafficBytes <= 0) return;
           const nowTick = nowMs();
@@ -17757,7 +17769,7 @@ export class DownloadManager extends EventEmitter {
           onTrafficBytes: (bytes) => {
             if (bytes > 0) {
               active.lastProgressAt = nowMs();
-              if (item.statusInfo?.phase === "starting_proxy" && !this.session.paused) {
+              if (bytes >= PROXY_LIVE_TRAFFIC_MIN_BYTES && item.statusInfo?.phase === "starting_proxy" && !this.session.paused) {
                 this.setItemStatus(item, proxyDownloading);
                 this.markItemDirty(active.itemId, item.packageId);
                 this.emitState();
@@ -17799,6 +17811,7 @@ export class DownloadManager extends EventEmitter {
               announcedBytes: announcedTotalBytes,
               ...(sizes ? { firstTotalBytes: sizes.expectedTotal, otherTotalBytes: sizes.receivedTotal } : {})
             });
+            if (!this.session.paused) this.setItemStatus(item, { phase: "starting_proxy", connections });
           },
           onValidationRetry: (event) => {
             logAttemptEvent("WARN", "Proxy-Segmentprüfung fehlgeschlagen, Segment wird neu geladen", {
@@ -17865,9 +17878,10 @@ export class DownloadManager extends EventEmitter {
           logAttemptEvent("WARN", "Proxy-Segmentdownload durch Downloadserver abgelehnt; Backoff ohne Einzel-Proxy-Fallback", {
             attempt,
             originHttpStatus: proxyResult.httpStatus,
+            ...(proxyResult.linkError ? { serverReason: proxyResult.linkError } : {}),
             ...(proxyResult.retryAfterMs ? { retryAfterMs: proxyResult.retryAfterMs } : {})
           });
-          throw new RealDebridDownloadBackoffError(proxyResult.httpStatus, proxyResult.retryAfterMs ?? null);
+          throw new RealDebridDownloadBackoffError(proxyResult.httpStatus, proxyResult.retryAfterMs ?? null, undefined, proxyResult.linkError);
         }
         item.status = "downloading";
         item.downloadedBytes = 0;
@@ -17987,10 +18001,11 @@ export class DownloadManager extends EventEmitter {
           attempt,
           status: response.status,
           statusText: response.statusText,
+          ...(response.headers.get("x-error") ? { serverReason: response.headers.get("x-error") } : {}),
           existingBytes
         });
         if (item.provider === "realdebrid" && (response.status === 429 || response.status === 503)) {
-          const error = new RealDebridDownloadBackoffError(response.status, response.headers.get("retry-after"));
+          const error = new RealDebridDownloadBackoffError(response.status, response.headers.get("retry-after"), undefined, readLinkError(response.headers.get("x-error")));
           await response.body?.cancel().catch(() => undefined);
           throw error;
         }
