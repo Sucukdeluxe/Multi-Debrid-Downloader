@@ -89,12 +89,52 @@ interface PendingSession {
 interface WorkerSlot {
   worker: Worker;
   activeCount: number;
+  lastSentWriteCapBps: number;
 }
 
 const MAX_POOL_SIZE = Math.max(2, Math.min(4, Math.floor(os.cpus().length / 2) || 2));
 const pool: WorkerSlot[] = [];
 const pending = new Map<number, PendingSession>();
 let nextSessionId = 0;
+let diskPacingActiveExtractions = 0;
+let diskPacingTotalWriteCapBps = 0;
+
+function computePerWorkerWriteCapBps(): number {
+  if (diskPacingActiveExtractions <= 0 || diskPacingTotalWriteCapBps <= 0) {
+    return 0;
+  }
+  let activeWorkers = 0;
+  for (const slot of pool) {
+    if (slot.activeCount > 0) activeWorkers += 1;
+  }
+  return Math.max(32 * 1024, Math.floor(diskPacingTotalWriteCapBps / Math.max(1, activeWorkers)));
+}
+
+function broadcastDiskPacingToPool(): void {
+  const perWorkerCap = computePerWorkerWriteCapBps();
+  for (const slot of pool) {
+    const targetCap = slot.activeCount > 0 || perWorkerCap === 0 ? perWorkerCap : 0;
+    if (slot.lastSentWriteCapBps === targetCap) continue;
+    slot.lastSentWriteCapBps = targetCap;
+    try {
+      slot.worker.postMessage({ type: "disk-pacing", maxWriteBps: targetCap });
+    } catch {
+    }
+  }
+}
+
+export function setDownloadWorkerDiskPacing(config: { activeExtractions: number; maxWriteBps?: number }): void {
+  diskPacingActiveExtractions = Number.isFinite(config.activeExtractions) && config.activeExtractions > 0
+    ? Math.floor(config.activeExtractions)
+    : 0;
+  diskPacingTotalWriteCapBps = diskPacingActiveExtractions > 0
+    && typeof config.maxWriteBps === "number"
+    && Number.isFinite(config.maxWriteBps)
+    && config.maxWriteBps > 0
+    ? Math.floor(config.maxWriteBps)
+    : 0;
+  broadcastDiskPacingToPool();
+}
 
 function workerScriptPath(): string {
   const runtime = process as NodeJS.Process & { resourcesPath?: string; defaultApp?: boolean };
@@ -227,6 +267,7 @@ function finishSession(id: number): void {
   if (!session.closed) {
     session.closed = true;
     session.workerSlot.activeCount = Math.max(0, session.workerSlot.activeCount - 1);
+    broadcastDiskPacingToPool();
   }
 }
 
@@ -240,12 +281,13 @@ function failWorkerSlot(slot: WorkerSlot, reason: string): void {
     session.rejectConnect?.(err);
     session.rejectStream?.(err);
   }
+  broadcastDiskPacingToPool();
 }
 
 function acquireWorkerSlot(): WorkerSlot {
   if (pool.length < MAX_POOL_SIZE) {
     const worker = new Worker(workerScriptPath());
-    const slot: WorkerSlot = { worker, activeCount: 0 };
+    const slot: WorkerSlot = { worker, activeCount: 0, lastSentWriteCapBps: 0 };
     worker.on("message", handleWorkerMessage);
     worker.on("error", (err) => failWorkerSlot(slot, err.message || "Download-Worker-Fehler"));
     worker.on("exit", (code) => {
@@ -256,6 +298,7 @@ function acquireWorkerSlot(): WorkerSlot {
     worker.unref();
     pool.push(slot);
     slot.activeCount += 1;
+    broadcastDiskPacingToPool();
     return slot;
   }
 
@@ -266,6 +309,7 @@ function acquireWorkerSlot(): WorkerSlot {
     }
   }
   best.activeCount += 1;
+  broadcastDiskPacingToPool();
   return best;
 }
 

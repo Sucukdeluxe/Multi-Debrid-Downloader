@@ -6,11 +6,15 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { pathToFileURL } from "node:url";
 import { HttpsProxyAgent } from "https-proxy-agent";
-import type { WorkerDownloadHandle, WorkerDownloadHeaders, WorkerStreamOptions, WorkerStreamProgress } from "./download-worker-host";
+import { resolveDefaultExtractWriteCapBps, sharedDiskWritePacer } from "./disk-write-pacer";
+import { setDownloadWorkerDiskPacing, type WorkerDownloadHandle, type WorkerDownloadHeaders, type WorkerStreamOptions, type WorkerStreamProgress } from "./download-worker-host";
 import {
+  getActiveDiskExtractionCount,
   getProcessingBudget,
+  onDiskExtractionCountChange,
   onProcessingBudgetChange,
   registerExternalDownloadWritesProvider,
+  setExplicitDiskExtractionCount,
   setProcessingBudget,
   withProcessingBudget
 } from "./processing-budget";
@@ -36,12 +40,24 @@ import { markFileSparse } from "./sparse-file";
 export type ProxyWorkerMode = "utility-process" | "child-process" | "inline";
 export type ProxyWorkerPidHook = (pid: number) => void;
 
+export interface ProxyWorkerDiskPacingConfig {
+  activeExtractions: number;
+  maxWriteBps?: number;
+}
+
+export interface ProxyWorkerDiskPacingState {
+  activeExtractions: number;
+  maxWriteBps: number;
+  downloadWritesLimit: number;
+}
+
 export interface ProxyWorkerConfiguration {
   totalConnectionLimit?: number;
   downloadWrites?: number;
   speedLimitBps?: number;
   paused?: boolean;
   progressIntervalMs?: number;
+  diskPacing?: ProxyWorkerDiskPacingConfig;
   onWorkerPid?: ProxyWorkerPidHook;
 }
 
@@ -86,6 +102,7 @@ export interface ProxyWorkerTransferSnapshot extends ProxyTransferSnapshot {
   activeSegmentedDownloads: number;
   activeSingleDownloads: number;
   downloadWrites: { active: number; waiting: number; limit: number };
+  diskPacing: { activeExtractions: number; maxWriteBps: number };
   writeBufferPool: { pooled: number; allocated: number; reused: number; inUse: number };
   tlsSessionCache: { size: number; hits: number; stores: number };
   connectionPool: { entries: number; destroyedAgents: number };
@@ -97,6 +114,7 @@ interface WorkerSnapshotPayload extends ProxyTransferSnapshot {
   activeSegmentedDownloads: number;
   activeSingleDownloads: number;
   downloadWrites: { active: number; waiting: number; limit: number };
+  diskPacing?: { activeExtractions: number; maxWriteBps: number };
   writeBufferPool: { pooled: number; allocated: number; reused: number; inUse: number };
   tlsSessionCache: { size: number; hits: number; stores: number };
   connectionPool: { entries: number; destroyedAgents: number };
@@ -212,9 +230,59 @@ let configuredTotalConnectionLimit: number | undefined;
 let configuredProgressIntervalMs = DEFAULT_PROGRESS_INTERVAL_MS;
 let globalSpeedLimitBps = 0;
 let globalPaused = false;
+let configuredDiskPacingMaxWriteBps: number | undefined;
 let inlinePauseWaiters = new Set<() => void>();
 let inlineNextAvailableMs = 0;
 let inlineRateWakeups = new Set<() => void>();
+
+function resolveEffectiveDiskWriteCapBps(activeExtractions: number): number {
+  if (activeExtractions <= 0) return 0;
+  if (configuredDiskPacingMaxWriteBps !== undefined) {
+    return configuredDiskPacingMaxWriteBps;
+  }
+  return resolveDefaultExtractWriteCapBps();
+}
+
+function syncDiskPacingState(): ProxyWorkerDiskPacingState {
+  const activeExtractions = getActiveDiskExtractionCount();
+  const maxWriteBps = resolveEffectiveDiskWriteCapBps(activeExtractions);
+  const downloadWritesLimit = getProcessingBudget().downloadWrites.limit;
+  sharedDiskWritePacer.setLimitBps(maxWriteBps);
+  setDownloadWorkerDiskPacing({ activeExtractions, maxWriteBps });
+  if (activeWorker && !activeWorker.exited) {
+    activeWorker.send({
+      type: "set-disk-pacing",
+      activeExtractions,
+      maxWriteBps,
+      downloadWrites: downloadWritesLimit
+    });
+  }
+  return { activeExtractions, maxWriteBps, downloadWritesLimit };
+}
+
+export function setProxyWorkerDiskPacing(config: ProxyWorkerDiskPacingConfig): ProxyWorkerDiskPacingState {
+  const normalizedActive = Number.isFinite(config.activeExtractions) && config.activeExtractions > 0
+    ? Math.floor(config.activeExtractions)
+    : 0;
+  if (config.maxWriteBps !== undefined) {
+    configuredDiskPacingMaxWriteBps = Number.isFinite(config.maxWriteBps) && config.maxWriteBps > 0
+      ? Math.floor(config.maxWriteBps)
+      : 0;
+  } else if (normalizedActive === 0) {
+    configuredDiskPacingMaxWriteBps = undefined;
+  }
+  setExplicitDiskExtractionCount(normalizedActive);
+  return syncDiskPacingState();
+}
+
+export function getProxyWorkerDiskPacingState(): ProxyWorkerDiskPacingState {
+  const activeExtractions = getActiveDiskExtractionCount();
+  return {
+    activeExtractions,
+    maxWriteBps: resolveEffectiveDiskWriteCapBps(activeExtractions),
+    downloadWritesLimit: getProcessingBudget().downloadWrites.limit
+  };
+}
 
 registerProxyTransferSnapshotProvider(() => {
   if (!cachedWorkerSnapshot || !proxyDownloadWorkerEnabled()) return null;
@@ -253,6 +321,10 @@ onProcessingBudgetChange((limits) => {
   if (activeWorker && !activeWorker.exited) {
     activeWorker.send({ type: "configure", downloadWrites: limits.downloadWrites });
   }
+});
+
+onDiskExtractionCountChange(() => {
+  syncDiskPacingState();
 });
 
 export function proxyDownloadWorkerEnabled(): boolean {
@@ -630,12 +702,15 @@ function handleWorkerMessage(instance: WorkerProcessInstance, raw: unknown): voi
 }
 
 function replayWorkerConfiguration(instance: WorkerProcessInstance): void {
+  const diskPacing = getProxyWorkerDiskPacingState();
   instance.send({
     type: "configure",
     totalConnectionLimit: configuredTotalConnectionLimit,
-    downloadWrites: getProcessingBudget().downloadWrites.limit,
+    downloadWrites: diskPacing.downloadWritesLimit,
     speedLimitBps: globalSpeedLimitBps,
-    paused: globalPaused
+    paused: globalPaused,
+    activeExtractions: diskPacing.activeExtractions,
+    maxWriteBps: diskPacing.maxWriteBps
   });
   for (const [downloadId, bps] of perDownloadSpeedLimits) {
     instance.send({ type: "set-speed-limit", bytesPerSecond: bps, downloadId });
@@ -791,13 +866,19 @@ export function configureProxyWorker(config: ProxyWorkerConfiguration): void {
   if (typeof config.progressIntervalMs === "number" && Number.isFinite(config.progressIntervalMs) && config.progressIntervalMs > 0) {
     configuredProgressIntervalMs = Math.max(100, Math.min(500, Math.floor(config.progressIntervalMs)));
   }
+  if (config.diskPacing) {
+    setProxyWorkerDiskPacing(config.diskPacing);
+  }
   if (activeWorker && !activeWorker.exited) {
+    const diskPacing = getProxyWorkerDiskPacingState();
     activeWorker.send({
       type: "configure",
       totalConnectionLimit: configuredTotalConnectionLimit,
-      downloadWrites: getProcessingBudget().downloadWrites.limit,
+      downloadWrites: diskPacing.downloadWritesLimit,
       speedLimitBps: globalSpeedLimitBps,
-      paused: globalPaused
+      paused: globalPaused,
+      activeExtractions: diskPacing.activeExtractions,
+      maxWriteBps: diskPacing.maxWriteBps
     });
   }
 }
@@ -863,6 +944,7 @@ export function resetProxyWorkerStats(): void {
 
 export function getProxyWorkerTransferSnapshot(): ProxyWorkerTransferSnapshot {
   const running = Boolean(activeWorker && !activeWorker.exited);
+  const hostDiskPacing = getProxyWorkerDiskPacingState();
   if (cachedWorkerSnapshot && proxyDownloadWorkerEnabled()) {
     return {
       ...cachedWorkerSnapshot,
@@ -873,6 +955,9 @@ export function getProxyWorkerTransferSnapshot(): ProxyWorkerTransferSnapshot {
       sparseAllocations: { ...cachedWorkerSnapshot.sparseAllocations },
       representationChanges: cachedWorkerSnapshot.representationChanges.map((entry) => ({ ...entry })),
       downloadWrites: { ...cachedWorkerSnapshot.downloadWrites },
+      diskPacing: cachedWorkerSnapshot.diskPacing
+        ? { ...cachedWorkerSnapshot.diskPacing }
+        : { activeExtractions: hostDiskPacing.activeExtractions, maxWriteBps: hostDiskPacing.maxWriteBps },
       writeBufferPool: { ...cachedWorkerSnapshot.writeBufferPool },
       tlsSessionCache: { ...cachedWorkerSnapshot.tlsSessionCache },
       connectionPool: { ...cachedWorkerSnapshot.connectionPool },
@@ -890,6 +975,7 @@ export function getProxyWorkerTransferSnapshot(): ProxyWorkerTransferSnapshot {
     activeSegmentedDownloads: 0,
     activeSingleDownloads: 0,
     downloadWrites: getProcessingBudget().downloadWrites,
+    diskPacing: { activeExtractions: hostDiskPacing.activeExtractions, maxWriteBps: hostDiskPacing.maxWriteBps },
     writeBufferPool: getProxyWriteBufferPoolStats(),
     tlsSessionCache: getProxyTlsSessionCacheStats(),
     connectionPool: getProxyConnectionPoolStats(),
@@ -1331,7 +1417,15 @@ async function openInlineSingleProxyDownload(options: ProxySingleOpenOptions): P
             await withProcessingBudget("downloadWrites", closeAbort.signal, async () => {
               let off = 0;
               while (off < buf.length) {
-                const w = await fh.write(buf, off, buf.length - off, pos + off);
+                const remaining = buf.length - off;
+                const paceLimit = sharedDiskWritePacer.getLimitBps();
+                const step = paceLimit > 0
+                  ? Math.min(remaining, sharedDiskWritePacer.getChunkSizeBytes(remaining))
+                  : remaining;
+                if (paceLimit > 0) {
+                  await sharedDiskWritePacer.consume(step, closeAbort.signal);
+                }
+                const w = await fh.write(buf, off, step, pos + off);
                 if (w.bytesWritten <= 0) throw new Error("proxy_disk_write_zero");
                 off += w.bytesWritten;
               }

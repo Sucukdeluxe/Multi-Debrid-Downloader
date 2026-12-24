@@ -6,6 +6,7 @@ import AdmZip from "adm-zip";
 import { CleanupMode, ConflictMode } from "../shared/types";
 import { logger } from "./logger";
 import { extractionLimiter } from "./extraction-limiter";
+import { beginBackgroundDiskWork } from "./processing-budget";
 import { removeDownloadLinkArtifacts, removeSampleArtifacts } from "./cleanup";
 import { isExtractionStagingDirectoryName, isVerifiedExtractionOutput, withStagedExtraction } from "./extraction-output";
 import { recordArchivePasswordAttempt } from "./archive-password-diagnostics";
@@ -93,6 +94,21 @@ export interface ExtractOptions {
   audioCleanup?: AudioCleanupDuringExtraction;
 }
 
+export type ExtractActivity =
+  | "extracting"
+  | "opening"
+  | "password"
+  | "checking"
+  | "integrity"
+  | "repairing"
+  | "retrying"
+  | "audio_tracks"
+  | "verify_output"
+  | "publish_wait"
+  | "publishing"
+  | "cleaning"
+  | "scanning";
+
 export interface ExtractProgressUpdate {
   current: number;
   total: number;
@@ -110,7 +126,8 @@ export interface ExtractProgressUpdate {
   passwordAttempt?: number;
   passwordTotal?: number;
   passwordFound?: boolean;
-  activity?: "extracting" | "password" | "checking" | "integrity" | "repairing" | "retrying" | "publishing";
+  percentKnown?: boolean;
+  activity?: ExtractActivity;
   archiveDone?: boolean;
   archiveSuccess?: boolean;
   archiveSkipped?: boolean;
@@ -4930,6 +4947,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     }
     inFlightNestedKeys.add(nestedKey);
     activeNestedExtractorCount += 1;
+    const releaseNestedDiskWork = beginBackgroundDiskWork();
     let nestedPulse: ReturnType<typeof setInterval> | null = null;
     try {
       if (options.cleanupMode === "delete") {
@@ -5124,6 +5142,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       }
       inFlightNestedKeys.delete(nestedKey);
       activeNestedExtractorCount = Math.max(0, activeNestedExtractorCount - 1);
+      releaseNestedDiskWork();
     }
   };
   const runNestedExtractionPass = (parentArchiveName?: string): Promise<number> => {

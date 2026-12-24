@@ -1,6 +1,7 @@
 import { setMaxListeners } from "node:events";
 import fs from "node:fs";
 import { withProcessingBudget } from "./processing-budget";
+import { sharedDiskWritePacer } from "./disk-write-pacer";
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
@@ -1600,10 +1601,26 @@ function buildSegments(totalBytes: number, connections: number, minSegmentBytes:
   });
 }
 
-async function writeBufferAt(handle: fs.promises.FileHandle, buffer: Buffer, position: number): Promise<void> {
+async function writeBufferAt(
+  handle: fs.promises.FileHandle,
+  buffer: Buffer,
+  position: number,
+  signal?: AbortSignal
+): Promise<void> {
   let offset = 0;
   while (offset < buffer.length) {
-    const result = await handle.write(buffer, offset, buffer.length - offset, position + offset);
+    if (signal?.aborted) {
+      throw abortError();
+    }
+    const remaining = buffer.length - offset;
+    const paceLimit = sharedDiskWritePacer.getLimitBps();
+    const sliceLength = paceLimit > 0
+      ? Math.min(remaining, sharedDiskWritePacer.getChunkSizeBytes(remaining))
+      : remaining;
+    if (paceLimit > 0) {
+      await sharedDiskWritePacer.consume(sliceLength, signal);
+    }
+    const result = await handle.write(buffer, offset, sliceLength, position + offset);
     if (result.bytesWritten <= 0) {
       throw new Error("proxy_disk_write_zero");
     }
@@ -1933,7 +1950,7 @@ async function downloadSegmentOnce(
     suspendedDepth += 1;
     const resumeIdle = opened.suspendIdleTimeout();
     try {
-      await callbacks.withDiskActivity(() => withProcessingBudget("downloadWrites", signal, () => runtimePerformance.measure("proxy.write", () => writeBufferAt(handle, block, segment.start + writtenBytes))));
+      await callbacks.withDiskActivity(() => withProcessingBudget("downloadWrites", signal, () => runtimePerformance.measure("proxy.write", () => writeBufferAt(handle, block, segment.start + writtenBytes, signal))));
     } finally {
       const elapsed = performance.now() - flushStartedAt;
       suspendedMs += elapsed;
@@ -1981,11 +1998,18 @@ async function downloadSegmentOnce(
       if (liveState) liveState.received = received;
       let offset = 0;
       while (offset < chunk.length) {
-        const length = Math.min(writeBuffer.length - bufferedBytes, chunk.length - offset);
+        const flushLimit = sharedDiskWritePacer.getLimitBps() > 0
+          ? Math.min(writeBuffer.length, sharedDiskWritePacer.getChunkSizeBytes(writeBuffer.length))
+          : writeBuffer.length;
+        if (bufferedBytes >= flushLimit) {
+          await flushBuffered(true);
+          continue;
+        }
+        const length = Math.min(flushLimit - bufferedBytes, chunk.length - offset);
         chunk.copy(writeBuffer, bufferedBytes, offset, offset + length);
         bufferedBytes += length;
         offset += length;
-        if (bufferedBytes === writeBuffer.length) await flushBuffered(true);
+        if (bufferedBytes >= flushLimit) await flushBuffered(true);
       }
       if (bufferedBytes > 0) {
         if (chunkNow - lastFlushAt >= SEGMENT_WRITE_STALE_FLUSH_INTERVAL_MS) {
@@ -2189,7 +2213,13 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
     const stats: ProxyTransferStats = { busyAnswers: 0, representationAnswers: 0, zeroRunChecks: 0, zeroRunsConfirmed: 0 };
     const otherRepresentationProxies = new Set<string>();
     const activeTransfers = new Set<ActiveSegmentTransfer>();
-    const isThrottled = (): boolean => Boolean(options.isSpeedLimited ? options.isSpeedLimited() : options.throttle);
+    const isThrottled = (): boolean => {
+      if (options.isSpeedLimited ? options.isSpeedLimited() : Boolean(options.throttle)) {
+        return true;
+      }
+      const diskWriteCapBps = sharedDiskWritePacer.getLimitBps();
+      return diskWriteCapBps > 0 && diskWriteCapBps < connections * SLOW_PROXY_BPS_THRESHOLD * 2;
+    };
     const hasExplicitSlowGuard = options.slowSegmentGraceMs !== undefined || options.slowSegmentMinBps !== undefined;
     const hasExplicitSlowMinBps = options.slowSegmentMinBps !== undefined;
     const allowSlowGuard = (options.isSpeedLimited ? true : !options.throttle) && (hasExplicitSlowGuard || (segmentProxies.length >= 4 && segmentProxies.length > connections));

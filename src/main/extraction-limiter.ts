@@ -1,13 +1,33 @@
 type Waiter = { grant(): void; signal?: AbortSignal; abort(): void };
+type LimiterSnapshot = { active: number; waiting: number; limit: number };
 
 export class ExtractionLimiter {
   constructor(private readonly abortMessage = "aborted:extract", private readonly ceiling = 8) {}
   private active = 0;
   private limit = 1;
   private waiters: Waiter[] = [];
+  private readonly listeners = new Set<(snapshot: LimiterSnapshot) => void>();
 
-  snapshot() {
+  snapshot(): LimiterSnapshot {
     return { active: this.active, waiting: this.waiters.length, limit: this.limit };
+  }
+
+  onChange(listener: (snapshot: LimiterSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private notify(): void {
+    if (this.listeners.size === 0) return;
+    const current = this.snapshot();
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(current);
+      } catch {
+      }
+    }
   }
 
   updateLimit(limit: number): void {
@@ -28,11 +48,13 @@ export class ExtractionLimiter {
         },
         grant: () => {
           this.active++;
+          this.notify();
           let released = false;
           resolve(() => {
             if (released) return;
             released = true;
             this.active--;
+            this.notify();
             this.drain();
           });
         }

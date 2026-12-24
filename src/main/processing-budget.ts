@@ -1,4 +1,4 @@
-import { ExtractionLimiter } from "./extraction-limiter";
+import { extractionLimiter, ExtractionLimiter } from "./extraction-limiter";
 import { runtimePerformance } from "./runtime-performance";
 
 type Stage = "downloadWrites" | "remux";
@@ -11,13 +11,89 @@ export interface ExternalDownloadWritesSnapshot {
   waiting: number;
 }
 
-const limits: ProcessingBudgetLimits = { downloadWrites: 3, remux: 1 };
+const EXTRACTION_ACTIVE_DOWNLOAD_WRITES_CAP = 2;
+
+let baseDownloadWrites = 3;
+const limits: ProcessingBudgetLimits = { downloadWrites: baseDownloadWrites, remux: 1 };
 const queues = {
   downloadWrites: new ExtractionLimiter("aborted", 32),
   remux: new ExtractionLimiter("aborted", 4)
 };
 let externalDownloadWritesProvider: (() => ExternalDownloadWritesSnapshot | null) | null = null;
 const budgetChangeListeners = new Set<(current: ProcessingBudgetLimits) => void>();
+const diskExtractionCountListeners = new Set<(activeExtractions: number) => void>();
+let explicitDiskExtractionCount = 0;
+let backgroundDiskWorkCount = 0;
+let lastNotifiedExtractionCount = 0;
+
+function computeActiveDiskExtractionCount(): number {
+  return explicitDiskExtractionCount
+    + extractionLimiter.snapshot().active
+    + queues.remux.snapshot().active
+    + backgroundDiskWorkCount;
+}
+
+function notifyBudgetListeners(): void {
+  const snapshot: ProcessingBudgetLimits = { ...limits };
+  for (const listener of [...budgetChangeListeners]) {
+    try { listener(snapshot); } catch {}
+  }
+}
+
+function syncDiskExtractionActivity(): void {
+  const activeCount = computeActiveDiskExtractionCount();
+  const nextDownloadWrites = activeCount > 0
+    ? Math.min(baseDownloadWrites, EXTRACTION_ACTIVE_DOWNLOAD_WRITES_CAP)
+    : baseDownloadWrites;
+  const limitChanged = nextDownloadWrites !== limits.downloadWrites;
+  if (limitChanged) {
+    limits.downloadWrites = nextDownloadWrites;
+    queues.downloadWrites.updateLimit(limits.downloadWrites);
+    notifyBudgetListeners();
+  }
+  if (activeCount !== lastNotifiedExtractionCount) {
+    lastNotifiedExtractionCount = activeCount;
+    for (const listener of [...diskExtractionCountListeners]) {
+      try { listener(activeCount); } catch {}
+    }
+  }
+}
+
+extractionLimiter.onChange(() => {
+  syncDiskExtractionActivity();
+});
+
+queues.remux.onChange(() => {
+  syncDiskExtractionActivity();
+});
+
+export function getActiveDiskExtractionCount(): number {
+  return computeActiveDiskExtractionCount();
+}
+
+export function setExplicitDiskExtractionCount(count: number): number {
+  const normalized = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+  explicitDiskExtractionCount = normalized;
+  syncDiskExtractionActivity();
+  return computeActiveDiskExtractionCount();
+}
+
+export function beginBackgroundDiskWork(): () => void {
+  backgroundDiskWorkCount += 1;
+  syncDiskExtractionActivity();
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    backgroundDiskWorkCount = Math.max(0, backgroundDiskWorkCount - 1);
+    syncDiskExtractionActivity();
+  };
+}
+
+export function onDiskExtractionCountChange(listener: (activeExtractions: number) => void): () => void {
+  diskExtractionCountListeners.add(listener);
+  return () => diskExtractionCountListeners.delete(listener);
+}
 
 export function registerExternalDownloadWritesProvider(provider: (() => ExternalDownloadWritesSnapshot | null) | null): void {
   externalDownloadWritesProvider = provider;
@@ -48,15 +124,18 @@ export function setProcessingBudget(patch: Partial<ProcessingBudgetLimits>) {
       throw new Error("Ungültiges I/O-Limit.");
     }
   }
-  for (const stage of ["downloadWrites", "remux"] as const) {
-    if (patch[stage] !== undefined) limits[stage] = patch[stage];
+  if (patch.downloadWrites !== undefined) {
+    baseDownloadWrites = patch.downloadWrites;
+    limits.downloadWrites = computeActiveDiskExtractionCount() > 0
+      ? Math.min(baseDownloadWrites, EXTRACTION_ACTIVE_DOWNLOAD_WRITES_CAP)
+      : baseDownloadWrites;
+  }
+  if (patch.remux !== undefined) {
+    limits.remux = patch.remux;
   }
   queues.downloadWrites.updateLimit(limits.downloadWrites);
   queues.remux.updateLimit(limits.remux);
-  const snapshot: ProcessingBudgetLimits = { ...limits };
-  for (const listener of budgetChangeListeners) {
-    try { listener(snapshot); } catch {}
-  }
+  notifyBudgetListeners();
   return getProcessingBudget();
 }
 

@@ -1,9 +1,25 @@
 const { parentPort } = require('node:worker_threads');
 const childProcess = require('node:child_process');
+const stream = require('node:stream');
+
+const DEFAULT_PIPE_HIGH_WATER_MARK = 1024 * 1024;
+const MIN_PIPE_HIGH_WATER_MARK = 64 * 1024;
+const MAX_PIPE_HIGH_WATER_MARK = 4 * 1024 * 1024;
+const DEFAULT_CORK_BATCH_BYTES = 512 * 1024;
+
+if (typeof stream.setDefaultHighWaterMark === 'function') {
+  stream.setDefaultHighWaterMark(false, DEFAULT_PIPE_HIGH_WATER_MARK);
+}
 
 const children = new Map();
 const post = message => parentPort.postMessage(message);
 const serialize = error => ({ message: String(error && error.message || error), code: error && error.code, errno: error && error.errno, syscall: error && error.syscall, path: error && error.path, killed: error && error.killed, signal: error && error.signal });
+
+function normalizeHighWaterMark(value) {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric <= 0) return DEFAULT_PIPE_HIGH_WATER_MARK;
+  return Math.max(MIN_PIPE_HIGH_WATER_MARK, Math.min(MAX_PIPE_HIGH_WATER_MARK, Math.floor(numeric)));
+}
 
 function spawn({ id, command, args, options, rawStdout = false }) {
   let child;
@@ -27,11 +43,23 @@ function spawn({ id, command, args, options, rawStdout = false }) {
   });
 }
 
-function pipeline({ id, sourceId, targetId, source, target, headBytes, tailBytes, stopSourceWithTarget }) {
-  spawn({ id: sourceId, command: source.command, args: source.args, options: { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }, rawStdout: true });
-  spawn({ id: targetId, command: target.command, args: target.args, options: { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] } });
+function pipeline({ id, sourceId, targetId, source, target, headBytes, tailBytes, stopSourceWithTarget, highWaterMark }) {
+  const hwm = normalizeHighWaterMark(highWaterMark);
+  const previousHwm = typeof stream.getDefaultHighWaterMark === 'function' ? stream.getDefaultHighWaterMark(false) : DEFAULT_PIPE_HIGH_WATER_MARK;
+  if (typeof stream.setDefaultHighWaterMark === 'function' && hwm !== previousHwm) {
+    stream.setDefaultHighWaterMark(false, hwm);
+  }
+  try {
+    spawn({ id: sourceId, command: source.command, args: source.args, options: { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }, rawStdout: true });
+    spawn({ id: targetId, command: target.command, args: target.args, options: { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] } });
+  } finally {
+    if (typeof stream.setDefaultHighWaterMark === 'function' && hwm !== previousHwm) {
+      stream.setDefaultHighWaterMark(false, previousHwm);
+    }
+  }
   const producer = children.get(sourceId);
   const consumer = children.get(targetId);
+  const batchBytes = Math.max(MIN_PIPE_HIGH_WATER_MARK, Math.min(DEFAULT_CORK_BATCH_BYTES, Math.floor(hwm / 2)));
   const head = [];
   const tail = [];
   let headSize = 0;
@@ -40,6 +68,25 @@ function pipeline({ id, sourceId, targetId, source, target, headBytes, tailBytes
   let delivered = 0;
   let accepting = Boolean(consumer?.stdin);
   let reported = false;
+  let corked = false;
+  let corkedBytes = 0;
+  let flushHandle = null;
+
+  const flushCork = () => {
+    if (flushHandle !== null) {
+      clearImmediate(flushHandle);
+      flushHandle = null;
+    }
+    if (!corked) return;
+    corked = false;
+    corkedBytes = 0;
+    try {
+      if (consumer?.stdin && !consumer.stdin.destroyed) {
+        consumer.stdin.uncork();
+      }
+    } catch {}
+  };
+
   const report = () => {
     if (reported) return;
     reported = true;
@@ -54,6 +101,7 @@ function pipeline({ id, sourceId, targetId, source, target, headBytes, tailBytes
   const stopDelivery = () => {
     if (!accepting) return;
     accepting = false;
+    flushCork();
     if (stopSourceWithTarget) producer.kill();
     producer.stdout.resume();
   };
@@ -71,16 +119,36 @@ function pipeline({ id, sourceId, targetId, source, target, headBytes, tailBytes
     }
     if (!accepting) return;
     delivered += chunk.length;
-    if (!consumer.stdin.write(chunk)) producer.stdout.pause();
+    if (!corked) {
+      corked = true;
+      consumer.stdin.cork();
+    }
+    const ok = consumer.stdin.write(chunk);
+    corkedBytes += chunk.length;
+    if (!ok) {
+      producer.stdout.pause();
+      flushCork();
+    } else if (corkedBytes >= batchBytes) {
+      flushCork();
+    } else if (flushHandle === null) {
+      flushHandle = setImmediate(flushCork);
+    }
   });
-  producer.stdout.on('end', () => { if (accepting) consumer.stdin.end(); });
-  producer.stdout.on('error', () => {});
+  producer.stdout.on('end', () => {
+    flushCork();
+    if (accepting) consumer.stdin.end();
+  });
+  producer.stdout.on('error', () => {
+    flushCork();
+  });
   producer.on('close', report);
   if (!consumer?.stdin) {
     producer.kill();
     return;
   }
-  consumer.stdin.on('drain', () => producer.stdout.resume());
+  consumer.stdin.on('drain', () => {
+    if (accepting) producer.stdout.resume();
+  });
   consumer.stdin.on('error', stopDelivery);
   consumer.on('error', stopDelivery);
   consumer.on('exit', stopDelivery);

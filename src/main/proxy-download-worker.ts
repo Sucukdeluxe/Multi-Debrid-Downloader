@@ -5,6 +5,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import type { IncomingMessage } from "node:http";
 import { HttpsProxyAgent } from "https-proxy-agent";
+import { sharedDiskWritePacer } from "./disk-write-pacer";
 import {
   getProcessingBudget,
   setProcessingBudget,
@@ -138,6 +139,15 @@ interface ConfigureMessage {
   downloadWrites?: number;
   speedLimitBps?: number;
   paused?: boolean;
+  activeExtractions?: number;
+  maxWriteBps?: number;
+}
+
+interface SetDiskPacingMessage {
+  type: "set-disk-pacing";
+  activeExtractions: number;
+  maxWriteBps?: number;
+  downloadWrites?: number;
 }
 
 interface SetSpeedLimitMessage {
@@ -159,6 +169,7 @@ type HostToWorkerMessage =
   | SingleStreamMessage
   | SingleControlMessage
   | ConfigureMessage
+  | SetDiskPacingMessage
   | SetSpeedLimitMessage
   | SetPausedMessage
   | { type: "reset-stats" }
@@ -328,6 +339,18 @@ const singleSessions = new Map<number, SingleProxySession>();
 const singleProxyAgents = new Map<string, HttpsProxyAgent<string>>();
 let snapshotTimer: ReturnType<typeof setInterval> | null = null;
 let shuttingDown = false;
+let diskPacingActiveExtractions = 0;
+
+function applyDiskPacing(activeExtractions: number, maxWriteBps?: number): void {
+  const normalizedActive = Number.isFinite(activeExtractions) && activeExtractions > 0
+    ? Math.floor(activeExtractions)
+    : 0;
+  diskPacingActiveExtractions = normalizedActive;
+  const effectiveCap = normalizedActive > 0 && typeof maxWriteBps === "number" && Number.isFinite(maxWriteBps) && maxWriteBps > 0
+    ? Math.floor(maxWriteBps)
+    : 0;
+  sharedDiskWritePacer.setLimitBps(effectiveCap);
+}
 
 function postToHost(message: Record<string, unknown>): void {
   try {
@@ -367,6 +390,10 @@ function buildWorkerSnapshot() {
     activeSegmentedDownloads: segmentedSessions.size,
     activeSingleDownloads: singleSessions.size,
     downloadWrites: getProcessingBudget().downloadWrites,
+    diskPacing: {
+      activeExtractions: diskPacingActiveExtractions,
+      maxWriteBps: sharedDiskWritePacer.getLimitBps()
+    },
     writeBufferPool: getProxyWriteBufferPoolStats(),
     tlsSessionCache: getProxyTlsSessionCacheStats(),
     connectionPool: getProxyConnectionPoolStats(),
@@ -888,10 +915,26 @@ function startSingleConnect(msg: SingleConnectMessage): void {
   requestUrl(msg.url, msg.headers || {}, MAX_REDIRECTS);
 }
 
-async function writeBufferExact(handle: fs.promises.FileHandle, buffer: Buffer, position: number): Promise<void> {
+async function writeBufferExact(
+  handle: fs.promises.FileHandle,
+  buffer: Buffer,
+  position: number,
+  signal?: AbortSignal
+): Promise<void> {
   let offset = 0;
   while (offset < buffer.length) {
-    const { bytesWritten } = await handle.write(buffer, offset, buffer.length - offset, position + offset);
+    if (signal?.aborted) {
+      throw new Error("aborted:proxy_download");
+    }
+    const remaining = buffer.length - offset;
+    const paceLimit = sharedDiskWritePacer.getLimitBps();
+    const sliceLength = paceLimit > 0
+      ? Math.min(remaining, sharedDiskWritePacer.getChunkSizeBytes(remaining))
+      : remaining;
+    if (paceLimit > 0) {
+      await sharedDiskWritePacer.consume(sliceLength, signal);
+    }
+    const { bytesWritten } = await handle.write(buffer, offset, sliceLength, position + offset);
     if (bytesWritten <= 0) {
       throw new Error("proxy_disk_write_zero");
     }
@@ -1238,7 +1281,7 @@ async function startSingleStream(msg: SingleStreamMessage): Promise<void> {
       try {
         await withProcessingBudget("downloadWrites", writeAbortController.signal, async () => {
           if (!fileHandle || session.closed || session.failing || session.cancelling) return;
-          await writeBufferExact(fileHandle, slice, position);
+          await writeBufferExact(fileHandle, slice, position, writeAbortController.signal);
         });
         flushedWritten += toWrite;
         session.flushedWritten = flushedWritten;
@@ -1362,13 +1405,16 @@ async function startSingleStream(msg: SingleStreamMessage): Promise<void> {
     lastDataAt = now;
     const len = buf.length;
     let srcOffset = 0;
+    const effectiveFlushThreshold = sharedDiskWritePacer.getLimitBps() > 0
+      ? Math.min(flushThreshold, sharedDiskWritePacer.getChunkSizeBytes(writeBufferSize))
+      : flushThreshold;
     while (srcOffset < len) {
       const space = writeBufferSize - bufPos;
       const toCopy = Math.min(space, len - srcOffset);
       buf.copy(activeBuf, bufPos, srcOffset, srcOffset + toCopy);
       bufPos += toCopy;
       srcOffset += toCopy;
-      if (bufPos >= flushThreshold) {
+      if (bufPos >= effectiveFlushThreshold) {
         enqueueFlush(false);
       }
     }
@@ -1595,6 +1641,17 @@ function handleHostMessage(raw: unknown): void {
       globalPauseGate.setPaused(msg.paused);
       refreshSingleSessionsState();
     }
+    if (typeof msg.activeExtractions === "number") {
+      applyDiskPacing(msg.activeExtractions, msg.maxWriteBps);
+    }
+    emitSnapshot();
+    return;
+  }
+  if (msg.type === "set-disk-pacing") {
+    if (typeof msg.downloadWrites === "number" && Number.isInteger(msg.downloadWrites)) {
+      try { setProcessingBudget({ downloadWrites: msg.downloadWrites }); } catch {}
+    }
+    applyDiskPacing(msg.activeExtractions, msg.maxWriteBps);
     emitSnapshot();
     return;
   }

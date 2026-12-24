@@ -12,7 +12,7 @@ export type HostedExecOptions = { windowsHide?: boolean; timeout?: number; maxBu
 export type HostedExecCallback = (error: (Error & { code?: string | number | null; killed?: boolean; signal?: string | null }) | null, stdout: string, stderr: string) => void;
 
 export type HostedPipelineCommand = { command: string; args: string[]; ioPriority?: WinIoPriority; pagePriority?: number };
-export type HostedPipelineOptions = { headBytes?: number; tailBytes?: number; stopSourceWithTarget?: boolean };
+export type HostedPipelineOptions = { headBytes?: number; tailBytes?: number; stopSourceWithTarget?: boolean; highWaterMark?: number };
 export type HostedPipelineTransfer = { bytes: number; delivered: number; head: Buffer; tail: Buffer };
 export type HostedPipeline = { source: HostedChildProcess; target: HostedChildProcess; transfer: Promise<HostedPipelineTransfer> };
 
@@ -238,7 +238,8 @@ export function spawnHostedPipeline(source: HostedPipelineCommand, target: Hoste
     target: { command: target.command, args: target.args },
     headBytes: options.headBytes ?? 0,
     tailBytes: options.tailBytes ?? 0,
-    stopSourceWithTarget: options.stopSourceWithTarget === true
+    stopSourceWithTarget: options.stopSourceWithTarget === true,
+    highWaterMark: options.highWaterMark
   });
   return { source: sourceChild, target: targetChild, transfer };
 }

@@ -5,6 +5,7 @@ import { SAMPLE_VIDEO_EXTENSIONS } from "./constants";
 import { toWindowsLongPathIfNeeded } from "./fs-retry";
 import { planMatroskaStream, restoreTrailingMatroskaTags } from "./matroska-metadata";
 import { execFileHosted, spawnHostedPipeline, type HostedChildProcess, type HostedPipelineCommand, type HostedPipelineOptions, type HostedPipelineTransfer } from "./process-host";
+import { beginBackgroundDiskWork } from "./processing-budget";
 import {
   buildFfmpegRemuxArgs,
   hasDualLangMarker,
@@ -19,6 +20,7 @@ import {
 } from "./video-processor";
 
 const PROBE_HEAD_BYTES = 8 * 1024 * 1024;
+const STREAM_PIPELINE_HIGH_WATER_MARK = 1024 * 1024;
 const PROBE_TIMEOUT_MS = 60_000;
 const LIST_TIMEOUT_MS = 60_000;
 const LIST_MAX_BYTES = 16 * 1024 * 1024;
@@ -271,7 +273,7 @@ async function selectStream(request: StreamedExtractionRequest, ffprobe: string)
     const probe = await runPipeline(request, printArguments(request, password, video.name), {
       command: ffprobe,
       args: ["-v", "error", "-select_streams", "a", "-show_entries", "stream=index:stream_tags=language,title:format=duration", "-of", "json", "-i", "pipe:0"]
-    }, { headBytes: PROBE_HEAD_BYTES, stopSourceWithTarget: true }, PROBE_TIMEOUT_MS);
+    }, { headBytes: PROBE_HEAD_BYTES, stopSourceWithTarget: true, highWaterMark: STREAM_PIPELINE_HIGH_WATER_MARK }, PROBE_TIMEOUT_MS);
     if (probe.timedOut) return keepPreviousWay("Tonspuren nicht rechtzeitig lesbar");
     const streams = probe.targetCode === 0 ? parseFfprobeAudioStreams(probe.targetOutput) : [];
     if (streams.length === 0) {
@@ -304,6 +306,7 @@ export async function extractVideoWithSingleAudioTrack(request: StreamedExtracti
   const archiveName = path.basename(request.archivePath);
   const startedAt = Date.now();
   const finishAttempt = request.beginAttempt(password);
+  const releaseDiskWork = beginBackgroundDiskWork();
   let outcome: StreamedExtractionOutcome = "error";
   const failed = (reason: string): null => {
     request.onLog("WARN", `Tonspur-Bereinigung beim Entpacken fehlgeschlagen, Archiv wird normal entpackt: archive=${archiveName}, Grund=${reason}`);
@@ -322,7 +325,7 @@ export async function extractVideoWithSingleAudioTrack(request: StreamedExtracti
     const run = await runPipeline(request, printArguments(request, password, video.name), {
       command: tooling.ffmpeg,
       args: ["-v", "error", ...buildFfmpegRemuxArgs({ input: "pipe:0", output: temporaryPath, audioRelIndex: selection.audioRelIndex, reproducible: true })]
-    }, { tailBytes: selection.tailBytes }, request.timeoutMs, request.onExtractorOutput);
+    }, { tailBytes: selection.tailBytes, highWaterMark: STREAM_PIPELINE_HIGH_WATER_MARK }, request.timeoutMs, request.onExtractorOutput);
     if (run.timedOut) {
       outcome = "timeout";
       return failed("Zeitüberschreitung");
@@ -370,6 +373,7 @@ export async function extractVideoWithSingleAudioTrack(request: StreamedExtracti
     }
     return failed(String((error as Error)?.message || error));
   } finally {
+    releaseDiskWork();
     finishAttempt(outcome);
   }
 }
