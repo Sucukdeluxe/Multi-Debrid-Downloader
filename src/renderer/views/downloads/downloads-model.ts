@@ -1,6 +1,10 @@
+import { isActiveExtractPhase, isExtractedPhase, isExtractErrorPhase, isPendingExtractPhase, type ItemStatusPhase } from "../../../shared/status-model";
+import { formatItemStatus, resolveItemStatus } from "../../../shared/status-format";
 import type { AppLanguage, DownloadItem, DownloadStatus, PackageEntry } from "../../../shared/types";
 import { extractHoster, humanSize } from "../../download-format";
+import { EMPTY_VALUE } from "../../empty-value";
 import { DOWNLOAD_FILE_ROW_HEIGHT, DOWNLOAD_PACKAGE_ROW_HEIGHT, type DownloadVirtualRowInput } from "./download-virtualizer";
+import { isPackageProcessing } from "./package-status";
 
 export type DownloadDisplayMode = "packages" | "files";
 export type DownloadSidebarFilter = "all" | "active" | "queued" | "paused" | "completed" | "failed";
@@ -83,8 +87,6 @@ export interface DownloadsViewModelCore {
 
 const activeStatuses = new Set<DownloadStatus>(["downloading", "validating", "extracting", "integrity_check"]);
 const queuedStatuses = new Set<DownloadStatus>(["queued", "reconnect_wait"]);
-const EXTRACTED_STATUS_RE = /^\s*entpackt/i;
-const DOWNLOAD_ITEM_ERROR_RE = /^(?:Entpack(?:-|\s*)Fehler\b|Entpacken\b.*(?:\bFehler\b|\bError\b|fehlgeschlagen)|Extraction\b.*(?:\bError\b|failed))/i;
 const providerLabelCollator = new Intl.Collator("de");
 const EMPTY_STRING_ARRAY: string[] = [];
 const EMPTY_PACKAGE_ROWS: DownloadPackageRow[] = [];
@@ -95,8 +97,9 @@ interface CachedPreparedPackage {
   entry: PackageEntry;
   hideExtractedItems: boolean;
   allItems: DownloadItem[];
-  visibleSourceItems: DownloadItem[];
+  sourceItems: DownloadItem[];
   postProcessing: boolean;
+  hidesItemRows: boolean;
   hasEligible: boolean;
   countsAll: number;
   countsActive: number;
@@ -112,6 +115,7 @@ interface CachedPreparedPackage {
   remainingBytes: number;
   remainingUnknownItems: number;
   lastFilterKey: string | null;
+  lastFilterMatched: boolean;
   lastFilteredItems: DownloadItem[];
   lastRowCollapsed: boolean;
   lastPackageRow: DownloadPackageRow | null;
@@ -287,7 +291,7 @@ export function formatDownloadEta(
   running: boolean,
   paused: boolean
 ): string {
-  if (!running || paused || speedBps <= 0 || remaining.unknownItems > 0 || remaining.bytes <= 0) return "--";
+  if (!running || paused || speedBps <= 0 || remaining.unknownItems > 0 || remaining.bytes <= 0) return EMPTY_VALUE;
   const totalSeconds = Math.ceil(remaining.bytes / speedBps);
   const seconds = totalSeconds % 60;
   const totalMinutes = Math.floor(totalSeconds / 60);
@@ -308,6 +312,7 @@ export function getDownloadSpeedBps(packageSpeeds: Record<string, number>): numb
 
 interface CachedItemFacts {
   extracted: boolean;
+  extractionOpen: boolean;
   isError: boolean;
   hoster: string;
 }
@@ -317,30 +322,27 @@ const itemFactsCache = new WeakMap<DownloadItem, CachedItemFacts>();
 function getItemFacts(item: DownloadItem): CachedItemFacts {
   const cached = itemFactsCache.get(item);
   if (cached !== undefined) return cached;
-  const fullStatus = item.fullStatus;
-  const extracted = fullStatus.length >= 8 && EXTRACTED_STATUS_RE.test(fullStatus);
-  let isError = item.status === "failed";
-  if (!isError && fullStatus.length >= 10) {
-    const trimmed = fullStatus.trim();
-    if (trimmed.length >= 10) {
-      const c0 = trimmed.charCodeAt(0);
-      if (c0 === 69 || c0 === 101) {
-        isError = DOWNLOAD_ITEM_ERROR_RE.test(trimmed);
-      }
-    }
-  }
-  const hoster = extractHoster(item.url);
-  const facts: CachedItemFacts = { extracted, isError, hoster };
+  const { phase } = resolveItemStatus(item);
+  const facts: CachedItemFacts = {
+    extracted: isExtractedPhase(phase),
+    extractionOpen: isExtractionOpen(phase),
+    isError: item.status === "failed" || isExtractErrorPhase(phase),
+    hoster: extractHoster(item.url)
+  };
   itemFactsCache.set(item, facts);
   return facts;
 }
 
-function isExtracted(item: DownloadItem): boolean {
-  return getItemFacts(item).extracted;
+function isExtractionOpen(phase: ItemStatusPhase): boolean {
+  return isActiveExtractPhase(phase) || (isPendingExtractPhase(phase) && phase !== "extract_part_missing");
 }
 
 function matchesQuery(value: string | undefined, query: string): boolean {
   return Boolean(value && value.toLowerCase().includes(query));
+}
+
+function matchesShownStatus(item: DownloadItem, query: string): boolean {
+  return matchesQuery(formatItemStatus(item, "de").label, query) || matchesQuery(formatItemStatus(item, "en").label, query);
 }
 
 export function isDownloadItemError(item: DownloadItem): boolean {
@@ -364,12 +366,14 @@ export function getPackageErrorItemIds(
   return [...errorItemIds];
 }
 
-function classifyDownloadItem(item: DownloadItem, pkg: PackageEntry, postProcessing = false, extracted?: boolean): DownloadSidebarFilter {
-  if (isDownloadItemError(item)) return "failed";
+function classifyDownloadItem(item: DownloadItem, pkg: PackageEntry, postProcessing: boolean): DownloadSidebarFilter {
+  const facts = getItemFacts(item);
+  if (facts.isError) return "failed";
   if (item.status === "cancelled") return "all";
-  if (extracted ?? isExtracted(item)) return postProcessing ? "active" : "completed";
-  if ((pkg.status === "extracting" || pkg.status === "integrity_check") && item.status === "completed") return "active";
-  if (item.status === "completed") return "completed";
+  if (facts.extracted) return postProcessing ? "active" : "completed";
+  if (item.status === "completed") {
+    return facts.extractionOpen || isPackageProcessing(pkg) ? "active" : "completed";
+  }
   if (pkg.status === "failed") return "failed";
   if (pkg.status === "paused") return "paused";
   return classifyDownloadStatus(item.status);
@@ -377,7 +381,7 @@ function classifyDownloadItem(item: DownloadItem, pkg: PackageEntry, postProcess
 
 function paginationLabel(visible: number, total: number): string {
   if (visible === 0 || total === 0) return "0 von 0";
-  return `1–${visible} von ${total}`;
+  return `1-${visible.toLocaleString("de-DE")} von ${total.toLocaleString("de-DE")}`;
 }
 
 export function buildDownloadLogicalRows(model: Pick<DownloadsViewModelCore, "displayMode" | "packageRows" | "fileRows">): DownloadLogicalRow[] {
@@ -439,25 +443,20 @@ function preparePackageEntry(
   }
 
   const allItems: DownloadItem[] = [];
-  const itemFacts: CachedItemFacts[] = [];
   let allItemsExtracted = true;
-  const hasPostProcessLabel = Boolean(entry.postProcessLabel?.trim());
+  const processing = Boolean(entry.postProcessLabel?.trim()) || isPackageProcessing(entry);
   const itemIds = entry.itemIds;
   for (let i = 0; i < itemIds.length; i += 1) {
     const item = items[itemIds[i]];
     if (!item) continue;
     allItems.push(item);
-    const facts = getItemFacts(item);
-    itemFacts.push(facts);
-    if (allItemsExtracted && !facts.extracted) {
-      allItemsExtracted = false;
-    }
+    if (allItemsExtracted && !getItemFacts(item).extracted) allItemsExtracted = false;
   }
 
   const itemLen = allItems.length;
-  const postProcessing = itemLen > 0 && hasPostProcessLabel && allItemsExtracted;
+  const postProcessing = itemLen > 0 && processing && allItemsExtracted;
   const hideExtracted = hideExtractedItems && !postProcessing;
-  const visibleSourceItems: DownloadItem[] = hideExtracted ? [] : allItems;
+  const sourceItems = hideExtracted ? allItems.filter((item) => !getItemFacts(item).extracted) : allItems;
   let countsAll = 0;
   let countsActive = 0;
   let countsQueued = 0;
@@ -472,13 +471,9 @@ function preparePackageEntry(
   const localProviders = new Map<string, string>();
   const localHosters = new Set<string>();
 
-  for (let i = 0; i < itemLen; i += 1) {
-    const item = allItems[i];
-    const facts = itemFacts[i];
-    if (hideExtracted && facts.extracted) continue;
-    if (hideExtracted) visibleSourceItems.push(item);
+  for (const item of sourceItems) {
     countsAll += 1;
-    const category = classifyDownloadItem(item, entry, postProcessing, facts.extracted);
+    const category = classifyDownloadItem(item, entry, postProcessing);
     if (category === "active") countsActive += 1;
     else if (category === "queued") countsQueued += 1;
     else if (category === "paused") countsPaused += 1;
@@ -488,7 +483,8 @@ function preparePackageEntry(
       const label = item.providerLabel?.trim() || item.provider;
       localProviders.set(item.provider, label);
     }
-    if (facts.hoster) localHosters.add(facts.hoster);
+    const { hoster } = getItemFacts(item);
+    if (hoster) localHosters.add(hoster);
     const knownTotal = Boolean(item.totalBytes && item.totalBytes > 0);
     if (knownTotal) {
       totalBytes += item.totalBytes as number;
@@ -510,8 +506,9 @@ function preparePackageEntry(
     entry,
     hideExtractedItems,
     allItems,
-    visibleSourceItems,
+    sourceItems,
     postProcessing,
+    hidesItemRows: postProcessing && hideExtractedItems,
     hasEligible: countsAll > 0,
     countsAll,
     countsActive,
@@ -527,6 +524,7 @@ function preparePackageEntry(
     remainingBytes,
     remainingUnknownItems,
     lastFilterKey: null,
+    lastFilterMatched: false,
     lastFilteredItems: EMPTY_FILE_ROWS,
     lastRowCollapsed: false,
     lastPackageRow: null,
@@ -581,9 +579,8 @@ export function buildDownloadsViewModel(input: DownloadsModelInput): DownloadsVi
     remainingBytes += prepared.remainingBytes;
     remainingUnknownItems += prepared.remainingUnknownItems;
 
-    const visibleSource = prepared.visibleSourceItems;
-    for (let iIdx = 0; iIdx < visibleSource.length; iIdx += 1) {
-      eligibleItems.push(visibleSource[iIdx]);
+    if (!prepared.hidesItemRows) {
+      for (const item of prepared.sourceItems) eligibleItems.push(item);
     }
     const pkgProviders = prepared.providers;
     for (let iIdx = 0; iIdx < pkgProviders.length; iIdx += 1) {
@@ -614,21 +611,21 @@ export function buildDownloadsViewModel(input: DownloadsModelInput): DownloadsVi
 
   for (let pIdx = 0; pIdx < preparedPackages.length; pIdx += 1) {
     const prepared = preparedPackages[pIdx];
-    const { entry, allItems, visibleSourceItems, postProcessing } = prepared;
+    const { entry, allItems, sourceItems, postProcessing, hidesItemRows } = prepared;
     let visibleItems: DownloadItem[];
     if (prepared.lastFilterKey === filterKey) {
       visibleItems = prepared.lastFilteredItems;
     } else if (isAllFilter && isAllProvider && !hasQuery) {
-      visibleItems = visibleSourceItems;
+      visibleItems = hidesItemRows ? EMPTY_FILE_ROWS : sourceItems;
       prepared.lastFilterKey = filterKey;
+      prepared.lastFilterMatched = sourceItems.length > 0;
       prepared.lastFilteredItems = visibleItems;
       prepared.lastPackageRow = null;
       prepared.lastLogicalPackageRow = null;
     } else {
       const packageMatchesQuery = !hasQuery || matchesQuery(entry.name, query) || matchesQuery(entry.status, query);
-      visibleItems = [];
-      for (let iIdx = 0; iIdx < visibleSourceItems.length; iIdx += 1) {
-        const item = visibleSourceItems[iIdx];
+      const matchingItems: DownloadItem[] = [];
+      for (const item of sourceItems) {
         if (!isAllFilter && classifyDownloadItem(item, entry, postProcessing) !== filter) continue;
         if (!isAllProvider && item.provider !== providerFilter) continue;
         if (hasQuery && !packageMatchesQuery) {
@@ -637,17 +634,20 @@ export function buildDownloadsViewModel(input: DownloadsModelInput): DownloadsVi
             || matchesQuery(item.providerLabel, query)
             || matchesQuery(item.providerAccountLabel, query)
             || matchesQuery(item.fullStatus, query)
-            || matchesQuery(item.lastError, query);
+            || matchesQuery(item.lastError, query)
+            || matchesShownStatus(item, query);
           if (!itemMatches) continue;
         }
-        visibleItems.push(item);
+        matchingItems.push(item);
       }
+      visibleItems = hidesItemRows ? EMPTY_FILE_ROWS : matchingItems;
       prepared.lastFilterKey = filterKey;
+      prepared.lastFilterMatched = matchingItems.length > 0;
       prepared.lastFilteredItems = visibleItems;
       prepared.lastPackageRow = null;
       prepared.lastLogicalPackageRow = null;
     }
-    if (visibleItems.length === 0) continue;
+    if (!prepared.lastFilterMatched || (isFilesMode && visibleItems.length === 0)) continue;
 
     const isCollapsed = collapsed.has(entry.id);
     let packageRow = prepared.lastPackageRow;
@@ -724,7 +724,7 @@ export function buildDownloadsViewModel(input: DownloadsModelInput): DownloadsVi
   const totalMainRowCount = isFilesMode ? fileRows.length : totalPackageRows;
 
   const sourceEmpty = totalAllItems === 0;
-  const presentationEmpty = eligibleItems.length === 0;
+  const presentationEmpty = eligibleItems.length === 0 && (isFilesMode || eligiblePackageCount === 0);
 
   let stableCounts = counts;
   if (

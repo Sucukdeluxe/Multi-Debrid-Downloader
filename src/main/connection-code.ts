@@ -22,10 +22,10 @@ export interface ConnectionCodeInput {
 
 export function encodeConnectionCode(input: ConnectionCodeInput): string {
   const host = String(input.host || "").trim();
-  if (!host) throw new Error("Host fehlt fuer Verbindungscode");
+  if (!host) throw new Error("Host fehlt für Verbindungscode");
   const port = Number(input.port);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Port ungueltig fuer Verbindungscode");
-  if (!input.token) throw new Error("Token fehlt fuer Verbindungscode");
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Port ungültig für Verbindungscode");
+  if (!input.token) throw new Error("Token fehlt für Verbindungscode");
   const payload: Record<string, unknown> = { v: 1, h: host, p: port, t: input.token };
   if (input.name) payload.n = String(input.name);
   if (input.fingerprint) payload.fp = String(input.fingerprint);

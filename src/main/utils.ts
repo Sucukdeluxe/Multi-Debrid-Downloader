@@ -75,7 +75,7 @@ function describeError(message: unknown): string {
   const { causes, network } = errorCauseChain(message);
   const proxyRelated = /fetch failed/i.test(message.message) || own.text.startsWith("Proxy");
   const proxy = proxyRelated && (network || own.network) ? networkErrorContext?.() ?? null : null;
-  if (proxy) return `Verbindung über Proxy fehlgeschlagen: ${proxy} – ${(causes.length ? causes : [own.text]).join("; ")}`;
+  if (proxy) return `Verbindung über Proxy fehlgeschlagen: ${proxy} - ${(causes.length ? causes : [own.text]).join("; ")}`;
   return causes.length ? `${String(message)} (${causes.join("; ")})` : String(message);
 }
 

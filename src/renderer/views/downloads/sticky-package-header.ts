@@ -99,6 +99,15 @@ export function buildStickyPackageSpans(
   return spans;
 }
 
+export function getStickyPackageSpansInRange(
+  spans: readonly StickyPackageSpan[],
+  startTop: number,
+  endBottom: number,
+  alwaysIncludedId: string | null = null
+): StickyPackageSpan[] {
+  return spans.filter((span) => (span.groupBottom > startTop && span.packageTop < endBottom) || span.packageId === alwaysIncludedId);
+}
+
 export function resolveStickyPackageHeader(
   spans: readonly StickyPackageSpan[],
   scrollTop: number

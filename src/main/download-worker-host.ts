@@ -1,6 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
+import { diskWriteBudget, type DiskWriterStats } from "./disk-write-budget";
 
 export interface WorkerDownloadHeaders {
   get(name: string): string | null;
@@ -12,6 +13,7 @@ export interface WorkerStreamProgress {
   deltaBytes: number;
   speedBps: number;
   diskBusy: boolean;
+  diskPaced?: boolean;
   waitingForData: boolean;
   idleForMs: number;
 }
@@ -69,8 +71,10 @@ interface WorkerMessage {
   finalDeltaBytes?: number;
   speedBps?: number;
   diskBusy?: boolean;
+  diskPaced?: boolean;
   waitingForData?: boolean;
   idleForMs?: number;
+  stats?: DiskWriterStats;
 }
 
 interface PendingSession {
@@ -87,6 +91,7 @@ interface PendingSession {
 }
 
 interface WorkerSlot {
+  id: string;
   worker: Worker;
   activeCount: number;
 }
@@ -95,6 +100,12 @@ const MAX_POOL_SIZE = Math.max(2, Math.min(4, Math.floor(os.cpus().length / 2) |
 const pool: WorkerSlot[] = [];
 const pending = new Map<number, PendingSession>();
 let nextSessionId = 0;
+let nextSlotId = 0;
+
+function setSlotActiveCount(slot: WorkerSlot, activeCount: number): void {
+  slot.activeCount = Math.max(0, activeCount);
+  diskWriteBudget.setWriterActive(slot.id, slot.activeCount > 0);
+}
 
 function workerScriptPath(): string {
   const runtime = process as NodeJS.Process & { resourcesPath?: string; defaultApp?: boolean };
@@ -105,7 +116,11 @@ function workerScriptPath(): string {
   return path.resolve(__dirname, source ? "../.." : "../../..", "resources", "download-stream-worker.cjs");
 }
 
-function handleWorkerMessage(msg: WorkerMessage): void {
+function handleWorkerMessage(slot: WorkerSlot, msg: WorkerMessage): void {
+  if (msg.type === "pacing-stats") {
+    if (msg.stats) diskWriteBudget.report(slot.id, msg.stats);
+    return;
+  }
   const session = pending.get(msg.id);
   if (!session) return;
 
@@ -142,6 +157,7 @@ function handleWorkerMessage(msg: WorkerMessage): void {
       deltaBytes: Number(msg.deltaBytes || 0),
       speedBps: Number(msg.speedBps || 0),
       diskBusy: Boolean(msg.diskBusy),
+      diskPaced: Boolean(msg.diskPaced),
       waitingForData: Boolean(msg.waitingForData),
       idleForMs: Number(msg.idleForMs || 0)
     });
@@ -226,7 +242,7 @@ function finishSession(id: number): void {
   }
   if (!session.closed) {
     session.closed = true;
-    session.workerSlot.activeCount = Math.max(0, session.workerSlot.activeCount - 1);
+    setSlotActiveCount(session.workerSlot, session.workerSlot.activeCount - 1);
   }
 }
 
@@ -240,13 +256,15 @@ function failWorkerSlot(slot: WorkerSlot, reason: string): void {
     session.rejectConnect?.(err);
     session.rejectStream?.(err);
   }
+  diskWriteBudget.unregisterWriter(slot.id);
 }
 
 function acquireWorkerSlot(): WorkerSlot {
   if (pool.length < MAX_POOL_SIZE) {
     const worker = new Worker(workerScriptPath());
-    const slot: WorkerSlot = { worker, activeCount: 0 };
-    worker.on("message", handleWorkerMessage);
+    nextSlotId += 1;
+    const slot: WorkerSlot = { id: `direct-${nextSlotId}`, worker, activeCount: 0 };
+    worker.on("message", (msg: WorkerMessage) => handleWorkerMessage(slot, msg));
     worker.on("error", (err) => failWorkerSlot(slot, err.message || "Download-Worker-Fehler"));
     worker.on("exit", (code) => {
       if (pool.includes(slot)) {
@@ -255,7 +273,10 @@ function acquireWorkerSlot(): WorkerSlot {
     });
     worker.unref();
     pool.push(slot);
-    slot.activeCount += 1;
+    diskWriteBudget.registerWriter(slot.id, (maxWriteBps) => {
+      try { worker.postMessage({ type: "disk-pacing", maxWriteBps }); } catch {}
+    });
+    setSlotActiveCount(slot, 1);
     return slot;
   }
 
@@ -265,7 +286,7 @@ function acquireWorkerSlot(): WorkerSlot {
       best = pool[i];
     }
   }
-  best.activeCount += 1;
+  setSlotActiveCount(best, best.activeCount + 1);
   return best;
 }
 

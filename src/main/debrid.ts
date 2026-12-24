@@ -291,7 +291,7 @@ function getDebridLinkKeyHostCooldownState(
   return {
     until,
     remainingMs: until - now,
-    message: detail?.message || "Debrid-Link Key fuer Host im Cooldown",
+    message: detail?.message || "Debrid-Link Key für Host im Cooldown",
     category: detail?.category || "quota"
   };
 }
@@ -388,7 +388,7 @@ export function primeMegaDebridRuntimeCooldownForTests(accountId: string, cooldo
   setMegaDebridAccountCooldownState(accountId, cooldownMs, message, "temporary");
 }
 
-export function primeMegaDebridUntilRestartForTests(accountId: string, message = "Tageslimit (Test) — bis zum Tagesreset gesperrt"): void {
+export function primeMegaDebridUntilRestartForTests(accountId: string, message = "Tageslimit (Test) - bis zum Tagesreset gesperrt"): void {
   setMegaDebridAccountCooldownState(accountId, 0, message, "quota", true);
 }
 
@@ -1593,7 +1593,7 @@ function toDebridLinkKeyStateLabel(state: DebridLinkHostLimitInfo["state"]): str
     return "Cooldown";
   }
   if (state === "invalid") {
-    return "Ungueltig";
+    return "Ungültig";
   }
   if (state === "quota") {
     return "Quota";
@@ -1967,7 +1967,7 @@ async function fetchDebridLinkHostLimitForKeyDetailed(
         const description = error.message || code;
 
         if (DEBRID_LINK_INVALID_TOKEN_ERRORS.has(code)) {
-          const detail = `API-Key ungueltig oder deaktiviert (${code}: ${description})`;
+          const detail = `API-Key ungültig oder deaktiviert (${code}: ${description})`;
           setDebridLinkKeyCooldownState(apiKey.id, DEBRID_LINK_INVALID_KEY_COOLDOWN_MS, detail, "invalid");
           const nextCooldown = getDebridLinkKeyCooldownState(apiKey.id, checkedAt);
           return buildInfo({
@@ -2022,7 +2022,7 @@ async function fetchDebridLinkHostLimitForKeyDetailed(
         });
       }
 
-      const detail = compactErrorText(error).replace(/^Error:\s*/i, "") || `Debrid-Link Limits fuer ${apiKey.label} fehlgeschlagen`;
+      const detail = compactErrorText(error).replace(/^Error:\s*/i, "") || `Debrid-Link Limits für ${apiKey.label} fehlgeschlagen`;
       setDebridLinkKeyRuntimeStatus(apiKey.id, "error", detail);
       return buildInfo({
         state: "error",
@@ -2037,9 +2037,9 @@ async function fetchDebridLinkHostLimitForKeyDetailed(
   return buildInfo({
     state: "unknown",
     stateLabel: toDebridLinkKeyStateLabel("unknown"),
-    stateDetail: `Keine Limits fuer ${apiKey.label} gefunden`,
+    stateDetail: `Keine Limits für ${apiKey.label} gefunden`,
     lastCheckedAt: Date.now(),
-    note: `Keine Limits fuer ${apiKey.label} gefunden`
+    note: `Keine Limits für ${apiKey.label} gefunden`
   });
 }
 
@@ -2828,7 +2828,7 @@ class MegaDebridClient {
     }
 
     if (getAvailableMegaDebridAccounts(settings, mode).length === 0) {
-      throw new Error("Mega-Debrid: Kein aktiver Account verfuegbar (deaktiviert oder am Tageslimit)");
+      throw new Error("Mega-Debrid: Kein aktiver Account verfügbar (deaktiviert oder am Tageslimit)");
     }
 
     const failures: string[] = [];
@@ -2889,12 +2889,12 @@ class MegaDebridClient {
       const rotationLabel = `${account.label}/${totalAccounts} (${account.maskedLogin})`;
 
       if (isMegaDebridAccountDisabled(settings, account.id, mode)) {
-        logger.info(`Mega-Debrid${accountLabel}: uebersprungen (manuell deaktiviert), pruefe naechsten Account`);
+        logger.info(`Mega-Debrid${accountLabel}: übersprungen (manuell deaktiviert), prüfe nächsten Account`);
         logAccountRotation("INFO", providerName, rotationLabel, "SKIP_DISABLED", { reason: "manually disabled" });
         continue;
       }
       if (isMegaDebridAccountDailyLimitReached(settings, account.id)) {
-        logger.info(`Mega-Debrid${accountLabel}: uebersprungen (lokales Tageslimit erreicht), pruefe naechsten Account`);
+        logger.info(`Mega-Debrid${accountLabel}: übersprungen (lokales Tageslimit erreicht), prüfe nächsten Account`);
         logAccountRotation("INFO", providerName, rotationLabel, "SKIP_DAILY_LIMIT", { reason: "local daily limit reached" });
         continue;
       }
@@ -2905,9 +2905,9 @@ class MegaDebridClient {
           ? "Neustart"
           : new Date(accountCooldownState.until).toLocaleTimeString();
         const reasonText = accountCooldownState.untilRestart
-          ? "Tageslimit erreicht — bis zum Tagesreset gesperrt"
+          ? "Tageslimit erreicht - bis zum Tagesreset gesperrt"
           : `Cooldown bis ${untilStr}`;
-        logger.info(`Mega-Debrid${accountLabel}: uebersprungen (${reasonText}), pruefe naechsten Account`);
+        logger.info(`Mega-Debrid${accountLabel}: übersprungen (${reasonText}), prüfe nächsten Account`);
         logAccountRotation("INFO", providerName, rotationLabel, "SKIP_COOLDOWN", {
           reason: accountCooldownState.message,
           category: accountCooldownState.category,
@@ -2922,7 +2922,7 @@ class MegaDebridClient {
         continue;
       }
 
-      logger.info(`Mega-Debrid${accountLabel}: TESTE Account fuer Link-Generierung...`);
+      logger.info(`Mega-Debrid${accountLabel}: TESTE Account für Link-Generierung...`);
       logAccountRotation("INFO", providerName, rotationLabel, "TEST", {
         link: linkShort
       });
@@ -3004,7 +3004,7 @@ class MegaDebridClient {
             elapsedMs,
             reason: abortText,
             cooldownSec: rotateToAnotherAccount ? Math.ceil(MEGA_DEBRID_ACCOUNT_COOLDOWN_MS / 1000) : 0,
-            next: rotateToAnotherAccount ? "naechster Account beim Retry" : "Einzel-Retry (Account bleibt fuer andere Items frei)"
+            next: rotateToAnotherAccount ? "nächster Account beim Retry" : "Einzel-Retry (Account bleibt für andere Items frei)"
           });
           if (ranLongEnough && !rotateToAnotherAccount) {
             throw new Error(`mega_debrid_slow_link:${MEGA_DEBRID_SLOW_LINK_RETRY_MS}:Mega-Debrid${accountLabel}: ${abortText}`);
@@ -3029,7 +3029,7 @@ class MegaDebridClient {
           const streak = recordMegaDebridEmptyResponseStreak(cooldownKey);
           if (streak >= MEGA_DEBRID_EMPTY_STREAK_UNTIL_RESTART) {
             parkUntilRestart = true;
-            parkMessage = `Tageslimit erreicht (${streak}x leere Antwort in Folge) — bis zum Tagesreset gesperrt`;
+            parkMessage = `Tageslimit erreicht (${streak}x leere Antwort in Folge) - bis zum Tagesreset gesperrt`;
           }
         } else {
           clearMegaDebridEmptyResponseStreak(cooldownKey);
@@ -3064,7 +3064,7 @@ class MegaDebridClient {
             break;
           }
         }
-        logger.warn(`Mega-Debrid${accountLabel}: ${parkUntilRestart ? parkMessage : failure.message}${cooldownInfo}, pruefe naechsten Account (${nextLabel})`);
+        logger.warn(`Mega-Debrid${accountLabel}: ${parkUntilRestart ? parkMessage : failure.message}${cooldownInfo}, prüfe nächsten Account (${nextLabel})`);
         logAccountRotation("WARN", providerName, rotationLabel, "FAILED", {
           reason: parkUntilRestart ? parkMessage : failure.message,
           elapsedMs,
@@ -3092,9 +3092,9 @@ class MegaDebridClient {
         const resetParkMs = Math.max(1000, megaDebridDailyParkExpiry(Date.now()) - Date.now() + 1000);
         throw new Error(`mega_debrid_reset_park:${resetParkMs}:Mega-Debrid: Alle Accounts am Tageslimit (bis zum Tagesreset gesperrt)${cooldownFailures.length > 0 ? ` | ${cooldownFailures.join(" | ")}` : ""}`);
       }
-      throw new Error("Mega-Debrid: Kein aktiver Account verfuegbar");
+      throw new Error("Mega-Debrid: Kein aktiver Account verfügbar");
     }
-    throw new Error(failures.join(" | ") || "Mega-Debrid: Kein aktiver Account verfuegbar");
+    throw new Error(failures.join(" | ") || "Mega-Debrid: Kein aktiver Account verfügbar");
   }
 
   static classifyAccountFailure(
@@ -3114,7 +3114,7 @@ class MegaDebridClient {
       return {
         fatal: false,
         cooldownMs: MEGA_DEBRID_INVALID_ACCOUNT_COOLDOWN_MS,
-        message: `ungueltiger Account (${errorText})`,
+        message: `ungültiger Account (${errorText})`,
         category: "invalid"
       };
     }
@@ -3153,7 +3153,7 @@ class MegaDebridClient {
       return {
         fatal: false,
         cooldownMs: MEGA_DEBRID_ACCOUNT_COOLDOWN_MS,
-        message: "Kein Server fuer diesen Hoster (Tageslimit/Hoster nicht verfuegbar)",
+        message: "Kein Server für diesen Hoster (Tageslimit/Hoster nicht verfügbar)",
         category: "quota"
       };
     }
@@ -3179,7 +3179,7 @@ class MegaDebridClient {
       return {
         fatal: false,
         cooldownMs: 30_000,
-        message: errorText || "temporaerer Fehler",
+        message: errorText || "temporärer Fehler",
         category: "temporary"
       };
     }
@@ -3627,7 +3627,7 @@ class DebridLinkClient {
     }
 
     if (getAvailableDebridLinkApiKeys(settings).length === 0) {
-      throw new Error("Debrid-Link: Kein aktiver API-Key verfuegbar (deaktiviert oder am Tageslimit)");
+      throw new Error("Debrid-Link: Kein aktiver API-Key verfügbar (deaktiviert oder am Tageslimit)");
     }
 
     const failures: string[] = [];
@@ -3647,19 +3647,19 @@ class DebridLinkClient {
       const keyLabel = ` (${apiKey.label}/${totalKeys}, ${apiKey.masked})`;
       const rotationLabel = `${apiKey.label}/${totalKeys} (${apiKey.masked})`;
       if (isDebridLinkApiKeyDisabled(settings, apiKey.id)) {
-        logger.info(`Debrid-Link${keyLabel}: uebersprungen (manuell deaktiviert), pruefe naechsten Key`);
+        logger.info(`Debrid-Link${keyLabel}: übersprungen (manuell deaktiviert), prüfe nächsten Key`);
         logAccountRotation("INFO", providerName, rotationLabel, "SKIP_DISABLED", { reason: "manually disabled" });
         continue;
       }
       if (isDebridLinkApiKeyDailyLimitReached(settings, apiKey.id)) {
-        logger.info(`Debrid-Link${keyLabel}: uebersprungen (lokales Tageslimit erreicht), pruefe naechsten Key`);
+        logger.info(`Debrid-Link${keyLabel}: übersprungen (lokales Tageslimit erreicht), prüfe nächsten Key`);
         logAccountRotation("INFO", providerName, rotationLabel, "SKIP_DAILY_LIMIT", { reason: "local daily limit reached" });
         continue;
       }
       const keyCooldownState = getDebridLinkKeyCooldownState(apiKey.id);
       if (keyCooldownState) {
         const untilStr = new Date(keyCooldownState.until).toLocaleTimeString();
-        logger.info(`Debrid-Link${keyLabel}: uebersprungen (Cooldown bis ${untilStr}), pruefe naechsten Key`);
+        logger.info(`Debrid-Link${keyLabel}: übersprungen (Cooldown bis ${untilStr}), prüfe nächsten Key`);
         logAccountRotation("INFO", providerName, rotationLabel, "SKIP_COOLDOWN", {
           reason: keyCooldownState.message,
           category: keyCooldownState.category,
@@ -3674,7 +3674,7 @@ class DebridLinkClient {
       const hostCooldownState = linkHoster ? getDebridLinkKeyHostCooldownState(apiKey.id, linkHoster) : null;
       if (hostCooldownState) {
         const untilStr = new Date(hostCooldownState.until).toLocaleTimeString();
-        logger.info(`Debrid-Link${keyLabel}: uebersprungen (Host-Cooldown ${linkHoster} bis ${untilStr}), pruefe naechsten Key`);
+        logger.info(`Debrid-Link${keyLabel}: übersprungen (Host-Cooldown ${linkHoster} bis ${untilStr}), prüfe nächsten Key`);
         logAccountRotation("INFO", providerName, rotationLabel, "SKIP_HOST_COOLDOWN", {
           reason: hostCooldownState.message,
           category: hostCooldownState.category,
@@ -3688,7 +3688,7 @@ class DebridLinkClient {
         continue;
       }
 
-      logger.info(`Debrid-Link${keyLabel}: TESTE Key fuer Link-Generierung...`);
+      logger.info(`Debrid-Link${keyLabel}: TESTE Key für Link-Generierung...`);
       logAccountRotation("INFO", providerName, rotationLabel, "TEST", { link: linkShort });
       recordAccountRuntimeAttempt("debridlink", apiKey.id);
       const testStartedAt = Date.now();
@@ -3728,7 +3728,7 @@ class DebridLinkClient {
             elapsedMs,
             reason: abortText,
             cooldownSec: ranLongEnough ? Math.ceil(DEBRID_LINK_KEY_COOLDOWN_MS / 1000) : 0,
-            next: "naechster Key beim Retry"
+            next: "nächster Key beim Retry"
           });
           throw new Error(`Debrid-Link${keyLabel}: ${abortText}`);
         }
@@ -3770,7 +3770,7 @@ class DebridLinkClient {
         }
         if (failure.providerWide) {
           const providerWideCooldownMs = 5 * 60 * 1000;
-          logger.warn(`Debrid-Link${keyLabel}: ${failure.message} (provider-wide, ueberspringe verbleibende Keys, Cooldown ${providerWideCooldownMs / 1000}s)`);
+          logger.warn(`Debrid-Link${keyLabel}: ${failure.message} (provider-wide, überspringe verbleibende Keys, Cooldown ${providerWideCooldownMs / 1000}s)`);
           logAccountRotation("ERROR", providerName, rotationLabel, "PROVIDER_WIDE", {
             elapsedMs,
             reason: failure.message,
@@ -3784,7 +3784,7 @@ class DebridLinkClient {
         consecutiveTransportFailures = isTransport ? consecutiveTransportFailures + 1 : 0;
         if (consecutiveTransportFailures >= 2) {
           const cascadeCooldownMs = 3 * 60 * 1000;
-          logger.warn(`Debrid-Link: ${consecutiveTransportFailures} Transport-Fehler in Folge, ueberspringe verbleibende Keys, Cooldown ${cascadeCooldownMs / 1000}s`);
+          logger.warn(`Debrid-Link: ${consecutiveTransportFailures} Transport-Fehler in Folge, überspringe verbleibende Keys, Cooldown ${cascadeCooldownMs / 1000}s`);
           logAccountRotation("ERROR", providerName, rotationLabel, "TRANSPORT_CASCADE", {
             elapsedMs,
             consecutive: consecutiveTransportFailures,
@@ -3804,7 +3804,7 @@ class DebridLinkClient {
         const cooldownInfo = failure.cooldownMs > 0
           ? `, Cooldown ${Math.ceil(failure.cooldownMs / 1000)}s`
           : "";
-        logger.warn(`Debrid-Link${keyLabel}: ${failure.message}${cooldownInfo}, pruefe naechsten Key (${nextLabel})`);
+        logger.warn(`Debrid-Link${keyLabel}: ${failure.message}${cooldownInfo}, prüfe nächsten Key (${nextLabel})`);
         logAccountRotation("WARN", providerName, rotationLabel, "FAILED", {
           elapsedMs,
           reason: failure.message,
@@ -3821,7 +3821,7 @@ class DebridLinkClient {
         const retryMs = Math.max(1000, earliestCooldownUntil - Date.now() + 1000);
         throw new Error(`debrid_link_cooldown:${retryMs}:${cooldownFailures.join(" | ")}`);
       }
-      throw new Error("debrid_link_no_active_key:Debrid-Link: Kein aktiver API-Key verfuegbar");
+      throw new Error("debrid_link_no_active_key:Debrid-Link: Kein aktiver API-Key verfügbar");
     }
 
     if (attemptedKeyFailures.length > 0 && attemptedKeyFailures.every((entry) => entry.category === "invalid")) {
@@ -3833,7 +3833,7 @@ class DebridLinkClient {
       const retryMs = Math.max(1000, Math.min(...cooldownOnlyFailures.map((entry) => Math.max(1000, entry.cooldownMs))) + 1000);
       throw new Error(`debrid_link_cooldown:${retryMs}:${cooldownOnlyFailures.map((entry) => entry.message).join(" | ")}`);
     }
-    throw new Error(failures.join(" | ") || "Debrid-Link: Kein aktiver API-Key verfuegbar");
+    throw new Error(failures.join(" | ") || "Debrid-Link: Kein aktiver API-Key verfügbar");
   }
 
   private async unrestrictWithKey(
@@ -3846,7 +3846,7 @@ class DebridLinkClient {
     const directUrl = pickString(entry, ["downloadUrl"]);
     const expired = Boolean(entry.expired === true);
     if (!directUrl || expired) {
-      throw new Error("Debrid-Link: Keine gueltige Download-URL in Antwort");
+      throw new Error("Debrid-Link: Keine gültige Download-URL in Antwort");
     }
     return {
       fileName: pickString(entry, ["name"]) || filenameFromUrl(directUrl) || filenameFromUrl(link),
@@ -3979,7 +3979,7 @@ class DebridLinkClient {
         return {
           fatal: false,
           cooldownMs: DEBRID_LINK_INVALID_KEY_COOLDOWN_MS,
-          message: `ungueltiger oder deaktivierter API-Key (${code}: ${description})`,
+          message: `ungültiger oder deaktivierter API-Key (${code}: ${description})`,
           category: "invalid"
         };
       }
@@ -3998,7 +3998,7 @@ class DebridLinkClient {
         return {
           fatal: false,
           cooldownMs,
-          message: `Quota erreicht fuer ${hosterLabel} (${code}: ${description})`,
+          message: `Quota erreicht für ${hosterLabel} (${code}: ${description})`,
           category: "quota",
           hostOnly: true,
           hoster: hosterRaw
@@ -4052,11 +4052,11 @@ class DebridLinkClient {
       };
     }
 
-    if (/keine gueltige download-url/i.test(errorText)) {
+    if (/keine g(?:ü|ue)ltige download-url/i.test(errorText)) {
       return {
         fatal: false,
         cooldownMs: DEBRID_LINK_KEY_COOLDOWN_MS,
-        message: errorText || "Download-URL nicht verfuegbar",
+        message: errorText || "Download-URL nicht verfügbar",
         category: "temporary"
       };
     }
@@ -4114,7 +4114,7 @@ class LinkSnappyClient {
 
     const json = await res.json() as Record<string, unknown>;
     if (json.status !== "OK") {
-      throw new Error(`LinkSnappy: Login fehlgeschlagen – ${String(json.error || "Unbekannter Fehler")}`);
+      throw new Error(`LinkSnappy: Login fehlgeschlagen - ${String(json.error || "Unbekannter Fehler")}`);
     }
 
     if (cookies.length > 0) {
@@ -4170,7 +4170,7 @@ class LinkSnappyClient {
         if (entry.status === "ERROR" || (entry.error && entry.status !== "OK")) {
           const errText = String(entry.error);
           if (/quota|limit/i.test(errText)) {
-            throw new Error(`LinkSnappy: Quota erreicht – ${errText}`);
+            throw new Error(`LinkSnappy: Quota erreicht - ${errText}`);
           }
           throw new Error(`LinkSnappy: ${errText}`);
         }
@@ -4977,12 +4977,12 @@ export class DebridService {
       return realDebridUnavailableError(this.getConfiguredRealDebridAccounts(settings), [], settings).message;
     }
     if (effectiveProvider === "debridlink" && parseDebridLinkApiKeys(settings.debridLinkApiKeys).length > 0 && getAvailableDebridLinkApiKeys(settings).length === 0) {
-      return "Debrid-Link nicht verfuegbar (alle aktiven API-Keys deaktiviert oder ausgeschopft)";
+      return "Debrid-Link nicht verfügbar (alle aktiven API-Keys deaktiviert oder ausgeschöpft)";
     }
     if (effectiveProvider === "megadebrid-api" || effectiveProvider === "megadebrid-web") {
       const mode = effectiveProvider === "megadebrid-web" ? "web" : "api";
       if (getMegaDebridAccountList(settings, mode).length > 0 && getAvailableMegaDebridAccounts(settings, mode).length === 0) {
-        return "Mega-Debrid nicht verfuegbar (alle aktiven Accounts deaktiviert oder ausgeschopft)";
+        return "Mega-Debrid nicht verfügbar (alle aktiven Accounts deaktiviert oder ausgeschöpft)";
       }
     }
     return `${PROVIDER_LABELS[effectiveProvider]} Tageslimit erreicht`;
@@ -5231,7 +5231,7 @@ export class DebridService {
         if (nextProvider) {
           logger.warn(`Provider-Kette: ${PROVIDER_LABELS[provider]} fehlgeschlagen (${errorText}), Fallback auf ${PROVIDER_LABELS[nextProvider]}`);
         } else {
-          logger.warn(`Provider-Kette: ${PROVIDER_LABELS[provider]} fehlgeschlagen (${errorText}), kein weiterer Provider verfuegbar`);
+          logger.warn(`Provider-Kette: ${PROVIDER_LABELS[provider]} fehlgeschlagen (${errorText}), kein weiterer Provider verfügbar`);
         }
         attempts.push(`${PROVIDER_LABELS[provider]}: ${compactErrorText(error)}`);
       }

@@ -3,7 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { appendDiagnosticLog, finishDiagnosticLog, flushDiagnosticLogWrites } from "./diagnostic-log-writer";
 
-const ITEM_LOG_FLUSH_INTERVAL_MS = 1000;
+const ITEM_LOG_FLUSH_INTERVAL_MS = 5000;
 const ITEM_LOG_RETENTION_DAYS = 30;
 const ITEM_LOG_MAX_TRACKED_ENTRIES = 4000;
 

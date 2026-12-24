@@ -1260,7 +1260,7 @@ export async function installLatestUpdate(
     } catch {
     }
     const releaseUrl = String(effective.releaseUrl || "").trim();
-    const hint = releaseUrl ? ` – Manuell: ${releaseUrl}` : "";
+    const hint = releaseUrl ? ` - Manuell: ${releaseUrl}` : "";
     const message = `${compactErrorText(error)}${hint}`;
     emitProgress(onProgress, {
       stage: "error", percent: null, downloadedBytes: 0, totalBytes: null,

@@ -1,6 +1,9 @@
 import type { NetworkProxyProbe, RendererSettings } from "../../../shared/types";
 import type { AccountService } from "../../account-edit";
 import { ACCOUNT_SERVICE_ICONS } from "../../account-service-icons";
+import { EMPTY_VALUE } from "../../empty-value";
+import { withPlainDashes } from "../../message-text";
+import { SPEED_LIMIT_MAX_KBPS, formatSpeedLimitInput } from "../../speed-limit";
 
 export type SettingsSection = "allgemein" | "accounts" | "downloads" | "speed" | "extract" | "videos" | "notifications" | "system";
 export type SettingsSaveState = "clean" | "dirty" | "saving" | "saved" | "error";
@@ -283,6 +286,7 @@ export interface SettingsFormProjectionInput {
   settings: RendererSettings & { archivePasswordList: string; notifyUrl: string };
   section: SettingsSection;
   speedLimitInput: string;
+  speedLimitStatus?: string;
   scheduleSpeedInputs: Readonly<Record<string, string>>;
   themeChoice?: SettingsThemeChoice;
   proxyProbe?: NetworkProxyProbe | null;
@@ -317,10 +321,13 @@ export function normalizeNotificationNumberField(fieldId: string, value: unknown
 export function buildSettingsForms({
   settings,
   speedLimitInput,
+  speedLimitStatus,
   scheduleSpeedInputs,
   themeChoice = settings.themePreference,
   proxyProbe
 }: Omit<SettingsFormProjectionInput, "section">): Record<SettingsSection, SettingsFormViewModel> {
+  const pick = (german: string, english: string): string => settings.language === "en" ? english : german;
+  const maxMbps = SPEED_LIMIT_MAX_KBPS / 1000;
   const scheduleGroups: SettingsFormGroupViewModel[] = (settings.bandwidthSchedules || []).map((schedule, index) => {
     const scheduleKey = schedule.id || `schedule-${index}`;
     return {
@@ -333,10 +340,12 @@ export function buildSettingsForms({
           id: `schedule:${index}:speedLimitMbps`,
           kind: "number",
           label: "Limit (MB/s)",
-          value: scheduleSpeedInputs[scheduleKey] ?? String(schedule.speedLimitKbps / 1024),
-          min: 0,
+          value: scheduleSpeedInputs[scheduleKey] ?? formatSpeedLimitInput(schedule.speedLimitKbps),
+          min: 0.1,
+          max: maxMbps,
           step: 0.1,
-          commitOnBlur: true
+          commitOnBlur: true,
+          help: pick("0 oder ein leeres Feld bedeutet kein Limit in diesem Zeitfenster.", "0 or an empty field means no limit in this time window.")
         },
         { id: `schedule:${index}:enabled`, kind: "switch", label: "Zeitregel aktiviert", value: schedule.enabled },
         { id: `schedule:${index}:remove`, kind: "action", label: "Zeitregel entfernen", actionLabel: "Entfernen" }
@@ -507,9 +516,22 @@ export function buildSettingsForms({
         {
           id: "speed-limit",
           title: "Tempo-Begrenzung",
+          status: speedLimitStatus ? { tone: "neutral", text: speedLimitStatus } : undefined,
           fields: [
             { id: "speedLimitEnabled", kind: "switch", label: "Geschwindigkeit begrenzen", value: settings.speedLimitEnabled, keywords: "limit drosseln tempolimit bandbreite" },
-            { id: "speedLimitInput", kind: "number", label: "Höchstgeschwindigkeit (MB/s)", value: speedLimitInput, min: 0, step: 0.1, dependsOn: "speedLimitEnabled", disabled: !settings.speedLimitEnabled, commitOnBlur: true },
+            {
+              id: "speedLimitInput",
+              kind: "number",
+              label: "Höchstgeschwindigkeit (MB/s)",
+              value: speedLimitInput,
+              min: 0.1,
+              max: maxMbps,
+              step: 0.1,
+              dependsOn: "speedLimitEnabled",
+              disabled: !settings.speedLimitEnabled,
+              commitOnBlur: true,
+              help: pick(`0 oder ein leeres Feld bedeutet unbegrenzt. Höchstens ${maxMbps} MB/s.`, `0 or an empty field means unlimited. At most ${maxMbps} MB/s.`)
+            },
             {
               id: "speedLimitMode",
               kind: "select",
@@ -528,7 +550,10 @@ export function buildSettingsForms({
         {
           id: "speed-schedule-add",
           title: "Bandbreitenplanung",
-          description: "Jede Regel legt für ein Zeitfenster ein eigenes Limit fest.",
+          description: pick(
+            "Jede Regel legt für ein Zeitfenster ein eigenes Limit fest. Eine aktive Regel hat Vorrang vor der Höchstgeschwindigkeit, auch wenn die Begrenzung ausgeschaltet ist. Neue Regeln starten ausgeschaltet mit der aktuellen Höchstgeschwindigkeit.",
+            "Each rule sets a separate limit for a time window. An active rule overrides the maximum speed, even when the speed limit is switched off. New rules start switched off with the current maximum speed."
+          ),
           fields: [{ id: "schedule:add", kind: "action", label: "Weitere Zeitregel", actionLabel: "Zeitregel hinzufügen", keywords: "zeitplan uhrzeit nachts limit" }]
         },
         {
@@ -644,9 +669,9 @@ export function buildSettingsForms({
               value: settings.extractCpuPriority,
               keywords: "prozessor last",
               options: [
-                { value: "high", label: "Hoch (80% CPU)" },
-                { value: "middle", label: "Mittel (50% CPU)" },
-                { value: "low", label: "Niedrig (25% CPU)" }
+                { value: "high", label: pick("Hoch (80 % CPU)", "High (80% CPU)") },
+                { value: "middle", label: pick("Mittel (50 % CPU)", "Medium (50% CPU)") },
+                { value: "low", label: pick("Niedrig (25 % CPU)", "Low (25% CPU)") }
               ]
             }
           ]
@@ -975,7 +1000,7 @@ function formatTraffic(limitBytes?: number, usageBytes?: number): string {
 
 function formatExpiry(premiumUntilMs: number | null): string {
   if (!premiumUntilMs || !Number.isFinite(premiumUntilMs) || premiumUntilMs <= 0) {
-    return "\u2014";
+    return EMPTY_VALUE;
   }
   return expiryDateFormatter.format(new Date(premiumUntilMs));
 }
@@ -1006,11 +1031,11 @@ function projectStatus(source: AccountRowSource): { tone: AccountStatusTone; tex
   }
   switch (source.status.state) {
     case "premium":
-      return { tone: "ok", text: source.status.message.trim() || "Premium Account" };
+      return { tone: "ok", text: withPlainDashes(source.status.message.trim()) || "Premium Account" };
     case "free":
       return { tone: "free", text: "Free Account" };
     case "invalid":
-      return { tone: "invalid", text: source.status.message.trim() || "Zugang ungültig" };
+      return { tone: "invalid", text: withPlainDashes(source.status.message.trim()) || "Zugang ungültig" };
     case "checking":
       return { tone: "unknown", text: "Prüft…" };
     case "unchecked":
@@ -1031,8 +1056,8 @@ function projectAccountIdentity(username: string, checkedUsername?: string, chec
   const verifiedEmail = checkedEmail?.trim() || "";
   const storedIsEmail = stored.includes("@");
   return {
-    username: stored && !storedIsEmail ? stored : "—",
-    email: verifiedEmail || (storedIsEmail ? stored : "—")
+    username: stored && !storedIsEmail ? stored : EMPTY_VALUE,
+    email: verifiedEmail || (storedIsEmail ? stored : EMPTY_VALUE)
   };
 }
 

@@ -63,41 +63,43 @@ async function extract(packageDir: string, targetDir: string): Promise<{ extract
 
 describe("RAR repair time", () => {
   it("scales the time limits with the archive size and keeps them bounded", () => {
-    expect(rarRecoveryAttemptTimeoutMs(863 * MIB)).toBeGreaterThanOrEqual(150_000);
-    expect(rarRecoveryAttemptTimeoutMs(1_497 * MIB)).toBeGreaterThanOrEqual(230_000);
-    expect(rarRecoveryAttemptTimeoutMs(200 * GIB)).toBe(600_000);
-    expect(rarRecoveryTotalTimeoutMs(0)).toBe(180_000);
+    expect(rarRecoveryAttemptTimeoutMs(950 * MIB)).toBeGreaterThanOrEqual(10 * 175_000);
+    expect(rarRecoveryAttemptTimeoutMs(1_497 * MIB)).toBeGreaterThan(rarRecoveryAttemptTimeoutMs(950 * MIB));
+    expect(rarRecoveryAttemptTimeoutMs(200 * GIB)).toBe(6 * 3_600_000);
+    expect(rarRecoveryTotalTimeoutMs(0)).toBe(20 * 60_000);
     expect(rarRecoveryTotalTimeoutMs(1_497 * MIB)).toBeGreaterThan(rarRecoveryAttemptTimeoutMs(1_497 * MIB));
-    expect(rarRecoveryTotalTimeoutMs(200 * GIB)).toBe(900_000);
+    expect(rarRecoveryTotalTimeoutMs(200 * GIB)).toBe(8 * 3_600_000);
   });
 
-  it("keeps reading the source again until the repair ends", async () => {
+  it("warms the source once and does not loop repeatedly", async () => {
     const reads: string[] = [];
-    let reachedThree: () => void = () => {};
-    const three = new Promise<void>((resolve) => { reachedThree = resolve; });
     const warm = keepFilePageCacheWarm("source.rar", {
-      intervalMs: 1,
       warm: async (file) => {
         reads.push(file);
-        if (reads.length === 2) throw new Error("read failed");
-        if (reads.length === 3) reachedThree();
       }
     });
-    await three;
-    await warm.stop();
-    const afterStop = reads.length;
     await new Promise((resolve) => setTimeout(resolve, 30));
-    expect(reads.length).toBe(afterStop);
-    expect(new Set(reads)).toEqual(new Set(["source.rar"]));
+    await warm.stop();
+    expect(reads).toEqual(["source.rar"]);
   });
 
-  it("stops waiting for the next read as soon as the extraction is cancelled", async () => {
+  it("aborts an in-flight warmup as soon as the extraction is cancelled", async () => {
     const controller = new AbortController();
-    const warm = keepFilePageCacheWarm("source.rar", { signal: controller.signal, intervalMs: 60_000, warm: async () => undefined });
+    let aborted = false;
+    const warm = keepFilePageCacheWarm("source.rar", {
+      signal: controller.signal,
+      warm: (_file, signal) => new Promise<void>((resolve) => {
+        signal.addEventListener("abort", () => {
+          aborted = true;
+          resolve();
+        }, { once: true });
+      })
+    });
     await new Promise((resolve) => setTimeout(resolve, 5));
     controller.abort();
     const startedAt = Date.now();
     await warm.stop();
+    expect(aborted).toBe(true);
     expect(Date.now() - startedAt).toBeLessThan(5_000);
   });
 

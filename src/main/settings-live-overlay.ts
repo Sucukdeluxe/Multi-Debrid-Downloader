@@ -3,6 +3,12 @@ import { getMegaDebridAccountIds, mergeMegaDebridCredentialPools } from "../shar
 import { getRealDebridAccountIds } from "../shared/real-debrid-accounts";
 import type { AppSettings } from "../shared/types";
 
+function hasSameDdownloadAccount(target: AppSettings, live: AppSettings): boolean {
+  return Boolean(target.ddownloadLogin.trim() && target.ddownloadPassword)
+    && target.ddownloadLogin.trim() === live.ddownloadLogin.trim()
+    && target.ddownloadPassword === live.ddownloadPassword;
+}
+
 export function overlayLiveUsageCounters(target: AppSettings, liveSettings: AppSettings, liveTotalRuntimeMs: number): void {
   const debridLinkKeyIds = new Set(getDebridLinkApiKeyIds(target.debridLinkApiKeys));
   const megaAccountIds = new Set(getMegaDebridAccountIds(mergeMegaDebridCredentialPools(target.megaDebridApiCredentials || "", target.megaDebridWebCredentials || "") || target.megaCredentials || "", target.megaPassword || ""));
@@ -14,7 +20,8 @@ export function overlayLiveUsageCounters(target: AppSettings, liveSettings: AppS
     ...megaAccountIds,
     ...realDebridAccountIds,
     ...(realDebridAccountIds.size === 0 && (target.realDebridUseWebLogin || target.token.trim()) ? ["svc-realdebrid"] : []),
-    ...(targetDeepbridApiKey && targetDeepbridApiKey === liveDeepbridApiKey ? ["svc-deepbrid"] : [])
+    ...(targetDeepbridApiKey && targetDeepbridApiKey === liveDeepbridApiKey ? ["svc-deepbrid"] : []),
+    ...(hasSameDdownloadAccount(target, liveSettings) ? ["svc-ddownload"] : [])
   ]);
   target.totalDownloadedAllTime = Math.max(target.totalDownloadedAllTime || 0, liveSettings.totalDownloadedAllTime || 0);
   target.totalCompletedFilesAllTime = Math.max(target.totalCompletedFilesAllTime || 0, liveSettings.totalCompletedFilesAllTime || 0);

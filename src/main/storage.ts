@@ -11,9 +11,11 @@ import { getProviderUsageDayKey } from "../shared/provider-daily-limits";
 import { getRealDebridAccountIds, normalizeRealDebridWebAccountIds, parseRealDebridApiAccounts, serializeRealDebridApiAccounts } from "../shared/real-debrid-accounts";
 import { defaultSettings } from "./constants";
 import { needsPersistedSettingsRewrite, protectPersistedSettings, restorePersistedSettings } from "./credential-protection";
+import { FileSaveGenerations, FileSaveQueue } from "./file-save-queue";
 import { logger } from "./logger";
 import { isValidLocalDate } from "./daily-start-scheduler";
 import { projectPackageFailureCategory } from "./package-telemetry";
+import { readPersistedExtractedArchives, readPersistedExtractProgress, readPersistedItemStatus, resetRunningStatuses } from "./persisted-status";
 import { waitForStatisticsLedgerSaves } from "./statistics-ledger";
 import { runtimePerformance, type RuntimeOperation } from "./runtime-performance";
 
@@ -312,9 +314,9 @@ function normalizeDebridAccountStatuses(
   debridLinkIds: string[],
   realDebridIds: string[],
   legacyRealDebridTargetId: string | null,
-  deepbridConfigured: boolean
+  singleAccountProviders: ReadonlyMap<string, DebridAccountStatus["provider"]>
 ): Record<string, DebridAccountStatus> {
-  const allowed = new Set([...megaIds, ...debridLinkIds, ...realDebridIds, ...(deepbridConfigured ? ["svc-deepbrid"] : [])]);
+  const allowed = new Set([...megaIds, ...debridLinkIds, ...realDebridIds, ...singleAccountProviders.keys()]);
   const result: Record<string, DebridAccountStatus> = {};
   if (value && typeof value === "object" && !Array.isArray(value)) {
     for (const [storedKey, raw] of Object.entries(value as Record<string, unknown>)) {
@@ -329,13 +331,8 @@ function normalizeDebridAccountStatuses(
       if (typeof entry.accountId !== "string" || typeof entry.checkedAt !== "number") {
         continue;
       }
-      const provider = key === "svc-deepbrid"
-        ? "deepbrid"
-        : entry.provider === "debridlink"
-          ? "debridlink"
-          : entry.provider === "realdebrid"
-            ? "realdebrid"
-            : "megadebrid";
+      const provider = singleAccountProviders.get(key)
+        ?? (entry.provider === "debridlink" || entry.provider === "realdebrid" ? entry.provider : "megadebrid");
       let username = typeof entry.username === "string" ? entry.username : undefined;
       let email = typeof entry.email === "string" ? entry.email : undefined;
       if (provider === "debridlink" && !username && email && !email.includes("@")) {
@@ -707,7 +704,10 @@ export function normalizeSettings(settings: AppSettings): AppSettings {
       debridLinkApiKeyIds,
       realDebridAccountIds,
       legacyRealDebridTargetId,
-      Boolean(deepbridApiKey)
+      new Map([
+        ...(deepbridApiKey ? [["svc-deepbrid", "deepbrid"] as const] : []),
+        ...(asText(settings.ddownloadLogin) && asText(settings.ddownloadPassword) ? [["svc-ddownload", "ddownload"] as const] : [])
+      ])
     ),
     providerDailyUsageDay: providerDailyUsageDay === currentUsageDay ? providerDailyUsageDay : currentUsageDay,
     dailyStartEnabled: settings.dailyStartEnabled !== undefined ? Boolean(settings.dailyStartEnabled) : defaults.dailyStartEnabled,
@@ -816,7 +816,7 @@ function ensureBaseDir(baseDir: string): void {
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code || "";
     if (code === "EACCES" || code === "EPERM") {
-      logger.error(`AppData-Ordner kann nicht erstellt werden (${code}): ${baseDir} - pruefe Schreibrechte fuer Benutzer ${process.env.USERNAME || process.env.USER || "?"}`);
+      logger.error(`AppData-Ordner kann nicht erstellt werden (${code}): ${baseDir} - prüfe Schreibrechte für Benutzer ${process.env.USERNAME || process.env.USER || "?"}`);
     }
     throw error;
   }
@@ -991,7 +991,7 @@ function readSettingsFile(filePath: string, contents?: string): LoadedSettingsFi
     const code = (error as NodeJS.ErrnoException)?.code || "";
     if (code === "ENOENT") {
     } else if (code === "EACCES" || code === "EPERM") {
-      logger.error(`Settings-Datei nicht zugreifbar (${code}): ${filePath} - pruefe Datei-/Ordner-Berechtigungen fuer Benutzer ${process.env.USERNAME || process.env.USER || "?"}`);
+      logger.error(`Settings-Datei nicht zugreifbar (${code}): ${filePath} - prüfe Datei-/Ordner-Berechtigungen für Benutzer ${process.env.USERNAME || process.env.USER || "?"}`);
     } else {
       logger.warn(`Settings-Datei nicht lesbar: ${filePath}: ${String(error)}`);
     }
@@ -1051,6 +1051,8 @@ export function normalizeLoadedSession(raw: unknown): SessionState {
         : clampNumber(item.archiveRecoveryRedownloads, 0, 0, 1),
       lastError: asText(item.lastError),
       fullStatus: asText(item.fullStatus),
+      statusInfo: readPersistedItemStatus(item.statusInfo, asText(item.fullStatus)),
+      completedAt: status === "completed" ? clampNumber(item.completedAt, 0, 0, now) || undefined : undefined,
       onlineStatus: VALID_ONLINE_STATUSES.has(onlineStatusRaw) ? onlineStatusRaw as "online" | "offline" | "checking" : undefined,
       onlineCheckedAt: item.onlineCheckedAt === undefined
         ? undefined
@@ -1087,6 +1089,8 @@ export function normalizeLoadedSession(raw: unknown): SessionState {
       enabled: pkg.enabled === undefined ? true : Boolean(pkg.enabled),
       priority: VALID_PACKAGE_PRIORITIES.has(asText(pkg.priority)) ? asText(pkg.priority) as PackagePriority : "normal",
       audioStripSummary: normalizeAudioStripSummary(pkg.audioStripSummary),
+      extractProgress: readPersistedExtractProgress(pkg.extractProgress),
+      extractedArchives: readPersistedExtractedArchives(pkg.extractedArchives),
       cleanedCompletedItemCount: clampNumber(pkg.cleanedCompletedItemCount, 0, 0, 1_000_000),
       cleanedExtractedItemCount: clampNumber(pkg.cleanedExtractedItemCount, 0, 0, 1_000_000),
       cleanedDownloadedBytes: clampNumber(pkg.cleanedDownloadedBytes, 0, 0, 10_000_000_000_000),
@@ -1154,7 +1158,7 @@ export function normalizeLoadedSession(raw: unknown): SessionState {
     }
   }
   if (droppedUnsafeTargetPathCount > 0) {
-    logger.warn(`normalizeLoadedSession: ${droppedUnsafeTargetPathCount} unsichere targetPath-Eintraege verworfen`);
+    logger.warn(`normalizeLoadedSession: ${droppedUnsafeTargetPathCount} unsichere targetPath-Einträge verworfen`);
   }
   if (droppedUnsafeMetadataRenameTargetPathCount > 0) {
     logger.warn(`normalizeLoadedSession: ${droppedUnsafeMetadataRenameTargetPathCount} unsichere metadataRenameTargetPath-Einträge verworfen`);
@@ -1340,8 +1344,8 @@ export function normalizeLoadedSessionTransientFields(session: SessionState): Se
     if (ACTIVE_PKG_STATUSES.has(pkg.status)) {
       pkg.status = "queued";
     }
-    pkg.postProcessLabel = undefined;
   }
+  resetRunningStatuses(session);
 
   session.running = false;
   session.paused = false;
@@ -1389,7 +1393,7 @@ function readSessionFile(filePath: string): LoadedSessionFile | null {
         continue;
       }
       if (code === "EACCES" || code === "EPERM") {
-        logger.error(`Session-Datei nicht zugreifbar (${code}): ${filePath} - pruefe Datei-/Ordner-Berechtigungen fuer Benutzer ${process.env.USERNAME || process.env.USER || "?"}`);
+        logger.error(`Session-Datei nicht zugreifbar (${code}): ${filePath} - prüfe Datei-/Ordner-Berechtigungen für Benutzer ${process.env.USERNAME || process.env.USER || "?"}`);
       } else {
         logger.error(`Session-Datei nicht lesbar (${code || "?"}): ${filePath}: ${String(error)}`);
       }
@@ -1419,8 +1423,8 @@ function readSessionFile(filePath: string): LoadedSessionFile | null {
 }
 
 export function saveSettings(paths: StoragePaths, settings: AppSettings): void {
-  syncSettingsSaveGeneration += 1;
-  invalidatePendingStorageCommits("settings");
+  settingsGenerations.supersede(paths.configFile);
+  invalidatePendingStorageCommits("settings", paths.configFile);
   ensureBaseDir(paths.baseDir);
   const payloads = createSettingsSavePayloads(paths, settings);
   writeSettingsFileAtomically(`${paths.configFile}.bak`, payloads.backup);
@@ -1439,8 +1443,8 @@ interface QueuedSettingsSave {
   waiters: AsyncSaveWaiter[];
 }
 
-let asyncSettingsSaveQueued: QueuedSettingsSave | null = null;
-let syncSettingsSaveGeneration = 0;
+const queuedSettingsSaves = new FileSaveQueue<QueuedSettingsSave>();
+const settingsGenerations = new FileSaveGenerations();
 let activeSettingsSave: Promise<void> | null = null;
 
 async function readSettingsFileSnapshot(configFile: string): Promise<string> {
@@ -1463,17 +1467,17 @@ async function writeSettingsPayload(paths: StoragePaths, settings: AppSettings, 
       logger.warn(`Settings-Datei nicht lesbar: ${paths.configFile}: ${String(error)}`);
     }
   }
-  if (generation < syncSettingsSaveGeneration) return;
+  if (generation < settingsGenerations.current(paths.configFile)) return;
   const payloads = createSettingsSavePayloads(paths, settings, previous);
   const tempPath = `${paths.configFile}.settings.tmp`;
   await runtimePerformance.measure("settings.write", () => fsp.writeFile(tempPath, payloads.primary, "utf8"));
-  if (generation < syncSettingsSaveGeneration) {
+  if (generation < settingsGenerations.current(paths.configFile)) {
     await fsp.rm(tempPath, { force: true }).catch(() => {});
     return;
   }
   const backupTempPath = `${paths.configFile}.bak.settings.tmp`;
   await runtimePerformance.measure("settings.write", () => fsp.writeFile(backupTempPath, payloads.backup, "utf8"));
-  if (generation < syncSettingsSaveGeneration) {
+  if (generation < settingsGenerations.current(paths.configFile)) {
     await Promise.all([
       fsp.rm(tempPath, { force: true }).catch(() => {}),
       fsp.rm(backupTempPath, { force: true }).catch(() => {})
@@ -1481,12 +1485,12 @@ async function writeSettingsPayload(paths: StoragePaths, settings: AppSettings, 
     return;
   }
   try {
-    await commitStorageFile(backupTempPath, `${paths.configFile}.bak`, generation, "settings");
-    if (generation < syncSettingsSaveGeneration) {
+    await commitStorageFile(backupTempPath, `${paths.configFile}.bak`, generation, "settings", paths.configFile);
+    if (generation < settingsGenerations.current(paths.configFile)) {
       await fsp.rm(tempPath, { force: true }).catch(() => {});
       return;
     }
-    await commitStorageFile(tempPath, paths.configFile, generation, "settings");
+    await commitStorageFile(tempPath, paths.configFile, generation, "settings", paths.configFile);
   } catch (error) {
     await Promise.all([
       fsp.rm(backupTempPath, { force: true }).catch(() => {}),
@@ -1502,17 +1506,13 @@ function startSettingsSaveDrain(): void {
   }
   let operation: Promise<void>;
   operation = (async () => {
-    while (asyncSettingsSaveQueued) {
-      const current = asyncSettingsSaveQueued;
-      asyncSettingsSaveQueued = null;
+    for (let current = queuedSettingsSaves.takeNext(); current; current = queuedSettingsSaves.takeNext()) {
       try {
         await writeSettingsPayload(current.paths, current.settings, current.generation);
         current.waiters.forEach((waiter) => waiter.resolve());
       } catch (error) {
         current.waiters.forEach((waiter) => waiter.reject(error));
-        const pending = asyncSettingsSaveQueued as QueuedSettingsSave | null;
-        asyncSettingsSaveQueued = null;
-        pending?.waiters.forEach((waiter) => waiter.reject(error));
+        queuedSettingsSaves.take(current.paths.configFile)?.waiters.forEach((waiter) => waiter.reject(error));
         logger.error(`Async Settings-Save fehlgeschlagen: ${String(error)}`);
         throw error;
       }
@@ -1521,7 +1521,7 @@ function startSettingsSaveDrain(): void {
     if (activeSettingsSave === operation) {
       activeSettingsSave = null;
     }
-    if (asyncSettingsSaveQueued) {
+    if (queuedSettingsSaves.waiting) {
       startSettingsSaveDrain();
     }
   });
@@ -1532,13 +1532,14 @@ function startSettingsSaveDrain(): void {
 function saveSettingsPayloadAsync(paths: StoragePaths, settings: AppSettings, generation: number): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const waiter = { resolve, reject };
-    if (asyncSettingsSaveQueued) {
-      asyncSettingsSaveQueued.paths = paths;
-      asyncSettingsSaveQueued.settings = settings;
-      asyncSettingsSaveQueued.generation = generation;
-      asyncSettingsSaveQueued.waiters.push(waiter);
+    const queued = queuedSettingsSaves.get(paths.configFile);
+    if (queued) {
+      queued.paths = paths;
+      queued.settings = settings;
+      queued.generation = generation;
+      queued.waiters.push(waiter);
     } else {
-      asyncSettingsSaveQueued = { paths, settings, generation, waiters: [waiter] };
+      queuedSettingsSaves.put(paths.configFile, { paths, settings, generation, waiters: [waiter] });
     }
     startSettingsSaveDrain();
   });
@@ -1549,7 +1550,7 @@ export async function saveSettingsAsync(paths: StoragePaths, settings: AppSettin
   if (activePersistenceBarrier) {
     return blockSettingsSave(activePersistenceBarrier, paths, captured);
   }
-  const generation = syncSettingsSaveGeneration;
+  const generation = settingsGenerations.current(paths.configFile);
   await saveSettingsPayloadAsync(paths, captured, generation);
 }
 
@@ -1597,7 +1598,7 @@ export function loadSessionWithStatus(paths: StoragePaths): SessionLoadResult {
       logger.info("Keine Session-Datei vorhanden, starte mit leerer Session");
       return { session: emptySession(), status: "empty-fresh", wasRunning: false };
     }
-    logger.warn("Session-Primaerdatei fehlt, aber Backup/Temp vorhanden — Wiederherstellung wird versucht");
+    logger.warn("Session-Primärdatei fehlt, aber Backup/Temp vorhanden - Wiederherstellung wird versucht");
   }
 
   const primary = primaryExists ? readSessionFile(paths.sessionFile) : null;
@@ -1623,7 +1624,7 @@ export function loadSessionWithStatus(paths: StoragePaths): SessionLoadResult {
     if (fs.existsSync(tmpPath)) {
       const tmpSession = readSessionFile(tmpPath);
       if (tmpSession && Object.keys(tmpSession.session.packages).length > 0) {
-        logger.warn(`Session aus temporaerer Datei wiederhergestellt: ${tmpPath} (${Object.keys(tmpSession.session.packages).length} Pakete)`);
+        logger.warn(`Session aus temporärer Datei wiederhergestellt: ${tmpPath} (${Object.keys(tmpSession.session.packages).length} Pakete)`);
         try {
           const payload = JSON.stringify({ ...tmpSession.session, updatedAt: Date.now() });
           fs.writeFileSync(paths.sessionFile, payload, "utf8");
@@ -1635,7 +1636,7 @@ export function loadSessionWithStatus(paths: StoragePaths): SessionLoadResult {
   }
 
   if (primaryExists || backupExists || anyTempExists) {
-    logger.error("Session konnte nicht geladen werden (Primary, Backup und Temp-Dateien fehlgeschlagen) — Schutz gegen leeres Ueberschreiben aktiv");
+    logger.error("Session konnte nicht geladen werden (Primary, Backup und Temp-Dateien fehlgeschlagen) - Schutz gegen leeres Überschreiben aktiv");
     return { session: emptySession(), status: "empty-unreadable", wasRunning: false };
   }
 
@@ -1647,8 +1648,8 @@ export function loadSession(paths: StoragePaths): SessionState {
 }
 
 export function saveSession(paths: StoragePaths, session: SessionState): void {
-  syncSaveGeneration += 1;
-  invalidatePendingStorageCommits("session");
+  sessionGenerations.supersede(paths.sessionFile);
+  invalidatePendingStorageCommits("session", paths.sessionFile);
   lastSessionBackupAtByFile.delete(paths.sessionFile);
   ensureBaseDir(paths.baseDir);
   if (fs.existsSync(paths.sessionFile)) {
@@ -1701,8 +1702,8 @@ interface PendingHistorySnapshot {
   generation: number;
 }
 
-let asyncSaveQueued: QueuedSessionSave | null = null;
-let syncSaveGeneration = 0;
+const queuedSessionSaves = new FileSaveQueue<QueuedSessionSave>();
+const sessionGenerations = new FileSaveGenerations();
 let activeSessionSave: Promise<void> | null = null;
 let syncHistorySaveGeneration = 0;
 let queuedHistorySaves: QueuedHistorySave[] = [];
@@ -1710,37 +1711,38 @@ let activeHistorySave: Promise<void> | null = null;
 let activeHistoryWriteSnapshot: PendingHistorySnapshot | null = null;
 let historyAddPrepChain: Promise<void> = Promise.resolve();
 let pendingHistoryPrepCount = 0;
-const pendingSessionCommits = new Set<string>();
-const pendingSettingsCommits = new Set<string>();
-const pendingHistoryCommits = new Set<string>();
+const pendingSessionCommits = new Map<string, string>();
+const pendingSettingsCommits = new Map<string, string>();
+const pendingHistoryCommits = new Map<string, string>();
 
 type StorageCommitKind = "session" | "settings" | "history";
 
-function getPendingCommitSet(kind: StorageCommitKind): Set<string> {
+function getPendingCommits(kind: StorageCommitKind): Map<string, string> {
   if (kind === "session") return pendingSessionCommits;
   if (kind === "settings") return pendingSettingsCommits;
   return pendingHistoryCommits;
 }
 
-function getStorageGeneration(kind: StorageCommitKind): number {
-  if (kind === "session") return syncSaveGeneration;
-  if (kind === "settings") return syncSettingsSaveGeneration;
+function getStorageGeneration(kind: StorageCommitKind, file: string): number {
+  if (kind === "session") return sessionGenerations.current(file);
+  if (kind === "settings") return settingsGenerations.current(file);
   return syncHistorySaveGeneration;
 }
 
-function invalidatePendingStorageCommits(kind: StorageCommitKind): void {
-  for (const source of getPendingCommitSet(kind)) {
+function invalidatePendingStorageCommits(kind: StorageCommitKind, onlyFile?: string): void {
+  for (const [source, file] of getPendingCommits(kind)) {
+    if (onlyFile !== undefined && file !== onlyFile) continue;
     try { fs.unlinkSync(source); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   }
 }
 
-async function commitStorageFile(source: string, destination: string, generation: number, kind: StorageCommitKind): Promise<void> {
-  const currentGeneration = () => getStorageGeneration(kind);
-  const pending = getPendingCommitSet(kind);
+async function commitStorageFile(source: string, destination: string, generation: number, kind: StorageCommitKind, file = destination): Promise<void> {
+  const currentGeneration = () => getStorageGeneration(kind, file);
+  const pending = getPendingCommits(kind);
   const operation: RuntimeOperation = kind === "history" ? "io.history.commit" : `${kind}.commit`;
   if (generation < currentGeneration()) return;
-  pending.add(source);
+  pending.set(source, file);
   try {
     for (let attempt = 0; ; attempt += 1) {
       try {
@@ -1772,7 +1774,7 @@ async function writeSessionPayload(paths: StoragePaths, payload: string, generat
   } finally {
     await handle.close();
   }
-  if (generation < syncSaveGeneration) {
+  if (generation < sessionGenerations.current(paths.sessionFile)) {
     await fsp.rm(tempPath, { force: true }).catch(() => {});
     return;
   }
@@ -1788,7 +1790,7 @@ async function writeSessionPayload(paths: StoragePaths, payload: string, generat
       await fsp.rm(backupTempPath, { force: true }).catch(() => {});
     }
   }
-  if (generation < syncSaveGeneration) {
+  if (generation < sessionGenerations.current(paths.sessionFile)) {
     await Promise.all([
       fsp.rm(tempPath, { force: true }).catch(() => {}),
       fsp.rm(backupTempPath, { force: true }).catch(() => {})
@@ -1798,18 +1800,18 @@ async function writeSessionPayload(paths: StoragePaths, payload: string, generat
   let backupCleanup: Promise<void> | null = null;
   if (backupReady) {
     try {
-      await commitStorageFile(backupTempPath, sessionBackupPath(paths.sessionFile), generation, "session");
+      await commitStorageFile(backupTempPath, sessionBackupPath(paths.sessionFile), generation, "session", paths.sessionFile);
       lastSessionBackupAtByFile.set(paths.sessionFile, Date.now());
     } catch {
       backupCleanup = fsp.rm(backupTempPath, { force: true }).catch(() => {});
     }
   }
   try {
-    if (generation < syncSaveGeneration) {
+    if (generation < sessionGenerations.current(paths.sessionFile)) {
       await fsp.rm(tempPath, { force: true }).catch(() => {});
       return;
     }
-    await commitStorageFile(tempPath, paths.sessionFile, generation, "session");
+    await commitStorageFile(tempPath, paths.sessionFile, generation, "session", paths.sessionFile);
   } catch (error) {
     await fsp.rm(tempPath, { force: true }).catch(() => {});
     throw error;
@@ -1825,11 +1827,9 @@ function startSessionSaveDrain(): void {
   let operation: Promise<void>;
   operation = (async () => {
     await Promise.resolve();
-    while (asyncSaveQueued) {
-      const current = asyncSaveQueued;
-      asyncSaveQueued = null;
+    for (let current = queuedSessionSaves.takeNext(); current; current = queuedSessionSaves.takeNext()) {
       try {
-        if (current.generation < syncSaveGeneration) {
+        if (current.generation < sessionGenerations.current(current.paths.sessionFile)) {
           current.waiters.forEach((waiter) => waiter.resolve());
           continue;
         }
@@ -1846,7 +1846,7 @@ function startSessionSaveDrain(): void {
     if (activeSessionSave === operation) {
       activeSessionSave = null;
     }
-    if (asyncSaveQueued) {
+    if (queuedSessionSaves.waiting) {
       startSessionSaveDrain();
     }
   });
@@ -1857,14 +1857,15 @@ function startSessionSaveDrain(): void {
 function saveSessionPayloadAsync(paths: StoragePaths, encode: () => string, generation: number, durable = false): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const waiter = { resolve, reject };
-    if (asyncSaveQueued) {
-      asyncSaveQueued.paths = paths;
-      asyncSaveQueued.encode = encode;
-      asyncSaveQueued.durable = asyncSaveQueued.durable || durable;
-      asyncSaveQueued.generation = generation;
-      asyncSaveQueued.waiters.push(waiter);
+    const queued = queuedSessionSaves.get(paths.sessionFile);
+    if (queued) {
+      queued.paths = paths;
+      queued.encode = encode;
+      queued.durable = queued.durable || durable;
+      queued.generation = generation;
+      queued.waiters.push(waiter);
     } else {
-      asyncSaveQueued = { paths, encode, durable, generation, waiters: [waiter] };
+      queuedSessionSaves.put(paths.sessionFile, { paths, encode, durable, generation, waiters: [waiter] });
     }
     startSessionSaveDrain();
   });
@@ -1906,45 +1907,51 @@ export interface PersistenceBarrier {
 let activePersistenceBarrier: PersistenceBarrierState | null = null;
 
 interface DetachedAsyncSaves {
-  settings: QueuedSettingsSave | null;
-  session: QueuedSessionSave | null;
+  settings: QueuedSettingsSave[];
+  session: QueuedSessionSave[];
   history: QueuedHistorySave[];
 }
 
 function detachPendingAsyncSaves(): DetachedAsyncSaves {
   const detached = {
-    settings: asyncSettingsSaveQueued,
-    session: asyncSaveQueued,
+    settings: queuedSettingsSaves.takeAll(),
+    session: queuedSessionSaves.takeAll(),
     history: queuedHistorySaves
   };
-  asyncSettingsSaveQueued = null;
-  asyncSaveQueued = null;
   queuedHistorySaves = [];
   return detached;
 }
 
 function rejectDetachedAsyncSaves(detached: DetachedAsyncSaves, error: unknown): void {
-  detached.settings?.waiters.forEach((waiter) => waiter.reject(error));
-  detached.session?.waiters.forEach((waiter) => waiter.reject(error));
+  detached.settings.forEach((queued) => queued.waiters.forEach((waiter) => waiter.reject(error)));
+  detached.session.forEach((queued) => queued.waiters.forEach((waiter) => waiter.reject(error)));
   detached.history.forEach((queued) => queued.waiters.forEach((waiter) => waiter.reject(error)));
 }
 
 function requeueDetachedAsyncSaves(detached: DetachedAsyncSaves): void {
-  if (detached.settings) {
-    detached.settings.generation = syncSettingsSaveGeneration;
-    if (asyncSettingsSaveQueued) {
-      asyncSettingsSaveQueued.waiters.unshift(...detached.settings.waiters);
-    } else {
-      asyncSettingsSaveQueued = detached.settings;
+  if (detached.settings.length > 0) {
+    for (const item of detached.settings) {
+      const file = item.paths.configFile;
+      item.generation = settingsGenerations.current(file);
+      const existing = queuedSettingsSaves.get(file);
+      if (existing) {
+        existing.waiters.unshift(...item.waiters);
+      } else {
+        queuedSettingsSaves.put(file, item);
+      }
     }
     startSettingsSaveDrain();
   }
-  if (detached.session) {
-    detached.session.generation = syncSaveGeneration;
-    if (asyncSaveQueued) {
-      asyncSaveQueued.waiters.unshift(...detached.session.waiters);
-    } else {
-      asyncSaveQueued = detached.session;
+  if (detached.session.length > 0) {
+    for (const item of detached.session) {
+      const file = item.paths.sessionFile;
+      item.generation = sessionGenerations.current(file);
+      const existing = queuedSessionSaves.get(file);
+      if (existing) {
+        existing.waiters.unshift(...item.waiters);
+      } else {
+        queuedSessionSaves.put(file, item);
+      }
     }
     startSessionSaveDrain();
   }
@@ -2035,10 +2042,10 @@ async function replayBlockedSaves(
     );
     const [settingsResult, sessionResult, historyResult] = await Promise.allSettled([
       shouldReplaySettings && blockedSettings
-        ? saveSettingsPayloadAsync(blockedSettings.paths, blockedSettings.settings, syncSettingsSaveGeneration)
+        ? saveSettingsPayloadAsync(blockedSettings.paths, blockedSettings.settings, settingsGenerations.current(blockedSettings.paths.configFile))
         : Promise.resolve(),
       shouldReplaySession && blockedSession
-        ? saveSessionPayloadAsync(blockedSession.paths, blockedSession.encode, syncSaveGeneration, blockedSession.durable)
+        ? saveSessionPayloadAsync(blockedSession.paths, blockedSession.encode, sessionGenerations.current(blockedSession.paths.sessionFile), blockedSession.durable)
         : Promise.resolve(),
       shouldReplayHistory && blockedHistory
         ? saveHistoryPayloadAsync(blockedHistory.paths, blockedHistory.entries, blockedHistory.encode, syncHistorySaveGeneration)
@@ -2177,8 +2184,8 @@ export async function acquirePersistenceBarrier(): Promise<PersistenceBarrier> {
 }
 
 export function cancelPendingAsyncSaves(): void {
-  syncSettingsSaveGeneration += 1;
-  syncSaveGeneration += 1;
+  settingsGenerations.supersedeAll();
+  sessionGenerations.supersedeAll();
   syncHistorySaveGeneration += 1;
   invalidatePendingStorageCommits("session");
   lastSessionBackupAtByFile.clear();
@@ -2187,8 +2194,8 @@ export function cancelPendingAsyncSaves(): void {
   invalidatePendingStorageCommits("history");
   activeHistoryWriteSnapshot = null;
   const detached = detachPendingAsyncSaves();
-  detached.session?.waiters.forEach((waiter) => waiter.resolve());
-  detached.settings?.waiters.forEach((waiter) => waiter.resolve());
+  detached.session.forEach((queued) => queued.waiters.forEach((waiter) => waiter.resolve()));
+  detached.settings.forEach((queued) => queued.waiters.forEach((waiter) => waiter.resolve()));
   detached.history.forEach((queued) => queued.waiters.forEach((waiter) => waiter.resolve()));
 }
 
@@ -2205,7 +2212,7 @@ export async function saveSessionAsync(
   if (activePersistenceBarrier) {
     return blockSessionSave(activePersistenceBarrier, paths, encode, durable);
   }
-  const generation = syncSaveGeneration;
+  const generation = sessionGenerations.current(paths.sessionFile);
   await saveSessionPayloadAsync(paths, encode, generation, durable);
 }
 

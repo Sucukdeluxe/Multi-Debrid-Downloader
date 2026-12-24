@@ -5,6 +5,7 @@ import type { RealDebridLoginRequest } from "../shared/preload-api";
 import type {
   AccountCreateCommand,
   AllDebridHostInfo,
+  AppLanguage,
   AppTheme,
   BandwidthScheduleEntry,
   DebugSetupCheckResult,
@@ -51,7 +52,16 @@ import { buildAccountDeleteCommand, buildAccountReplaceCommand, buildAccountSecr
 import type { AccountEditState, AccountEditTarget, AccountKind, AccountService, SingleAccountKind } from "./account-edit";
 import { ACCOUNT_SERVICE_ICONS } from "./account-service-icons";
 import { DOWNLOAD_SPEED_MAX_SAMPLES, updateDownloadSpeedHistory } from "./download-speed-state";
+import { EMPTY_VALUE } from "./empty-value";
+import { requestExtraction } from "./extraction-request";
 import { createUiLocalizer, normalizeLanguage } from "./i18n";
+import { withPlainDashes } from "./message-text";
+import { computePackageProgressPercent } from "./package-progress";
+import { createPackageToggleState, restorePackageInSnapshot } from "./package-toggle";
+import { describeSpeedLimit, formatSpeedLimitInput, parseSpeedLimitInput, speedLimitTogglePatch, stepSpeedLimitKbps } from "./speed-limit";
+import { StatusLanguageProvider } from "./status-language";
+import { resolveItemStatus } from "../shared/status-format";
+import { isExtractedPhase } from "../shared/status-model";
 import { runLocalBackupExport, runLocalBackupImport, type BackupPassphraseMode } from "./backup-flow";
 import type { DownloadSpeedHistoryState } from "./download-speed-state";
 import { extractHoster, formatDateTime, formatSpeedMbps, humanSize, providerLabels } from "./download-format";
@@ -192,6 +202,7 @@ export function applyAuthoritativeAccountUpdate(
   return {
     ...current,
     settings: update.settings,
+    effectiveSpeedLimit: undefined,
     ...(update.accounts ? { accounts: update.accounts } : {}),
     ...(nextSettingsVersion !== undefined ? { settingsVersion: nextSettingsVersion } : {})
   };
@@ -219,7 +230,8 @@ export function mergeSnapshotWireState(master: UiSnapshot, wireState: UiSnapshot
       settings: master.settings,
       accounts: master.accounts,
       accountRuntime: master.accountRuntime,
-      settingsVersion: master.settingsVersion
+      settingsVersion: master.settingsVersion,
+      effectiveSpeedLimit: undefined
     }
     : {};
   if (wireState.payloadKind !== "delta") {
@@ -712,14 +724,14 @@ export function createDiscardedSettingsState(settings: RendererSettings, themeCh
   return {
     draft: createSettingsDraft(settings),
     themeChoice,
-    speedLimitInput: formatMbpsInputFromKbps(settings.speedLimitKbps),
+    speedLimitInput: formatSpeedLimitInput(settings.speedLimitKbps),
     scheduleSpeedInputs: Object.fromEntries(
-      (settings.bandwidthSchedules || []).map((schedule) => [schedule.id, formatMbpsInputFromKbps(schedule.speedLimitKbps)])
+      (settings.bandwidthSchedules || []).map((schedule) => [schedule.id, formatSpeedLimitInput(schedule.speedLimitKbps)])
     )
   };
 }
 
-export function resolveSettingsSaveCompletion(revisionAtStart: number, currentRevision: number): {
+export function resolveSettingsSaveCompletion(revisionAtStart: number, currentRevision: number, language: AppLanguage = "de"): {
   saveState: Extract<SettingsSaveState, "saved" | "dirty">;
   applyPersistedTheme: boolean;
   toast: string;
@@ -727,7 +739,7 @@ export function resolveSettingsSaveCompletion(revisionAtStart: number, currentRe
   const unchanged = revisionAtStart === currentRevision;
   return unchanged
     ? { saveState: "saved", applyPersistedTheme: true, toast: "Einstellungen gespeichert" }
-    : { saveState: "dirty", applyPersistedTheme: false, toast: "Zwischenstand gespeichert – weitere Änderungen sind ungespeichert" };
+    : { saveState: "dirty", applyPersistedTheme: false, toast: language === "en" ? "Progress saved - additional changes remain unsaved" : "Zwischenstand gespeichert - weitere Änderungen sind ungespeichert" };
 }
 
 export function captureSettingsSaveIntent<T>(revision: number, draft: T): { revision: number; draft: T } {
@@ -1932,27 +1944,28 @@ function sortPackageOrderByHoster(order: string[], packages: Record<string, Pack
   return sorted;
 }
 
-function sortPackageOrderByProgress(order: string[], packages: Record<string, PackageEntry>, items: Record<string, DownloadItem>, descending: boolean): string[] {
-  const sorted = [...order];
-  sorted.sort((a, b) => {
-    const progressA = computePackageProgress(packages[a], items);
-    const progressB = computePackageProgress(packages[b], items);
-    const cmp = progressA - progressB;
+export function sortPackageOrderByProgress(order: string[], packages: Record<string, PackageEntry>, items: Record<string, DownloadItem>, descending: boolean): string[] {
+  const percentById = new Map(order.map((id) => {
+    const pkg = packages[id];
+    const packageItems = (pkg?.itemIds ?? []).map((itemId) => items[itemId]).filter((item): item is DownloadItem => Boolean(item));
+    return [id, pkg ? computePackageProgressPercent(pkg, packageItems) : 0] as const;
+  }));
+  return [...order].sort((a, b) => {
+    const cmp = percentById.get(a)! - percentById.get(b)!;
     return descending ? -cmp : cmp;
   });
-  return sorted;
 }
 
 export function sortPackageOrderByService(
   order: string[],
   packages: Record<string, PackageEntry>,
   items: Record<string, DownloadItem>,
-  descending: boolean,
-  visibleItemsByPackage: Record<string, readonly DownloadItem[]> = {}
+  descending: boolean
 ): string[] {
   const sorted = [...order];
-  const itemsFor = (packageId: string): readonly DownloadItem[] => visibleItemsByPackage[packageId]
-    ?? (packages[packageId]?.itemIds ?? []).map((id) => items[id]).filter((item): item is DownloadItem => Boolean(item));
+  const itemsFor = (packageId: string): readonly DownloadItem[] => (
+    (packages[packageId]?.itemIds ?? []).map((id) => items[id]).filter((item): item is DownloadItem => Boolean(item))
+  );
   sorted.sort((a, b) => {
     const serviceA = [...new Set(itemsFor(a).map((item) => item.providerLabel || (item.provider ? providerLabels[item.provider] : "")).filter(Boolean))].join(",").toLocaleLowerCase("de-DE");
     const serviceB = [...new Set(itemsFor(b).map((item) => item.providerLabel || (item.provider ? providerLabels[item.provider] : "")).filter(Boolean))].join(",").toLocaleLowerCase("de-DE");
@@ -1962,41 +1975,9 @@ export function sortPackageOrderByService(
   return sorted;
 }
 
-function computePackageProgress(pkg: PackageEntry | undefined, items: Record<string, DownloadItem>): number {
-  if (!pkg) return 0;
-  const ids = pkg.itemIds ?? [];
-  if (ids.length === 0) return 0;
-  let totalDown = 0;
-  let totalSize = 0;
-  for (const id of ids) {
-    const item = items[id];
-    if (!item) continue;
-    totalDown += item.downloadedBytes || 0;
-    totalSize += item.totalBytes || item.downloadedBytes || 0;
-  }
-  return totalSize > 0 ? totalDown / totalSize : 0;
-}
-
 const DEFAULT_COLUMN_ORDER = ["name", "size", "progress", "hoster", "account", "prio", "status", "speed", "availability"];
 const ALL_COLUMN_KEYS = ["name", "size", "progress", "hoster", "account", "prio", "status", "speed", "availability", "added"];
 const COLUMN_DEFS = downloadColumnDefinitions;
-
-function formatMbpsInputFromKbps(kbps: number): string {
-  const mbps = Math.max(0, Number(kbps) || 0) / 1000;
-  return String(Number(mbps.toFixed(2)));
-}
-
-function parseMbpsInput(value: string): number | null {
-  const normalized = String(value || "").trim().replace(/,/g, ".");
-  if (!normalized) {
-    return 0;
-  }
-  const parsed = Number(normalized);
-  if (!Number.isFinite(parsed) || parsed < 0) {
-    return null;
-  }
-  return parsed;
-}
 
 function formatUpdateInstallProgress(progress: UpdateInstallProgress): string {
   if (progress.stage === "downloading") {
@@ -2017,7 +1998,7 @@ function formatUpdateInstallProgress(progress: UpdateInstallProgress): string {
   if (progress.stage === "done") {
     return "Installer gestartet";
   }
-  return `Update-Fehler: ${progress.message}`;
+  return `Update-Fehler: ${withPlainDashes(progress.message)}`;
 }
 
 export function shouldApplyUpdateCheckResult(
@@ -2282,12 +2263,16 @@ const AppAvatarMenu = memo(function AppAvatarMenu({
   );
 });
 
+type MenuSettings = Pick<RendererSettings, "maxParallel" | "speedLimitEnabled" | "speedLimitKbps">;
+
 interface AppMenuBarProps {
+  language: AppLanguage;
   openMenu: string | null;
   openSubmenu: string | null;
   maxParallel: number;
   speedLimitEnabled: boolean;
   speedLimitInput: string;
+  speedLimitStatus: string;
   supportTraceEnabled: boolean;
   onSetOpenMenu: (menu: string | null) => void;
   onSetOpenSubmenu: (submenu: string | null) => void;
@@ -2305,7 +2290,7 @@ interface AppMenuBarProps {
   onStepMaxParallel: (delta: number) => void;
   onToggleSpeedLimit: (enabled: boolean) => void;
   onChangeSpeedLimitInput: (value: string) => void;
-  onBlurSpeedLimitInput: () => void;
+  onCommitSpeedLimitInput: (value: string) => void;
   onStepSpeedLimit: (delta: number) => void;
   onOpenMcp: () => void;
   onExportSupportBundle: () => void;
@@ -2315,12 +2300,27 @@ interface AppMenuBarProps {
   onCheckUpdates: () => void;
 }
 
+function MenuSpinnerArrows({ disabled = false, downLabel, onStep, upLabel }: { disabled?: boolean; downLabel: string; onStep: (direction: number) => void; upLabel: string }): ReactElement {
+  return (
+    <div className="menu-spinner-arrows">
+      <button aria-label={upLabel} disabled={disabled} onClick={() => onStep(1)} type="button">
+        <svg aria-hidden="true" height="5" viewBox="0 0 8 5" width="8"><path d="M0 5 4 0l4 5z" fill="currentColor" /></svg>
+      </button>
+      <button aria-label={downLabel} disabled={disabled} onClick={() => onStep(-1)} type="button">
+        <svg aria-hidden="true" height="5" viewBox="0 0 8 5" width="8"><path d="M0 0h8L4 5z" fill="currentColor" /></svg>
+      </button>
+    </div>
+  );
+}
+
 const AppMenuBar = memo(function AppMenuBar({
+  language,
   openMenu,
   openSubmenu,
   maxParallel,
   speedLimitEnabled,
   speedLimitInput,
+  speedLimitStatus,
   supportTraceEnabled,
   onSetOpenMenu,
   onSetOpenSubmenu,
@@ -2338,7 +2338,7 @@ const AppMenuBar = memo(function AppMenuBar({
   onStepMaxParallel,
   onToggleSpeedLimit,
   onChangeSpeedLimitInput,
-  onBlurSpeedLimitInput,
+  onCommitSpeedLimitInput,
   onStepSpeedLimit,
   onOpenMcp,
   onExportSupportBundle,
@@ -2427,33 +2427,43 @@ const AppMenuBar = memo(function AppMenuBar({
                 value={maxParallel}
                 onChange={(e) => onChangeMaxParallel(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
               />
-              <div className="menu-spinner-arrows">
-                <button onClick={() => onStepMaxParallel(1)}>&#9650;</button>
-                <button onClick={() => onStepMaxParallel(-1)}>&#9660;</button>
-              </div>
+              <MenuSpinnerArrows
+                downLabel={language === "en" ? "Fewer simultaneous downloads" : "Weniger gleichzeitige Downloads"}
+                onStep={onStepMaxParallel}
+                upLabel={language === "en" ? "More simultaneous downloads" : "Mehr gleichzeitige Downloads"}
+              />
             </div>
             <span />
 
-            <span>Geschwindigkeitslimit</span>
+            <span id="menu-speed-label">{language === "en" ? "Speed limit" : "Geschwindigkeitslimit"}</span>
             <input
+              aria-describedby="menu-speed-status"
+              aria-labelledby="menu-speed-label"
               type="checkbox"
               checked={speedLimitEnabled}
               onChange={(e) => onToggleSpeedLimit(e.target.checked)}
             />
             <div className={`menu-spinner${!speedLimitEnabled ? " disabled" : ""}`}>
               <input
+                aria-describedby="menu-speed-status"
+                aria-label={language === "en" ? "Maximum speed in MB/s" : "Höchstgeschwindigkeit in MB/s"}
+                disabled={!speedLimitEnabled}
                 type="text"
                 inputMode="decimal"
                 value={speedLimitInput}
                 onChange={(e) => onChangeSpeedLimitInput(e.target.value)}
-                onBlur={onBlurSpeedLimitInput}
+                onBlur={(e) => onCommitSpeedLimitInput(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") onCommitSpeedLimitInput(e.currentTarget.value); }}
               />
-              <div className="menu-spinner-arrows">
-                <button onClick={() => onStepSpeedLimit(1)}>&#9650;</button>
-                <button onClick={() => onStepSpeedLimit(-1)}>&#9660;</button>
-              </div>
+              <MenuSpinnerArrows
+                disabled={!speedLimitEnabled}
+                downLabel={language === "en" ? "Lower limit" : "Limit senken"}
+                onStep={onStepSpeedLimit}
+                upLabel={language === "en" ? "Raise limit" : "Limit erhöhen"}
+              />
             </div>
             <span className="menu-speed-unit">MB/s</span>
+            <p className="menu-speed-status" id="menu-speed-status">{speedLimitStatus}</p>
           </div>
         </div>
       </div>
@@ -2542,7 +2552,7 @@ export function App(): ReactElement {
   const [updateInstallProgress, setUpdateInstallProgress] = useState<UpdateInstallProgress | null>(null);
   const [settingsDraft, setSettingsDraft] = useState<RendererSettingsDraft>(() => createSettingsDraft(emptySnapshot().settings));
   const [settingsThemeChoice, setSettingsThemeChoice] = useState<SettingsThemeChoice>(emptySnapshot().settings.themePreference);
-  const [speedLimitInput, setSpeedLimitInput] = useState(() => formatMbpsInputFromKbps(emptySnapshot().settings.speedLimitKbps));
+  const [speedLimitInput, setSpeedLimitInput] = useState(() => formatSpeedLimitInput(emptySnapshot().settings.speedLimitKbps));
   const [scheduleSpeedInputs, setScheduleSpeedInputs] = useState<Record<string, string>>({});
   const [settingsDirty, setSettingsDirty] = useState(false);
   const [settingsSaveState, setSettingsSaveState] = useState<SettingsSaveState>("clean");
@@ -2552,6 +2562,7 @@ export function App(): ReactElement {
   const [scheduleStartDay, setScheduleStartDay] = useState<DailyScheduleStartDay>("today");
   const [scheduleCountdown, setScheduleCountdown] = useState("");
   const [runtimeNow, setRuntimeNow] = useState(() => Date.now());
+  const [localHour, setLocalHour] = useState(() => new Date().getHours());
   const updateCheckGenerationRef = useRef(0);
   const dismissedUpdateTagRef = useRef("");
   const settingsDirtyRef = useRef(false);
@@ -2573,6 +2584,7 @@ export function App(): ReactElement {
     localizerRef.current?.setLanguage(normalizeLanguage(settingsDraft.language));
   }, [settingsDraft.language]);
   const panelDirtyRevisionRef = useRef(0);
+  const menuSettingRevisionsRef = useRef<Partial<Record<keyof MenuSettings, number>>>({});
   const latestStateRef = useRef<UiSnapshot | null>(null);
   const masterSnapshotRef = useRef<UiSnapshot | null>(null);
   const snapshotRef = useRef(snapshot);
@@ -2597,6 +2609,7 @@ export function App(): ReactElement {
     systemTheme.addEventListener("change", onSystemThemeChange);
     return () => systemTheme.removeEventListener("change", onSystemThemeChange);
   }, []);
+  const uiLanguage = normalizeLanguage(settingsDraft.language);
   const tabRef = useRef(tab);
   tabRef.current = tab;
   const stateFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -2630,9 +2643,12 @@ export function App(): ReactElement {
   const collectorEnrichmentRequestsRef = useRef(new Map<string, ReturnType<typeof beginCollectorEnrichment>>());
   const importCollectorTextRef = useRef<(rawText: string, source?: CollectorImportSource) => Promise<void>>(() => Promise.resolve());
   const activeTabRef = useRef<Tab>(tab);
+  const flushPendingSnapshotRef = useRef<() => void>(() => {});
   const packageOrderRef = useRef<string[]>([]);
   const packageOrderStateRef = useRef(createPackageOrderState());
+  const packageToggleStateRef = useRef(createPackageToggleState());
   const [collapsedPackages, setCollapsedPackages] = useState<Record<string, boolean>>(() => readPersistedCollapsedPackages());
+  const collapsedPackageIdsRef = useRef<string[]>([]);
   const snapshotCoordinatorRef = useRef<SnapshotBootstrapCoordinator | null>(null);
   const removedRevisionRef = useRef(0);
   const pendingDeleteCountsRef = useRef(new Map<string, number>());
@@ -2794,8 +2810,11 @@ export function App(): ReactElement {
   collectorPackagesRef.current = collectorPackages;
   collapsedCollectorPackageIdsRef.current = collapsedCollectorPackageIds;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     activeTabRef.current = tab;
+    if (tab === "downloads") {
+      flushPendingSnapshotRef.current();
+    }
   }, [tab]);
 
   useEffect(() => {
@@ -2803,8 +2822,18 @@ export function App(): ReactElement {
   }, [snapshot.session.packageOrder]);
 
   useEffect(() => {
-    setSpeedLimitInput(formatMbpsInputFromKbps(settingsDraft.speedLimitKbps));
+    const kbps = settingsDraft.speedLimitKbps;
+    setSpeedLimitInput((current) => parseSpeedLimitInput(current) === kbps ? current : formatSpeedLimitInput(kbps));
   }, [settingsDraft.speedLimitKbps]);
+
+  const hasActiveSpeedRules = (snapshot.settings.bandwidthSchedules ?? []).some((rule) => rule.enabled);
+  useEffect(() => {
+    if (!hasActiveSpeedRules) return;
+    const update = (): void => setLocalHour(new Date().getHours());
+    update();
+    const timer = setInterval(update, 30_000);
+    return () => clearInterval(timer);
+  }, [hasActiveSpeedRules]);
 
   useEffect(() => {
     const schedMs = snapshot.settings.dailyStartEnabled
@@ -2845,7 +2874,7 @@ export function App(): ReactElement {
   }, [tab]);
 
   const showToast = useCallback((message: string, timeoutMs = 2200): void => {
-    setStatusToast(message);
+    setStatusToast(withPlainDashes(message));
     if (toastTimerRef.current) { clearTimeout(toastTimerRef.current); }
     toastTimerRef.current = setTimeout(() => {
       setStatusToast("");
@@ -3068,7 +3097,7 @@ export function App(): ReactElement {
       stateFlushTimerRef.current = null;
       stateFlushRafRef.current = null;
       if (!latestStateRef.current) return;
-      const next = latestStateRef.current;
+      const next = packageToggleStateRef.current.accept(latestStateRef.current);
       latestStateRef.current = null;
       lastStreamCommitAtRef.current = typeof performance !== "undefined" ? performance.now() : Date.now();
       const packageOrder = packageOrderStateRef.current.accept(next.session.packageOrder);
@@ -3080,6 +3109,12 @@ export function App(): ReactElement {
       }
       lastCheckedSettingsObj = next.settings;
       lastCheckedSettingsVersion = next.settingsVersion;
+    };
+    flushPendingSnapshotRef.current = () => {
+      if (stateFlushTimerRef.current === null && stateFlushRafRef.current === null) return;
+      if (stateFlushTimerRef.current !== null) clearTimeout(stateFlushTimerRef.current);
+      if (stateFlushRafRef.current !== null) cancelAnimationFrame(stateFlushRafRef.current);
+      flushLatestSnapshot();
     };
     const applyStreamSnapshot = (rawMerged: UiSnapshot, structuralChange = false): void => {
       const merged = pendingDeleteCountsRef.current.size > 0
@@ -3274,6 +3309,7 @@ export function App(): ReactElement {
       if (unsubClipboard) { unsubClipboard(); }
       if (unsubUpdateInstallProgress) { unsubUpdateInstallProgress(); }
       retrySnapshotBootstrapRef.current = () => {};
+      flushPendingSnapshotRef.current = () => {};
     };
   }, [clearImportQueueFocusListener]);
 
@@ -3339,13 +3375,26 @@ export function App(): ReactElement {
     return preservePackageOrderForDisplay(packages);
   }, [packages]);
 
+  const effectiveCollapsedPackages = useMemo(() => reconcileDownloadCollapsedPackages(
+    collapsedPackages,
+    snapshot.session.packageOrder,
+    snapshot.session.packages,
+    snapshot.settings.collapseNewPackages,
+    snapshotBootstrapStatus.phase === "ready"
+  ), [collapsedPackages, snapshot.session.packageOrder, snapshot.session.packages, snapshot.settings.collapseNewPackages, snapshotBootstrapStatus.phase]);
+
   const collapsedPackageIds = useMemo(() => {
     const ids: string[] = [];
-    for (const id in collapsedPackages) {
-      if (collapsedPackages[id]) ids.push(id);
+    for (const id in effectiveCollapsedPackages) {
+      if (effectiveCollapsedPackages[id]) ids.push(id);
     }
+    const previous = collapsedPackageIdsRef.current;
+    if (previous.length === ids.length && previous.every((id, index) => id === ids[index])) {
+      return previous;
+    }
+    collapsedPackageIdsRef.current = ids;
     return ids;
-  }, [collapsedPackages]);
+  }, [effectiveCollapsedPackages]);
 
   const downloadsViewCore = useMemo(() => buildDownloadsViewModel({
     packageOrder: visiblePackages.map((entry) => entry.id),
@@ -3389,9 +3438,12 @@ export function App(): ReactElement {
     void loadAllDebridHostInfo(true);
   }, [settingsSubTab, hasSavedAllDebridAccount, snapshot.settings.allDebridUseWebLogin, loadAllDebridHostInfo]);
 
-  const allPackagesCollapsed = useMemo(() => (
-    packages.length > 0 && packages.every((pkg) => collapsedPackages[pkg.id])
-  ), [packages, collapsedPackages]);
+  const allPackagesCollapsed = useMemo(() => {
+    const rows = downloadsViewCore.packageRows;
+    return rows.length > 0
+      ? rows.every((row) => row.collapsed)
+      : packages.length > 0 && packages.every((pkg) => effectiveCollapsedPackages[pkg.id]);
+  }, [downloadsViewCore.packageRows, effectiveCollapsedPackages, packages]);
 
   const configuredProviders = useMemo(() => getActiveProvidersFromSettings(settingsDraft), [settingsDraft]);
 
@@ -3890,7 +3942,7 @@ export function App(): ReactElement {
     try {
       await performQuickAction(async () => {
         const result = await persistDraftSettings(themeChoiceAtStart, saveIntent, writeOnlyFieldsAtStart);
-        const completion = resolveSettingsSaveCompletion(revisionAtStart, settingsDraftRevisionRef.current);
+        const completion = resolveSettingsSaveCompletion(revisionAtStart, settingsDraftRevisionRef.current, uiLanguage);
         if (completion.applyPersistedTheme) {
           applyTheme(resolveSettingsThemeChoice(
             themeChoiceAtStart,
@@ -4003,6 +4055,18 @@ export function App(): ReactElement {
     ));
   };
 
+  const updateAllSnapshots = (apply: (current: UiSnapshot) => UiSnapshot): void => {
+    snapshotCoordinatorRef.current?.mutate(apply);
+    snapshotRef.current = apply(snapshotRef.current);
+    if (masterSnapshotRef.current) {
+      masterSnapshotRef.current = apply(masterSnapshotRef.current);
+    }
+    if (latestStateRef.current) {
+      latestStateRef.current = apply(latestStateRef.current);
+    }
+    setSnapshot(apply);
+  };
+
   const commitAuthoritativeAccountSnapshot = (
     settings: RendererSettings,
     accounts?: RendererAccount[],
@@ -4013,21 +4077,13 @@ export function App(): ReactElement {
       accounts,
       settingsVersion
     });
-    snapshotCoordinatorRef.current?.mutate(apply);
-    snapshotRef.current = apply(snapshotRef.current);
-    if (masterSnapshotRef.current) {
-      masterSnapshotRef.current = apply(masterSnapshotRef.current);
-    }
-    if (latestStateRef.current) {
-      latestStateRef.current = apply(latestStateRef.current);
-    }
-    setSnapshot(apply);
+    updateAllSnapshots(apply);
     applyPersistedSettings(settings);
   };
 
   const syncLiveProviderUsageSettings = (result: RendererSettings): void => {
     persistedSettingsRef.current = result;
-    setSnapshot((prev) => ({ ...prev, settings: result }));
+    setSnapshot((prev) => ({ ...prev, settings: result, effectiveSpeedLimit: undefined }));
     if (!settingsDirtyRef.current) {
       applyPersistedSettings(result);
       return;
@@ -4295,15 +4351,7 @@ export function App(): ReactElement {
         const apply = (current: UiSnapshot): UiSnapshot => applyAuthoritativeAccountUpdate(current, {
           settings: mergeAccountToggleSettings(current.settings, result)
         });
-        snapshotCoordinatorRef.current?.mutate(apply);
-        snapshotRef.current = apply(snapshotRef.current);
-        if (masterSnapshotRef.current) {
-          masterSnapshotRef.current = apply(masterSnapshotRef.current);
-        }
-        if (latestStateRef.current) {
-          latestStateRef.current = apply(latestStateRef.current);
-        }
-        setSnapshot(apply);
+        updateAllSnapshots(apply);
         setSettingsDraft((current) => mergeAccountToggleSettings(current, result));
         return result;
       }
@@ -4362,11 +4410,11 @@ export function App(): ReactElement {
       const checkedStatus = row.accountId ? snapshot.settings.debridAccountStatuses?.[row.accountId] : undefined;
       const username = rows.length === 1
         ? resolveAccountUsername(row.username, checkedStatus?.username || checkedStatus?.email)
-        : "—";
+        : EMPTY_VALUE;
       const confirmed = await askConfirmPrompt({
         title: rows.length === 1 ? `${row.hosterLabel} entfernen` : `${rows.length} Accounts entfernen`,
         message: rows.length === 1
-          ? `Soll ${row.hosterLabel}${username !== "—" ? ` (${username})` : ""} wirklich entfernt werden?`
+          ? `Soll ${row.hosterLabel}${username !== EMPTY_VALUE ? ` (${username})` : ""} wirklich entfernt werden?`
           : `Sollen die ausgewählten ${rows.length} Accounts wirklich entfernt werden?`,
         confirmLabel: "Entfernen",
         danger: true
@@ -4712,19 +4760,6 @@ export function App(): ReactElement {
     });
   };
 
-  const collapseNewPackages = async (existingIds: Set<string>): Promise<void> => {
-    const fresh = await window.rd.getSnapshot();
-    const newIds = Object.keys(fresh.session.packages).filter((id) => !existingIds.has(id));
-    if (newIds.length > 0) {
-      setCollapsedPackages((prev) => {
-        const next = { ...prev };
-        for (const id of newIds) { next[id] = true; }
-        writePersistedCollapsedPackages(next);
-        return next;
-      });
-    }
-  };
-
   const mergeCollectorResult = (result: CollectorInspectionResult, enrichment = false): boolean => {
     const current = collectorPackagesRef.current;
     const decision = mergeCollectorPackagesWithinCapacity(current, result.packages, enrichment);
@@ -5030,7 +5065,6 @@ export function App(): ReactElement {
       return;
     }
     await performQuickAction(async () => {
-      const existingIds = new Set(Object.keys(snapshotRef.current.session.packages));
       const result = await window.rd.addLinks({ rawText: serializeCollectorPackages(transferable), packageName: "" });
       if (result.addedLinks !== linkIds.size) {
         showToast(`${result.addedLinks} von ${linkIds.size} Link(s) übergeben; Sammlung bleibt erhalten`, 3200);
@@ -5042,9 +5076,6 @@ export function App(): ReactElement {
       reconcileCollectorDependentState(nextCollectorPackages);
       setTab("downloads");
       showToast(`${result.addedPackages} Paket(e), ${result.addedLinks} Link(s) übergeben`);
-      if (snapshotRef.current.settings.collapseNewPackages) {
-        await collapseNewPackages(existingIds);
-      }
     }, (error) => {
       const message = `Übergabe fehlgeschlagen: ${String(error)}`;
       setCollectorError(message);
@@ -5093,7 +5124,6 @@ export function App(): ReactElement {
     if (hasDlc) {
       try {
         const mode = tabRef.current === "collector" ? "collector" : "downloads";
-        const existingIds = new Set(Object.keys(snapshotRef.current.session.packages));
         const routed = await routeDroppedDlcFiles(files, mode, window.rd.getPathForDroppedFile, {
           addContainers: window.rd.addContainers,
           inspectContainers: (filePaths) => importCollectorContainers(filePaths)
@@ -5103,7 +5133,6 @@ export function App(): ReactElement {
         } else if (routed.kind === "downloads" && routed.result.addedLinks > 0) {
           setTab("downloads");
           showToast(`Drag-and-Drop: ${routed.result.addedPackages} Paket(e), ${routed.result.addedLinks} Link(s)`);
-          if (snapshotRef.current.settings.collapseNewPackages) { await collapseNewPackages(existingIds); }
         } else if (routed.kind === "downloads") {
           showToast("Keine gültigen Links in den DLC-Dateien gefunden", 3000);
         }
@@ -5180,6 +5209,13 @@ export function App(): ReactElement {
     input.click();
   };
 
+  const markSettingsDirty = (): void => {
+    settingsDraftRevisionRef.current += 1;
+    panelDirtyRevisionRef.current += 1;
+    settingsDirtyRef.current = true;
+    setSettingsDirty(true);
+    setSettingsSaveState("dirty");
+  };
   const setBool = (key: keyof RendererSettingsDraft, value: boolean): void => {
     settingsDraftRevisionRef.current += 1;
     panelDirtyRevisionRef.current += 1;
@@ -5205,16 +5241,6 @@ export function App(): ReactElement {
     setSettingsSaveState("dirty");
     setSettingsDraft((prev) => ({ ...prev, [key]: value }));
   };
-  const setSpeedLimitMbps = (value: number): void => {
-    const mbps = Number.isFinite(value) ? Math.max(0, value) : 0;
-    settingsDraftRevisionRef.current += 1;
-    panelDirtyRevisionRef.current += 1;
-    settingsDirtyRef.current = true;
-    setSettingsDirty(true);
-    setSettingsSaveState("dirty");
-    setSettingsDraft((prev) => ({ ...prev, speedLimitKbps: Math.round(mbps * 1000) }));
-  };
-
   const performQuickAction = async (
     action: () => Promise<unknown>,
     onError?: (error: unknown) => void
@@ -5367,8 +5393,9 @@ export function App(): ReactElement {
   const onPackageToggleCollapse = useCallback((packageId: string): void => {
     setDownloadDisclosureRevision((current) => current + 1);
     setCollapsedPackages((prev) => {
-      const nextCollapsed = !(prev[packageId] ?? false);
-      const next = { ...prev, [packageId]: nextCollapsed };
+      const { session, settings } = snapshotRef.current;
+      const current = reconcileDownloadCollapsedPackages(prev, session.packageOrder, session.packages, settings.collapseNewPackages);
+      const next = { ...current, [packageId]: !current[packageId] };
       writePersistedCollapsedPackages(next);
       return next;
     });
@@ -5461,94 +5488,16 @@ export function App(): ReactElement {
   }, [commitPackageOrder, selectedIds, snapshot.session.packages]);
 
   const onPackageToggle = useCallback((packageId: string): void => {
-    let previousEnabled: boolean | null = null;
-    setSnapshot((prev) => {
-      const pkg = prev.session.packages[packageId];
-      if (!pkg) {
-        return prev;
-      }
-      previousEnabled = pkg.enabled;
-      const nextEnabled = !pkg.enabled;
-      const nextItems = { ...prev.session.items };
-      if (!nextEnabled) {
-        for (const itemId of pkg.itemIds) {
-          const item = nextItems[itemId];
-          if (!item) {
-            continue;
-          }
-          if (item.status === "queued" || item.status === "reconnect_wait") {
-            nextItems[itemId] = {
-              ...item,
-              fullStatus: "Paket gestoppt",
-              updatedAt: Date.now()
-            };
-          }
-        }
-      } else {
-        for (const itemId of pkg.itemIds) {
-          const item = nextItems[itemId];
-          if (!item) {
-            continue;
-          }
-          if (item.status === "queued" && item.fullStatus === "Paket gestoppt") {
-            nextItems[itemId] = {
-              ...item,
-              fullStatus: "Wartet",
-              updatedAt: Date.now()
-            };
-          }
-        }
-      }
-      const nextPkgStatus = !nextEnabled
-        ? (pkg.status === "downloading" || pkg.status === "extracting" ? "paused" : pkg.status)
-        : (pkg.status === "paused" ? "queued" : pkg.status);
-      const nextSnapshot: UiSnapshot = {
-        ...prev,
-        session: {
-          ...prev.session,
-          items: nextItems,
-          packages: {
-            ...prev.session.packages,
-            [packageId]: {
-              ...pkg,
-              enabled: nextEnabled,
-              status: nextPkgStatus,
-              updatedAt: Date.now()
-            }
-          },
-          updatedAt: Date.now()
-        }
-      };
-      latestStateRef.current = nextSnapshot;
-      return nextSnapshot;
-    });
-    void window.rd.togglePackage(packageId).catch((error) => {
-      if (previousEnabled !== null) {
-        const revertedEnabled = previousEnabled;
-        setSnapshot((prev) => {
-          const pkg = prev.session.packages[packageId];
-          if (!pkg) {
-            return prev;
-          }
-          const revertedSnapshot: UiSnapshot = {
-            ...prev,
-            session: {
-              ...prev.session,
-              packages: {
-                ...prev.session.packages,
-                [packageId]: {
-                  ...pkg,
-                  enabled: revertedEnabled,
-                  status: revertedEnabled && pkg.status === "paused" ? "queued" : pkg.status,
-                  updatedAt: Date.now()
-                }
-              },
-              updatedAt: Date.now()
-            }
-          };
-          latestStateRef.current = revertedSnapshot;
-          return revertedSnapshot;
-        });
+    const pkg = snapshotRef.current.session.packages[packageId];
+    if (!pkg) return;
+    const request = packageToggleStateRef.current.begin(packageId, !pkg.enabled);
+    snapshotRef.current = packageToggleStateRef.current.project(snapshotRef.current);
+    setSnapshot((prev) => packageToggleStateRef.current.project(prev));
+    void window.rd.togglePackage(packageId).then(() => {
+      packageToggleStateRef.current.confirm(packageId, request);
+    }, (error) => {
+      if (packageToggleStateRef.current.reject(packageId, request)) {
+        setSnapshot((prev) => restorePackageInSnapshot(prev, masterSnapshotRef.current, packageId));
       }
       showToast(`Paket-Umschalten fehlgeschlagen: ${String(error)}`, 2400);
     });
@@ -5588,7 +5537,7 @@ export function App(): ReactElement {
   const visibleOrderIds = downloadsViewCore.visibleRowIds;
 
   // Keep a ref of the currently VISIBLE ids so the (deps-[]) Ctrl+A keyboard
-  // handler can select exactly what the user sees — not the whole unfiltered map.
+  // handler can select exactly what the user sees - not the whole unfiltered map.
   const visibleOrderIdsRef = useRef<string[]>(visibleOrderIds);
   visibleOrderIdsRef.current = visibleOrderIds;
 
@@ -5711,7 +5660,7 @@ export function App(): ReactElement {
       for (let index = 0; index < schedules.length; index += 1) {
         const schedule = schedules[index];
         const key = schedule.id || `schedule-${index}`;
-        const normalized = formatMbpsInputFromKbps(schedule.speedLimitKbps);
+        const normalized = formatSpeedLimitInput(schedule.speedLimitKbps);
         if (syncFromSettings || !Object.prototype.hasOwnProperty.call(prev, key)) {
           next[key] = normalized;
           if (prev[key] !== normalized) {
@@ -5730,14 +5679,10 @@ export function App(): ReactElement {
   }, [schedules, settingsDirty]);
 
   const addSchedule = (): void => {
-    settingsDraftRevisionRef.current += 1;
-    panelDirtyRevisionRef.current += 1;
-    settingsDirtyRef.current = true;
-    setSettingsDirty(true);
-    setSettingsSaveState("dirty");
+    markSettingsDirty();
     setSettingsDraft((prev) => ({
       ...prev,
-      bandwidthSchedules: [...(prev.bandwidthSchedules ?? []), { id: createScheduleId(), startHour: 0, endHour: 8, speedLimitKbps: 0, enabled: true }]
+      bandwidthSchedules: [...(prev.bandwidthSchedules ?? []), { id: createScheduleId(), startHour: 0, endHour: 8, speedLimitKbps: prev.speedLimitKbps, enabled: false }]
     }));
   };
   const removeSchedule = (idx: number): void => {
@@ -6174,12 +6119,11 @@ export function App(): ReactElement {
               baseOrder,
               snapshot.session.packages,
               snapshot.session.items,
-              nextDescending,
-              Object.fromEntries(downloadsViewCore.packageRows.map((row) => [row.package.id, row.items]))
+              nextDescending
             )
             : sortPackageOrderByName(baseOrder, snapshot.session.packages, nextDescending);
     commitPackageOrder(sorted);
-  }, [commitPackageOrder, downloadsSortColumn, downloadsSortDescending, downloadsViewCore.packageRows, snapshot.session.items, snapshot.session.packageOrder, snapshot.session.packages]);
+  }, [commitPackageOrder, downloadsSortColumn, downloadsSortDescending, snapshot.session.items, snapshot.session.packageOrder, snapshot.session.packages]);
 
   const clearDownloadQueue = useCallback((): void => {
     void performQuickAction(async () => {
@@ -6648,13 +6592,27 @@ export function App(): ReactElement {
     onRemoveSelected: () => collectorActionsImplRef.current.onRemoveSelected()
   }), []);
 
+  const enforcedLimit = snapshot.session.running ? snapshot.effectiveSpeedLimit : undefined;
+  const enforcedKbps = enforcedLimit?.kbps ?? 0;
+  const enforcedSource = enforcedLimit?.source;
+  const enforcedRuleId = enforcedLimit?.ruleId;
+  const speedLimitStatus = useMemo(
+    () => describeSpeedLimit(
+      snapshot.settings,
+      localHour,
+      uiLanguage,
+      enforcedSource && { kbps: enforcedKbps, source: enforcedSource, ruleId: enforcedRuleId }
+    ),
+    [enforcedKbps, enforcedRuleId, enforcedSource, localHour, snapshot.settings, uiLanguage]
+  );
   const settingsForms = useMemo(() => (tab === "settings" ? buildSettingsForms({
     settings: settingsDraft,
     speedLimitInput,
+    speedLimitStatus,
     scheduleSpeedInputs,
     themeChoice: settingsThemeChoice,
     proxyProbe: snapshot.networkProxyProbe
-  }) : null), [scheduleSpeedInputs, settingsDraft, settingsThemeChoice, speedLimitInput, snapshot.networkProxyProbe, tab]);
+  }) : null), [scheduleSpeedInputs, settingsDraft, settingsThemeChoice, speedLimitInput, speedLimitStatus, snapshot.networkProxyProbe, tab]);
   const settingsFormModel: SettingsFormViewModel | null = settingsForms ? settingsForms[settingsSubTab] : null;
 
   const accountRowViewId = (row: AccountTableRow): string => buildAccountRowId(
@@ -6771,7 +6729,7 @@ export function App(): ReactElement {
       const outcomes = (runtime?.successes || 0) + (runtime?.failures || 0);
       const successRateText = outcomes > 0
         ? `${Math.round(((runtime?.successes || 0) / outcomes) * 100)} % (${runtime?.successes || 0}/${outcomes})`
-        : "—";
+        : EMPTY_VALUE;
       const lastUsedAt = runtime?.lastUsedAt || null;
       let lastUsedText = "Noch nicht in dieser Sitzung";
       if (lastUsedAt) {
@@ -6784,7 +6742,7 @@ export function App(): ReactElement {
               ? `vor ${Math.floor(ageSeconds / 3600)} Std.`
               : formatDateTime(lastUsedAt);
       }
-      let cooldownText = "—";
+      let cooldownText = EMPTY_VALUE;
       if (runtime?.cooldownUntil && runtime.cooldownUntil > runtimeNow) {
         const seconds = Math.max(1, Math.ceil((runtime.cooldownUntil - runtimeNow) / 1000));
         const duration = seconds < 60
@@ -6814,7 +6772,7 @@ export function App(): ReactElement {
         id: viewId,
         providerLabel: row.hosterLabel,
         modeLabel: row.modeLabel,
-        identity: projected?.username !== "—" ? projected?.username || "" : projected?.email || "",
+        identity: projected?.username !== EMPTY_VALUE ? projected?.username || "" : projected?.email || "",
         stateLabel: stateLabels[state],
         stateTone: stateTones[state],
         activeDownloads: runtime?.activeDownloads || 0,
@@ -7016,7 +6974,7 @@ export function App(): ReactElement {
   };
 
   const settingsFormActions: SettingsViewActions["form"] = {
-    onChange: (fieldId, value) => {
+    onChange: (fieldId, value, unfinished = false) => {
       const scheduleMatch = /^schedule:(\d+):(startHour|endHour|enabled|speedLimitMbps)$/.exec(fieldId);
       if (scheduleMatch) {
         const index = Number(scheduleMatch[1]);
@@ -7026,6 +6984,8 @@ export function App(): ReactElement {
           if (schedule) {
             const key = schedule.id || `schedule-${index}`;
             setScheduleSpeedInputs((current) => ({ ...current, [key]: String(value) }));
+            const kbps = unfinished ? null : parseSpeedLimitInput(String(value));
+            if (kbps !== null && kbps !== schedule.speedLimitKbps) updateSchedule(index, "speedLimitKbps", kbps);
           }
         } else if (field === "enabled") {
           updateSchedule(index, "enabled", Boolean(value));
@@ -7037,6 +6997,13 @@ export function App(): ReactElement {
       }
       if (fieldId === "speedLimitInput") {
         setSpeedLimitInput(String(value));
+        const kbps = unfinished ? null : parseSpeedLimitInput(String(value));
+        if (kbps !== null && kbps !== settingsDraft.speedLimitKbps) setNum("speedLimitKbps", kbps);
+        return;
+      }
+      if (fieldId === "speedLimitEnabled") {
+        markSettingsDirty();
+        setSettingsDraft((prev) => ({ ...prev, ...speedLimitTogglePatch(Boolean(value), prev.speedLimitKbps) }));
         return;
       }
       if (fieldId === "theme") {
@@ -7083,31 +7050,18 @@ export function App(): ReactElement {
         setText(fieldId as keyof RendererSettingsDraft, String(value));
       }
     },
-    onCommit: (fieldId, value) => {
+    onCommit: (fieldId) => {
       const scheduleMatch = /^schedule:(\d+):speedLimitMbps$/.exec(fieldId);
       if (scheduleMatch) {
         const index = Number(scheduleMatch[1]);
-        const parsed = parseMbpsInput(value);
         const schedule = schedules[index];
         if (!schedule) return;
         const key = schedule.id || `schedule-${index}`;
-        if (parsed === null) {
-          setScheduleSpeedInputs((current) => ({ ...current, [key]: formatMbpsInputFromKbps(schedule.speedLimitKbps) }));
-          return;
-        }
-        const nextKbps = Math.round(parsed * 1000);
-        setScheduleSpeedInputs((current) => ({ ...current, [key]: formatMbpsInputFromKbps(nextKbps) }));
-        updateSchedule(index, "speedLimitKbps", nextKbps);
+        setScheduleSpeedInputs((current) => ({ ...current, [key]: formatSpeedLimitInput(schedule.speedLimitKbps) }));
         return;
       }
       if (fieldId === "speedLimitInput") {
-        const parsed = parseMbpsInput(value);
-        if (parsed === null) {
-          setSpeedLimitInput(formatMbpsInputFromKbps(settingsDraft.speedLimitKbps));
-          return;
-        }
-        setSpeedLimitMbps(parsed);
-        setSpeedLimitInput(formatMbpsInputFromKbps(Math.round(parsed * 1000)));
+        setSpeedLimitInput(formatSpeedLimitInput(settingsDraft.speedLimitKbps));
       }
     },
     onAction: (fieldId) => {
@@ -7405,6 +7359,29 @@ export function App(): ReactElement {
   const handleInstallUpdate = useCallback(() => updateExperienceActionsRef.current.install(), []);
   const handleOpenUpdateDialog = useCallback(() => updateExperienceActionsRef.current.open(), []);
 
+  const persistMenuSettings = (patch: Partial<MenuSettings>): void => {
+    settingsDirtyRef.current = true;
+    const revision = ++settingsDraftRevisionRef.current;
+    const keys = Object.keys(patch) as (keyof MenuSettings)[];
+    const pickKeys = (settings: RendererSettings, selected: readonly (keyof MenuSettings)[]): Partial<MenuSettings> => (
+      Object.fromEntries(selected.map((key) => [key, settings[key]]))
+    );
+    for (const key of keys) menuSettingRevisionsRef.current[key] = revision;
+    setSettingsDraft((prev) => ({ ...prev, ...patch }));
+    void window.rd.updateSettings(patch).then((settings) => {
+      const confirmed = pickKeys(settings, keys);
+      persistedSettingsRef.current = { ...persistedSettingsRef.current, ...confirmed };
+      updateAllSnapshots((current) => ({ ...current, settings: { ...current.settings, ...confirmed }, effectiveSpeedLimit: undefined }));
+    }, (error) => {
+      const latestKeys = keys.filter((key) => menuSettingRevisionsRef.current[key] === revision);
+      const stored = persistedSettingsRef.current;
+      setSettingsDraft((prev) => ({ ...prev, ...pickKeys(stored, latestKeys.filter((key) => prev[key] === patch[key])) }));
+      showToast(`Einstellungen konnten nicht gespeichert werden: ${String(error)}`, 2800);
+    }).finally(() => {
+      if (settingsDraftRevisionRef.current === revision && panelDirtyRevisionRef.current === 0) settingsDirtyRef.current = false;
+    });
+  };
+
   const menuBarHandlersRef = useRef({
     closeMenus,
     onImportQueue: () => { void onImportQueue(); },
@@ -7420,7 +7397,7 @@ export function App(): ReactElement {
     onShowRecentErrors: () => { void onShowRecentErrors(); },
     onRunDebugSetupCheck: () => { void onRunDebugSetupCheck(); },
     onCheckUpdates: () => { void onCheckUpdates(); },
-    speedLimitInput
+    persistMenuSettings
   });
   menuBarHandlersRef.current = {
     closeMenus,
@@ -7437,7 +7414,7 @@ export function App(): ReactElement {
     onShowRecentErrors: () => { void onShowRecentErrors(); },
     onRunDebugSetupCheck: () => { void onRunDebugSetupCheck(); },
     onCheckUpdates: () => { void onCheckUpdates(); },
-    speedLimitInput
+    persistMenuSettings
   };
   const handleCloseMenus = useCallback(() => menuBarHandlersRef.current.closeMenus(), []);
   const handleMenuImportQueue = useCallback(() => menuBarHandlersRef.current.onImportQueue(), []);
@@ -7454,46 +7431,24 @@ export function App(): ReactElement {
   const handleMenuShowRecentErrors = useCallback(() => menuBarHandlersRef.current.onShowRecentErrors(), []);
   const handleMenuRunDebugSetupCheck = useCallback(() => menuBarHandlersRef.current.onRunDebugSetupCheck(), []);
   const handleMenuCheckUpdates = useCallback(() => menuBarHandlersRef.current.onCheckUpdates(), []);
-  const handleMenuChangeMaxParallel = useCallback((val: number) => {
-    settingsDirtyRef.current = true;
-    const rev = ++settingsDraftRevisionRef.current;
-    setSettingsDraft((prev) => ({ ...prev, maxParallel: val }));
-    void window.rd.updateSettings({ maxParallel: val }).finally(() => { if (settingsDraftRevisionRef.current === rev && panelDirtyRevisionRef.current === 0) settingsDirtyRef.current = false; });
-  }, []);
+  const handleMenuChangeMaxParallel = useCallback((maxParallel: number) => menuBarHandlersRef.current.persistMenuSettings({ maxParallel }), []);
   const handleMenuStepMaxParallel = useCallback((delta: number) => {
-    const val = Math.max(1, Math.min(50, settingsDraftRef.current.maxParallel + delta));
-    settingsDirtyRef.current = true;
-    const rev = ++settingsDraftRevisionRef.current;
-    setSettingsDraft((prev) => ({ ...prev, maxParallel: val }));
-    void window.rd.updateSettings({ maxParallel: val }).finally(() => { if (settingsDraftRevisionRef.current === rev && panelDirtyRevisionRef.current === 0) settingsDirtyRef.current = false; });
+    menuBarHandlersRef.current.persistMenuSettings({ maxParallel: Math.max(1, Math.min(50, settingsDraftRef.current.maxParallel + delta)) });
   }, []);
-  const handleMenuToggleSpeedLimit = useCallback((next: boolean) => {
-    settingsDirtyRef.current = true;
-    const rev = ++settingsDraftRevisionRef.current;
-    setSettingsDraft((prev) => ({ ...prev, speedLimitEnabled: next }));
-    void window.rd.updateSettings({ speedLimitEnabled: next }).finally(() => { if (settingsDraftRevisionRef.current === rev && panelDirtyRevisionRef.current === 0) settingsDirtyRef.current = false; });
+  const handleMenuToggleSpeedLimit = useCallback((enabled: boolean) => {
+    menuBarHandlersRef.current.persistMenuSettings(speedLimitTogglePatch(enabled, settingsDraftRef.current.speedLimitKbps, persistedSettingsRef.current.speedLimitKbps));
   }, []);
-  const handleMenuBlurSpeedLimitInput = useCallback(() => {
-    const parsed = parseMbpsInput(menuBarHandlersRef.current.speedLimitInput);
-    if (parsed === null) {
-      setSpeedLimitInput(formatMbpsInputFromKbps(settingsDraftRef.current.speedLimitKbps));
-      return;
-    }
-    const kbps = Math.round(parsed * 1000);
-    settingsDirtyRef.current = true;
-    const rev = ++settingsDraftRevisionRef.current;
-    setSettingsDraft((prev) => ({ ...prev, speedLimitKbps: kbps }));
-    void window.rd.updateSettings({ speedLimitKbps: kbps }).finally(() => { if (settingsDraftRevisionRef.current === rev && panelDirtyRevisionRef.current === 0) settingsDirtyRef.current = false; });
-    setSpeedLimitInput(formatMbpsInputFromKbps(kbps));
+  const handleMenuCommitSpeedLimitInput = useCallback((value: string) => {
+    const shown = settingsDraftRef.current.speedLimitKbps;
+    const kbps = parseSpeedLimitInput(value) ?? shown;
+    setSpeedLimitInput(formatSpeedLimitInput(kbps));
+    const unsaved = panelDirtyRevisionRef.current !== 0 && kbps !== persistedSettingsRef.current.speedLimitKbps;
+    if (kbps !== shown || unsaved) menuBarHandlersRef.current.persistMenuSettings({ speedLimitKbps: kbps });
   }, []);
-  const handleMenuStepSpeedLimit = useCallback((delta: number) => {
-    const cur = (settingsDraftRef.current.speedLimitKbps || 0) / 1024;
-    const next = Math.max(0, Math.floor((cur + delta) * 1024));
-    settingsDirtyRef.current = true;
-    const rev = ++settingsDraftRevisionRef.current;
-    setSettingsDraft((prev) => ({ ...prev, speedLimitKbps: next }));
-    void window.rd.updateSettings({ speedLimitKbps: next }).finally(() => { if (settingsDraftRevisionRef.current === rev && panelDirtyRevisionRef.current === 0) settingsDirtyRef.current = false; });
-    setSpeedLimitInput(formatMbpsInputFromKbps(next));
+  const handleMenuStepSpeedLimit = useCallback((direction: number) => {
+    const shown = settingsDraftRef.current.speedLimitKbps;
+    const kbps = stepSpeedLimitKbps(shown, direction);
+    if (kbps !== shown) menuBarHandlersRef.current.persistMenuSettings({ speedLimitKbps: kbps });
   }, []);
   const handleToggleAvatarMenu = useCallback(() => setAvatarMenuOpen((open) => !open), []);
   const handleCloseAvatarMenu = useCallback(() => setAvatarMenuOpen(false), []);
@@ -7531,7 +7486,7 @@ export function App(): ReactElement {
     );
   }
 
-  return (
+  const runtimeView = (
     <div
       className={`md-runtime-root${dragOver ? " drag-over" : ""}${tab === "settings" ? " settings-active" : ""}`}
       onDragEnter={(event) => {
@@ -7584,11 +7539,12 @@ export function App(): ReactElement {
             />
             <AppMenuBar
               maxParallel={settingsDraft.maxParallel}
-              onBlurSpeedLimitInput={handleMenuBlurSpeedLimitInput}
+              language={uiLanguage}
               onChangeMaxParallel={handleMenuChangeMaxParallel}
               onChangeSpeedLimitInput={setSpeedLimitInput}
               onCheckUpdates={handleMenuCheckUpdates}
               onCloseMenus={handleCloseMenus}
+              onCommitSpeedLimitInput={handleMenuCommitSpeedLimitInput}
               onCreateOnlineBackup={handleMenuCreateOnlineBackup}
               onExportBackup={handleMenuExportBackup}
               onExportSupportBundle={handleMenuExportSupportBundle}
@@ -7612,6 +7568,7 @@ export function App(): ReactElement {
               openSubmenu={openSubmenu}
               speedLimitEnabled={settingsDraft.speedLimitEnabled}
               speedLimitInput={speedLimitInput}
+              speedLimitStatus={speedLimitStatus}
               supportTraceEnabled={supportTraceEnabled}
             />
             <AppAvatarMenu
@@ -7960,7 +7917,7 @@ export function App(): ReactElement {
               const ids = new Set(selectedItemIds);
               if (settingsDraft.confirmDeleteSelection) { setDeleteConfirm({ ids, dontAsk: false }); }
               else { executeDeleteSelection(ids); }
-            }}>Ausgewählte Dateien entfernen ({selectedItemIds.length})</button>
+            }}>{`Ausgewählte Dateien entfernen (${selectedItemIds.length})`}</button>
           )}
           {hasPackages && !contextMenu.itemId && (() => {
             const errorItemIds = getPackageErrorItemIds(selectedPackageIds, snapshot.session.packages, snapshot.session.items);
@@ -7987,10 +7944,13 @@ export function App(): ReactElement {
           {hasPackages && !multi && (() => {
             const pkg = snapshot.session.packages[contextMenu.packageId];
             const items = pkg?.itemIds.map((id) => snapshot.session.items[id]).filter(Boolean) || [];
-            const someCompleted = items.some((item) => item && item.status === "completed" && !/^Entpackt\b/i.test(item.fullStatus || ""));
+            const someCompleted = items.some((item) => item && item.status === "completed" && !isExtractedPhase(resolveItemStatus(item).phase));
             return (<>
               {someCompleted && (
-                <button className="ctx-menu-item" onClick={() => { void window.rd.extractNow(contextMenu.packageId).catch(() => {}); setContextMenu(null); }}>Jetzt entpacken</button>
+                <button className="ctx-menu-item" onClick={() => {
+                  void requestExtraction(contextMenu.packageId, window.rd.extractNow).then((message) => { if (message) showToast(message, 4000); });
+                  setContextMenu(null);
+                }}>Jetzt entpacken</button>
               )}
             </>);
           })()}
@@ -8265,4 +8225,6 @@ export function App(): ReactElement {
       />
     </div>
   );
+
+  return <StatusLanguageProvider value={uiLanguage}>{runtimeView}</StatusLanguageProvider>;
 }

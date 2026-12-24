@@ -17,6 +17,7 @@ import type {
   DebridProvider,
   DuplicatePolicy,
   EnableRemoteDiagnosticsInput,
+  ExtractionRequestResult,
   HistoryEntry,
   HistoryRevealResult,
   PackagePriority,
@@ -165,8 +166,8 @@ export interface ElectronApi {
   checkAccountCredentials: (input: AccountCredentialCheckInput) => Promise<DebridAccountStatus>;
   revealAccountSecret: (input: AccountSecretRequest) => Promise<AccountSecretResult>;
   getArchivePasswordList: () => Promise<ArchivePasswordListResult>;
-  retryExtraction: (packageId: string) => Promise<void>;
-  extractNow: (packageId: string) => Promise<void>;
+  retryExtraction: (packageId: string) => Promise<ExtractionRequestResult>;
+  extractNow: (packageId: string) => Promise<ExtractionRequestResult>;
   resetPackage: (packageId: string) => Promise<void>;
   getHistory: () => Promise<HistoryEntry[]>;
   onHistoryEntryAdded: (callback: (entry: HistoryEntry) => void) => () => void;

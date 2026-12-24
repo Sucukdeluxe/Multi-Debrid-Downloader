@@ -136,7 +136,7 @@ describe("disk pressure download scheduling", () => {
     };
     await internal.processItem(active);
 
-    expect(session.items.a1.fullStatus).toBe("Warte auf Festplatte");
+    expect(session.items.a1.statusInfo).toEqual(expect.objectContaining({ phase: "waiting_disk_space" }));
     expect(internal.findNextQueuedItem()).toBeNull();
     expect(session.items.b1.fullStatus).toBe("Wartet");
     expect(session.items.c1.fullStatus).toBe("Wartet");
@@ -686,7 +686,7 @@ describe("proactive extraction headroom and chunked batch coordination", () => {
     await internal.processItem(activeUnknownSize);
 
     expect(unrestrictSpy).not.toHaveBeenCalled();
-    expect(session.items.s07p1.fullStatus).toBe("Warte auf Festplatte");
+    expect(session.items.s07p1.statusInfo).toEqual(expect.objectContaining({ phase: "waiting_disk_space" }));
     expect(internal.findNextQueuedItem()).toBeNull();
 
     freeBytes = 70 * gib;
@@ -876,7 +876,7 @@ describe("proactive extraction headroom and chunked batch coordination", () => {
     expect(mkvMovedAfterBatch1).toBe(true);
     expect(liveItemStatusAtBatch1).toContain("Entpacken 50%");
     expect(liveItemStatusAtBatch1).not.toBe("Warte auf Speicherplatz");
-    expect(livePkgLabelAtBatch1).toContain("Entpacken 50%");
+    expect(livePkgLabelAtBatch1).toBe("Entpacken - 46% (0/2)");
     expect(fs.existsSync(path.join(mkvDir, "Chicago.Fire.S04E02.mkv"))).toBe(true);
     expect(fs.existsSync(files.s04p1)).toBe(false);
     expect(fs.existsSync(files.s04p2)).toBe(false);

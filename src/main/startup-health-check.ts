@@ -118,7 +118,7 @@ export function runStartupHealthCheck(settings: AppSettings, storagePaths: Stora
       severity: "WARN",
       code: "outputDir_missing",
       message: "Kein Download-Ziel-Verzeichnis konfiguriert",
-      hint: "In den Einstellungen unter 'Downloads' einen Ziel-Ordner setzen, sonst koennen keine Downloads starten."
+      hint: "In den Einstellungen unter 'Downloads' einen Ziel-Ordner setzen, sonst können keine Downloads starten."
     });
   } else if (!safeExists(outputDir)) {
     findings.push({
@@ -132,7 +132,7 @@ export function runStartupHealthCheck(settings: AppSettings, storagePaths: Stora
       severity: "ERROR",
       code: "outputDir_not_writable",
       message: `Download-Ziel-Ordner ist NICHT beschreibbar: ${outputDir}`,
-      hint: "Rechte pruefen oder anderen Ordner waehlen. Downloads werden sonst direkt scheitern."
+      hint: "Rechte prüfen oder anderen Ordner wählen. Downloads werden sonst direkt scheitern."
     });
   } else {
     const freeBytes = getFreeDiskSpaceBytes(outputDir);
@@ -141,8 +141,8 @@ export function runStartupHealthCheck(settings: AppSettings, storagePaths: Stora
       findings.push({
         severity: "WARN",
         code: "low_disk_space",
-        message: `Wenig freier Speicher im Download-Ordner: ~${freeMb} MB verfuegbar (Schwelle ${LOW_DISK_SPACE_BYTES / (1024 * 1024 * 1024)} GB)`,
-        hint: "Groessere Downloads koennen auf halbem Weg fehlschlagen. Vorher Platz schaffen oder anderen Ordner waehlen."
+        message: `Wenig freier Speicher im Download-Ordner: ~${freeMb} MB verfügbar (Schwelle ${LOW_DISK_SPACE_BYTES / (1024 * 1024 * 1024)} GB)`,
+        hint: "Größere Downloads können auf halbem Weg fehlschlagen. Vorher Platz schaffen oder anderen Ordner wählen."
       });
     }
   }
@@ -152,7 +152,7 @@ export function runStartupHealthCheck(settings: AppSettings, storagePaths: Stora
     findings.push({
       severity: "WARN",
       code: "no_provider_configured",
-      message: "Kein Debrid-Provider konfiguriert — Downloads werden nicht funktionieren",
+      message: "Kein Debrid-Provider konfiguriert - Downloads werden nicht funktionieren",
       hint: "In den Einstellungen mindestens einen Provider (Real-Debrid, Mega-Debrid, Debrid-Link, ...) einrichten."
     });
   } else {
@@ -170,7 +170,7 @@ export function runStartupHealthCheck(settings: AppSettings, storagePaths: Stora
       findings.push({
         severity: "WARN",
         code: "large_state_file",
-        message: `State-Datei ist sehr gross: ${sizeMb} MB (${path.basename(storagePaths.sessionFile)})`,
+        message: `State-Datei ist sehr groß: ${sizeMb} MB (${path.basename(storagePaths.sessionFile)})`,
         hint: "Alte abgeschlossene Pakete aus der Queue entfernen, damit Startup + Save schneller werden."
       });
     }
@@ -181,14 +181,14 @@ export function runStartupHealthCheck(settings: AppSettings, storagePaths: Stora
       severity: "ERROR",
       code: "baseDir_missing",
       message: `Runtime-Verzeichnis existiert nicht: ${storagePaths.baseDir}`,
-      hint: "Ohne Runtime-Verzeichnis koennen weder Settings noch Session-State persistiert werden."
+      hint: "Ohne Runtime-Verzeichnis können weder Settings noch Session-State persistiert werden."
     });
   } else if (!isWritable(storagePaths.baseDir)) {
     findings.push({
       severity: "ERROR",
       code: "baseDir_not_writable",
       message: `Runtime-Verzeichnis ist NICHT beschreibbar: ${storagePaths.baseDir}`,
-      hint: "Rechte auf das Runtime-Verzeichnis pruefen (%APPDATA%/Multi-Debrid-Downloader/runtime)."
+      hint: "Rechte auf das Runtime-Verzeichnis prüfen (%APPDATA%/Multi-Debrid-Downloader/runtime)."
     });
   }
 

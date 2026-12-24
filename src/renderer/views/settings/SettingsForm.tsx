@@ -8,7 +8,7 @@ import type {
 } from "./settings-model";
 
 export interface SettingsFormActions {
-  onChange: (fieldId: string, value: string | boolean) => void;
+  onChange: (fieldId: string, value: string | boolean, unfinished?: boolean) => void;
   onAction: (fieldId: string) => void;
   onCommit?: (fieldId: string, value: string) => void;
 }
@@ -71,7 +71,7 @@ function TextControl({ field, actions, highlighted }: { field: SettingsTextField
   const inline = !field.actionLabel && (field.kind === "number" || field.kind === "text");
   const describedBy = field.help ? `${field.id}-help` : undefined;
   const onChange = (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>): void => {
-    actions.onChange(field.id, event.target.value);
+    actions.onChange(field.id, event.target.value, event.target.validity?.badInput === true);
   };
   const control = field.kind === "textarea" ? (
     <textarea
@@ -96,6 +96,7 @@ function TextControl({ field, actions, highlighted }: { field: SettingsTextField
       min={field.min}
       onChange={onChange}
       onBlur={field.commitOnBlur ? (event) => actions.onCommit?.(field.id, event.target.value) : undefined}
+      onKeyDown={field.commitOnBlur ? (event) => { if (event.key === "Enter") actions.onCommit?.(field.id, event.currentTarget.value); } : undefined}
       placeholder={field.placeholder}
       step={field.step}
       type={field.kind === "number" ? "number" : "text"}
@@ -399,7 +400,7 @@ export function SettingsForm({ model, actions, highlightFieldId = null }: Settin
   const actionsRef = useRef(actions);
   actionsRef.current = actions;
   const stableActions = useMemo<SettingsFormActions>(() => ({
-    onChange: (fieldId, value) => actionsRef.current.onChange(fieldId, value),
+    onChange: (fieldId, value, unfinished) => actionsRef.current.onChange(fieldId, value, unfinished),
     onAction: (fieldId) => actionsRef.current.onAction(fieldId),
     onCommit: (fieldId, value) => actionsRef.current.onCommit?.(fieldId, value)
   }), []);

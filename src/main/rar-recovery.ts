@@ -109,43 +109,26 @@ export async function repairRarWithPasswords(
   throw new Error("RAR-Wiederherstellung mit den vorhandenen Passwort-Kandidaten fehlgeschlagen");
 }
 
-export const RAR_RECOVERY_TOTAL_TIMEOUT_MS = 180_000;
-const RAR_RECOVERY_MAX_ATTEMPT_TIMEOUT_MS = 600_000;
-const RAR_RECOVERY_MAX_TOTAL_TIMEOUT_MS = 900_000;
-const RAR_RECOVERY_TIMEOUT_PER_GIB_MS = 120_000;
-const RAR_RECOVERY_FAILED_SETS_LIMIT = 500;
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
 const GIBIBYTE = 1024 ** 3;
+export const RAR_RECOVERY_TOTAL_TIMEOUT_MS = 20 * MINUTE_MS;
+const RAR_RECOVERY_BASE_TIMEOUT_MS = 10 * MINUTE_MS;
+const RAR_RECOVERY_ATTEMPT_TIMEOUT_PER_GIB_MS = 30 * MINUTE_MS;
+const RAR_RECOVERY_TOTAL_TIMEOUT_PER_GIB_MS = 40 * MINUTE_MS;
+const RAR_RECOVERY_MAX_ATTEMPT_TIMEOUT_MS = 6 * HOUR_MS;
+const RAR_RECOVERY_MAX_TOTAL_TIMEOUT_MS = 8 * HOUR_MS;
+
+function repairTimeoutMs(bytes: number, perGibibyteMs: number): number {
+  return RAR_RECOVERY_BASE_TIMEOUT_MS + Math.ceil(Math.max(0, bytes) / GIBIBYTE * perGibibyteMs);
+}
 
 export function rarRecoveryAttemptTimeoutMs(volumeBytes: number): number {
-  return Math.min(RAR_RECOVERY_MAX_ATTEMPT_TIMEOUT_MS, 60_000 + Math.ceil(Math.max(0, volumeBytes) / GIBIBYTE * RAR_RECOVERY_TIMEOUT_PER_GIB_MS));
+  return Math.min(RAR_RECOVERY_MAX_ATTEMPT_TIMEOUT_MS, repairTimeoutMs(volumeBytes, RAR_RECOVERY_ATTEMPT_TIMEOUT_PER_GIB_MS));
 }
 
 export function rarRecoveryTotalTimeoutMs(archiveBytes: number): number {
-  return Math.min(RAR_RECOVERY_MAX_TOTAL_TIMEOUT_MS, Math.max(RAR_RECOVERY_TOTAL_TIMEOUT_MS, 120_000 + Math.ceil(Math.max(0, archiveBytes) / GIBIBYTE * RAR_RECOVERY_TIMEOUT_PER_GIB_MS)));
-}
-
-const unrecoverableRarSets = new Set<string>();
-
-async function describeRarSet(volumes: string[]): Promise<string> {
-  const parts = await Promise.all(volumes.map(async (volume) => {
-    const stat = await fs.stat(volume);
-    return `${volume.toLowerCase()}|${stat.size}|${stat.mtimeMs}`;
-  }));
-  return parts.sort().join("\n");
-}
-
-export async function isRarSetUnrecoverable(volumes: string[]): Promise<boolean> {
-  return unrecoverableRarSets.has(await describeRarSet(volumes).catch(() => ""));
-}
-
-export async function markRarSetUnrecoverable(volumes: string[]): Promise<void> {
-  const description = await describeRarSet(volumes).catch(() => "");
-  if (!description) return;
-  unrecoverableRarSets.add(description);
-  for (const oldest of unrecoverableRarSets) {
-    if (unrecoverableRarSets.size <= RAR_RECOVERY_FAILED_SETS_LIMIT) break;
-    unrecoverableRarSets.delete(oldest);
-  }
+  return Math.min(RAR_RECOVERY_MAX_TOTAL_TIMEOUT_MS, Math.max(RAR_RECOVERY_TOTAL_TIMEOUT_MS, repairTimeoutMs(archiveBytes, RAR_RECOVERY_TOTAL_TIMEOUT_PER_GIB_MS)));
 }
 
 export async function selectRarRepairPasswords(
@@ -170,16 +153,46 @@ export function excludeIntactVolumes(volumes: string[], intactVolumes: string[] 
   return volumes.filter((volume) => !intact.has(path.basename(volume).toLowerCase()));
 }
 
+export type RarVolumeRepair = (source: string, destination: string, recoverySignal?: AbortSignal) => Promise<void>;
+
+export interface RecoveredRar {
+  archivePath: string;
+  remove(): Promise<void>;
+}
+
+export const RAR_RECOVERY_NO_SPACE_MESSAGE = "Insufficient temporary disk space for RAR recovery";
+
+async function removeRecoveryFolder(folder: string): Promise<void> {
+  if (folder) await fs.rm(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+}
+
 export async function withRecoveredRar<T>(
   archivePath: string,
   volumes: string[],
-  repair: (source: string, destination: string, recoverySignal?: AbortSignal) => Promise<void>,
+  repair: RarVolumeRepair,
   verifyAndExtract: (archive: string, recoverySignal?: AbortSignal) => Promise<T>,
   signal?: AbortSignal,
   passwords: string[] = [],
   totalTimeoutMs = RAR_RECOVERY_TOTAL_TIMEOUT_MS,
   intactVolumes: string[] = []
 ): Promise<T> {
+  const recovered = await recoverRarVolumes(archivePath, volumes, repair, signal, passwords, totalTimeoutMs, intactVolumes);
+  try {
+    return await verifyAndExtract(recovered.archivePath, signal);
+  } finally {
+    await recovered.remove();
+  }
+}
+
+export async function recoverRarVolumes(
+  archivePath: string,
+  volumes: string[],
+  repair: RarVolumeRepair,
+  signal?: AbortSignal,
+  passwords: string[] = [],
+  totalTimeoutMs = RAR_RECOVERY_TOTAL_TIMEOUT_MS,
+  intactVolumes: string[] = []
+): Promise<RecoveredRar> {
   const recoveryAbort = new AbortController();
   let timedOut = false;
   const onParentAbort = (): void => {
@@ -205,9 +218,9 @@ export async function withRecoveredRar<T>(
     const sizes = await Promise.all(volumes.map(async volume => (await fs.stat(volume)).size));
     const space = await fs.statfs(os.tmpdir());
     if (Number(space.bavail) * Number(space.bsize) < sizes.reduce((total, size) => total + size, 0) * 2) {
-      throw new Error("Insufficient temporary disk space for RAR recovery");
+      throw new Error(RAR_RECOVERY_NO_SPACE_MESSAGE);
     }
-    temporary = await fs.mkdtemp(path.join(os.tmpdir(), "mdd-rar-recovery-"));
+    temporary = await fs.mkdtemp(path.join(os.tmpdir(), `mdd-rar-recovery-${process.pid}-`));
     const working = path.join(temporary, "volumes");
     const repaired = path.join(temporary, "repaired");
     await fs.mkdir(working);
@@ -235,8 +248,9 @@ export async function withRecoveredRar<T>(
       }
     }
     if (recoverySignal.aborted) throw new Error(timedOut && !signal?.aborted ? "RAR recovery timed out" : "aborted:extract");
-    return await verifyAndExtract(path.join(working, path.basename(archivePath)), recoverySignal);
+    return { archivePath: path.join(working, path.basename(archivePath)), remove: () => removeRecoveryFolder(temporary) };
   } catch (error) {
+    await removeRecoveryFolder(temporary);
     if (timedOut && !signal?.aborted) {
       throw new Error("RAR recovery timed out");
     }
@@ -244,8 +258,5 @@ export async function withRecoveredRar<T>(
   } finally {
     if (timeoutHandle) clearTimeout(timeoutHandle);
     signal?.removeEventListener("abort", onParentAbort);
-    if (temporary) {
-      await fs.rm(temporary, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-    }
   }
 }

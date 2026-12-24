@@ -1,9 +1,9 @@
 import fs from "node:fs";
 import { withProcessingBudget } from "./processing-budget";
-import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawnHosted } from "./process-host";
+import { normalizeToolCpuPriority } from "./tool-priority";
 import { rmWithRetry } from "./fs-retry";
 import { warmFilePageCache } from "./file-cache-warmup";
 
@@ -187,15 +187,16 @@ export function buildFfprobeArgs(input: string): string[] {
   ];
 }
 
-export function buildFfmpegRemuxArgs(opts: { input: string; output: string; audioRelIndex: number; keepSubs?: boolean }): string[] {
+export function buildFfmpegRemuxArgs(opts: { input: string; output: string; audioRelIndex: number; keepSubs?: boolean; reproducible?: boolean }): string[] {
   const args = ["-i", opts.input, "-map", "0:v:0", "-map", `0:a:${opts.audioRelIndex}`];
   if (opts.keepSubs) {
-    // Optional (not enabled by current settings): keep German subtitle tracks only.
     args.push("-map", "0:s:m:language:ger?", "-map", "0:s:m:language:deu?");
   }
-  // Stream-copy and keep metadata (so the kept track's language tag survives;
-  // unlike the original script's -map_metadata -1 which dropped it).
-  args.push("-c", "copy", "-disposition:a:0", "default", "-y", opts.output);
+  args.push("-c", "copy", "-disposition:a:0", "default");
+  if (opts.reproducible) {
+    args.push("-fflags", "+bitexact");
+  }
+  args.push("-y", opts.output);
   return args;
 }
 
@@ -276,21 +277,6 @@ function appendCapped(buffer: string, text: string, cap: number): string {
   return next.length > cap ? next.slice(next.length - cap) : next;
 }
 
-function applyChildPriority(pid: number | undefined, cpuPriority?: string): void {
-  if (process.platform !== "win32") {
-    return;
-  }
-  const numeric = Number(pid || 0);
-  if (!Number.isFinite(numeric) || numeric <= 0) {
-    return;
-  }
-  try {
-    const level = cpuPriority === "low" ? os.constants.priority.PRIORITY_LOW : os.constants.priority.PRIORITY_BELOW_NORMAL;
-    os.setPriority(numeric, level);
-  } catch {
-  }
-}
-
 function killChildTree(child: { pid?: number; kill: () => void }): void {
   const pid = Number(child.pid || 0);
   if (process.platform === "win32" && Number.isFinite(pid) && pid > 0) {
@@ -324,8 +310,7 @@ export function runVideoProcess(
     let aborted = false;
     let timeoutId: NodeJS.Timeout | null = null;
 
-    const child = spawnHosted(command, args, { windowsHide: true });
-    child.once("spawn", () => applyChildPriority(child.pid, cpuPriority));
+    const child = spawnHosted(command, args, { windowsHide: true, cpuPriority: normalizeToolCpuPriority(cpuPriority) });
 
     const onAbort = (): void => {
       aborted = true;
@@ -536,7 +521,7 @@ async function processVideoFileWithSlot(filePath: string, opts: ProcessVideoOpti
   }
   const free = await getFreeSpaceBytes(path.dirname(filePath));
   if (free !== null && free < Math.ceil(originalStat.size * 1.05)) {
-    return { action: "skipped-no-space", reason: "zu wenig freier Speicher fuer Remux", totalAudioTracks: streams.length, audioLanguages };
+    return { action: "skipped-no-space", reason: "zu wenig freier Speicher für Remux", totalAudioTracks: streams.length, audioLanguages };
   }
 
   const tempPath = uniqueTempPath(filePath);

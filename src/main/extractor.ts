@@ -4,16 +4,25 @@ import os from "node:os";
 import { spawnHosted, execFileHosted, type HostedChildProcess, type HostedExecOptions } from "./process-host";
 import AdmZip from "adm-zip";
 import { CleanupMode, ConflictMode } from "../shared/types";
+import { withoutVolumeCopyNumber } from "../shared/archive-copy-number";
 import { logger } from "./logger";
 import { extractionLimiter } from "./extraction-limiter";
+import { ExtractionRunSlots, runningExtractorCount, type ExtractionSlot } from "./extraction-slots";
+import { getDownloadsWritingState } from "./processing-budget";
+import { isDiskSpaceErrorText } from "./disk-space-error";
+export { toolOsPriority as extractOsPriority } from "./tool-priority";
+import { changeRunningToolCpuPriority, normalizeToolCpuPriority, toolCpuBudgetPercent } from "./tool-priority";
 import { removeDownloadLinkArtifacts, removeSampleArtifacts } from "./cleanup";
-import { isExtractionStagingDirectoryName, isVerifiedExtractionOutput, withStagedExtraction } from "./extraction-output";
+import { isExtractionStagingDirectoryName, isVerifiedExtractionOutput, withStagedExtraction, type StagedExtractionHooks } from "./extraction-output";
 import { recordArchivePasswordAttempt } from "./archive-password-diagnostics";
 import { planRarVolumeAliases, withRarVolumeAliases } from "./archive-volume-names";
-import { excludeIntactVolumes, hasRarRecoveryRecord, isRarSetUnrecoverable, markRarSetUnrecoverable, rarRecoveryAttemptTimeoutMs, rarRecoveryTotalTimeoutMs, repairRarWithPasswords, selectRarRepairPasswords, withRecoveredRar } from "./rar-recovery";
-import { keepFilePageCacheWarm } from "./file-cache-warmup";
+import { excludeIntactVolumes, hasRarRecoveryRecord } from "./rar-recovery";
+import { isSystemError, RAR_VOLUME_NAME_RE, RarRepairScope, type RarRepair, type ReserveRepairSpace } from "./rar-repair";
+import { describeRarSet, hasFailedRepair } from "./rar-repair-memory";
 import { checkRarVolumeCrc } from "./rar-volume-integrity";
 import { crc32Buffer } from "./integrity";
+import { describeSkippedAudioCleanup, extractVideoWithSingleAudioTrack, type AudioCleanupDuringExtraction } from "./streamed-audio-cleanup";
+import { ArchiveProgress, createProgressParser, mapBatchPercent, NestedProgressGroup, type ArchiveProgressState, type NestedArchive } from "./extraction-progress";
 import { rmdirWithRetry, rmWithRetry, toWindowsLongPathIfNeeded } from "./fs-retry";
 
 import crypto from "node:crypto";
@@ -31,14 +40,17 @@ const JVM_EXTRACTOR_REQUIRED_LIBS = [
 ];
 
 let resolvedExtractorCommand: string | null = null;
+const workingExtractorCommands = new Set<string>();
 let resolveFailureReason = "";
 let resolveFailureAt = 0;
 let externalExtractorSupportsPerfFlags = true;
+let sevenZipSupportsProgressSwitch = true;
 let resolveExtractorCommandInFlight: Promise<string> | null = null;
 
 const EXTRACTOR_RETRY_AFTER_MS = 30_000;
 const DEFAULT_ZIP_ENTRY_MEMORY_LIMIT_MB = 256;
 const MAX_EXTRACT_OUTPUT_BUFFER = 48 * 1024;
+const SEVEN_ZIP_MAX_RUNNING_PERCENT = 98;
 const CRC_FAILURE_RE = /\bcrc\s*(?:failed|error)\b|checksum error|pr(?:ü|ue|\uFFFD)fsummenfehler/i;
 const MISSING_VOLUME_RE = /cannot find volume|missing volume|next volume is required|kann das volumen/i;
 const ENCRYPTED_OR_PASSWORD_ERROR_RE = /encrypt|verschl(?:ü|ue|\uFFFD)sselt|password|passwort/i;
@@ -60,8 +72,16 @@ const AUXILIARY_ARCHIVE_NAME_RE = /(?:^|[._\-\s])(?:subs?(?:[._\-\s](?:ger|de|en
 const PACKAGE_PASSWORD_CACHE_LIMIT = 256;
 const packageLearnedPasswords = new Map<string, string>();
 const EXTRACTOR_PROBE_TIMEOUT_MS = 8_000;
-const DEFAULT_EXTRACT_CPU_BUDGET_PERCENT = 80;
-let currentExtractCpuPriority: string | undefined;
+const MIN_CORES_FOR_TWO_EXTRACT_THREADS = 4;
+const ADDED_ARCHIVE_SETTLE_AGE_MS = 1_500;
+const ADDED_ARCHIVE_SETTLE_POLL_MS = 250;
+const ADDED_ARCHIVE_SETTLE_LIMIT_MS = 5_000;
+let currentExtractCpuPriority = normalizeToolCpuPriority();
+
+export interface NestedArchivesOfOuter {
+  pending: boolean;
+  failedNames: string[];
+}
 
 export interface ExtractOptions {
   packageDir: string;
@@ -86,9 +106,36 @@ export interface ExtractOptions {
   outputSubdir?: string;
   extractNested?: boolean;
   onNestedArchiveExtracted?: (archivePath: string) => Promise<void> | void;
-  onOuterArchiveExtracted?: (archivePath: string) => Promise<void> | void;
+  onOuterArchiveExtracted?: (archivePath: string, nested?: NestedArchivesOfOuter) => Promise<void> | void;
   drainNestedOnly?: boolean;
+  audioCleanup?: AudioCleanupDuringExtraction;
+  archiveSource?: ArchiveSource;
+  canDownloadAgain?: (failure: ExtractArchiveFailureInfo) => boolean | Promise<boolean>;
+  repairs?: RarRepairScope;
+  reserveRepairSpace?: ReserveRepairSpace;
+  repairedArchives?: Set<string>;
 }
+
+export interface ArchiveSource {
+  take(): string | null | Promise<string | null>;
+  subscribe(listener: () => void): () => void;
+}
+
+export type ExtractActivity =
+  | "extracting"
+  | "opening"
+  | "password"
+  | "checking"
+  | "integrity"
+  | "repair_wait"
+  | "repairing"
+  | "retrying"
+  | "audio_tracks"
+  | "verify_output"
+  | "publish_wait"
+  | "publishing"
+  | "cleaning"
+  | "scanning";
 
 export interface ExtractProgressUpdate {
   current: number;
@@ -101,13 +148,16 @@ export interface ExtractProgressUpdate {
   nestedTotal?: number;
   nestedItemPercent?: number;
   nestedPassDone?: boolean;
+  nestedFailed?: number;
+  nestedFailedNames?: string[];
   archivePercent?: number;
   elapsedMs?: number;
   phase: "extracting" | "done" | "preparing";
   passwordAttempt?: number;
   passwordTotal?: number;
   passwordFound?: boolean;
-  activity?: "extracting" | "password" | "checking" | "integrity" | "repairing" | "retrying" | "publishing";
+  percentKnown?: boolean;
+  activity?: ExtractActivity;
   archiveDone?: boolean;
   archiveSuccess?: boolean;
   archiveSkipped?: boolean;
@@ -120,23 +170,7 @@ export interface ExtractArchiveFailureInfo {
   suggestRedownload: boolean;
   jvmFailureReason?: string;
   intactVolumes?: string[];
-}
-
-export function extractionActivityLabel(progress: ExtractProgressUpdate): string | undefined {
-  if (progress.archiveDone || progress.phase === "done") return undefined;
-  const pct = Math.max(0, Math.min(100, Math.floor(Number(progress.archivePercent ?? 0))));
-  switch (progress.activity) {
-    case "password":
-      if (pct > 0) return pct >= 99 ? undefined : `Entpacken ${pct}%`;
-      return `Passwort prüfen (${progress.passwordAttempt}/${progress.passwordTotal})`;
-    case "checking": return "Alternativen Entpacker prüfen";
-    case "integrity": return "Archivintegrität prüfen";
-    case "repairing": return "Archiv reparieren";
-    case "retrying": return "Entpackversuch wiederholen";
-    case "publishing": return "Entpackte Dateien verschieben";
-    case "extracting": return pct >= 99 ? undefined : `Entpacken ${pct}%`;
-    default: return undefined;
-  }
+  repairFailed?: boolean;
 }
 
 export type ArchiveSignature = "rar" | "7z" | "zip" | "gzip" | "bzip2" | "xz" | null;
@@ -170,6 +204,7 @@ export class ExtractionError extends Error {
 
 type ExtractionErrorWithHints = Error & {
   confirmedArchiveDamage?: boolean;
+  highProgressCorrupt?: boolean;
   intactVolumes?: string[];
   suggestRedownload?: boolean;
   jvmFailureReason?: string;
@@ -202,6 +237,7 @@ type ExtractSpawnResult = {
   aborted: boolean;
   timedOut: boolean;
   errorText: string;
+  exitCode?: number | null;
 };
 
 type PasswordAttemptOutcome = "success" | "wrong_password" | "crc_error" | "error" | "aborted" | "timeout";
@@ -216,6 +252,7 @@ type PasswordAttemptDetails = PasswordDiagnosticContext & {
 type ActivePasswordAttempt = PasswordAttemptDetails & { attemptId: string; startedAt: number; finished: boolean };
 type JvmParseState = {
   bestPercent: number;
+  attemptPercent: number;
   usedPassword: string;
   backend: string;
   reportedError: string;
@@ -255,7 +292,7 @@ function passwordAttemptOutcome(result: Pick<ExtractSpawnResult, "ok" | "aborted
 
 function createJvmParseState(archivePath: string, passwords: string[], context?: PasswordDiagnosticContext): JvmParseState {
   return {
-    bestPercent: 0, usedPassword: "", backend: "", reportedError: "",
+    bestPercent: 0, attemptPercent: 0, usedPassword: "", backend: "", reportedError: "",
     diagnostics: { archivePath, context, passwords: Array.from(new Set(["", ...passwords])), seen: new Set(), closed: false }
   };
 }
@@ -275,9 +312,18 @@ type ExtractorCommandKind = "rar_native" | "seven_zip" | "other";
 
 interface SubstMapping { drive: string; original: string; }
 
+interface ToolProgressListener {
+  onPercent?: (percent: number) => void;
+  onAttempt?: (attempt: number, total: number) => void;
+}
+
+interface ArchiveProgressListener extends ToolProgressListener {
+  onActivity: (activity: ExtractActivity) => void;
+}
+
 interface DaemonRequest {
   resolve: (result: JvmExtractResult) => void;
-  onArchiveProgress?: (percent: number) => void;
+  progress: ToolProgressListener;
   signal?: AbortSignal;
   timeoutMs?: number;
   parseState: JvmParseState;
@@ -291,6 +337,8 @@ const orphanedSubstDrives = new Set<string>();
 const SUBST_COMMAND_TIMEOUT_MS = 5000;
 const SUBST_REMOVE_RETRY_DELAYS_MS = [200, 500];
 const MAX_SUBST_CREATE_ATTEMPTS = 4;
+const SUBST_MIN_TARGET_LENGTH = 160;
+const PATH_CREATE_ERROR_RE = /cannot create|cannot open output file|kann .+ nicht erstellen|path too long|verzeichnisname ist zu lang/i;
 const STALE_SUBST_TARGET_RE = /\\(?:\.?mdd|rd)-extract-|\\(?:Real|Multi)-Debrid-Downloader/i;
 const extractRetryDelay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -392,6 +440,33 @@ async function createSubstMapping(targetDir: string): Promise<SubstMapping | nul
     }
   }
   return null;
+}
+
+interface ExtractTargetPath {
+  readonly dir: string;
+  shorten(): Promise<boolean>;
+  release(): Promise<void>;
+}
+
+async function openExtractTargetPath(targetDir: string): Promise<ExtractTargetPath> {
+  let mapping: SubstMapping | null = null;
+  let mappingTried = false;
+  const shorten = async (): Promise<boolean> => {
+    if (mappingTried) return false;
+    mappingTried = true;
+    mapping = await createSubstMapping(targetDir);
+    return mapping !== null;
+  };
+  if (targetDir.length >= SUBST_MIN_TARGET_LENGTH) await shorten();
+  return {
+    get dir() {
+      return mapping ? `${mapping.drive}:\\` : targetDir;
+    },
+    shorten,
+    release: async () => {
+      if (mapping) await removeSubstMapping(mapping);
+    }
+  };
 }
 
 async function removeSubstMapping(mapping: SubstMapping): Promise<void> {
@@ -681,21 +756,17 @@ function archiveNameKey(fileName: string): string {
   return process.platform === "win32" ? String(fileName || "").toLowerCase() : String(fileName || "");
 }
 
-function stripDuplicateSuffixBeforeExtension(fileName: string): string {
-  return String(fileName || "").replace(/ \(\d+\)(?=\.[^.]+$)/, "");
-}
-
 function hasDuplicateSuffixBeforeExtension(fileName: string): boolean {
-  return stripDuplicateSuffixBeforeExtension(fileName) !== String(fileName || "");
+  return withoutVolumeCopyNumber(fileName) !== String(fileName || "");
 }
 
 function archiveDetectionName(fileName: string): string {
-  return stripDuplicateSuffixBeforeExtension(path.basename(String(fileName || "")));
+  return withoutVolumeCopyNumber(path.basename(String(fileName || "")));
 }
 
-function archiveCandidateIdentity(filePath: string): string {
-  const normalizedPath = path.join(path.dirname(filePath), archiveDetectionName(filePath));
-  return pathSetKey(normalizedPath);
+function archiveCandidateIdentity(filePath: string, existingPaths: ReadonlySet<string>): string {
+  const unnumberedPath = pathSetKey(path.join(path.dirname(filePath), archiveDetectionName(filePath)));
+  return existingPaths.has(unnumberedPath) ? unnumberedPath : pathSetKey(filePath);
 }
 
 function prefersArchiveCandidate(nextCandidate: string, currentCandidate: string): boolean {
@@ -746,7 +817,10 @@ function archiveTypeRank(filePath: string): number {
   return 9;
 }
 
-export async function findArchiveCandidates(packageDir: string): Promise<string[]> {
+export async function findArchiveCandidates(
+  packageDir: string,
+  { ignored, preferred }: { ignored?: ReadonlySet<string>; preferred?: ReadonlySet<string> } = {}
+): Promise<string[]> {
   if (!packageDir) {
     return [];
   }
@@ -760,7 +834,8 @@ export async function findArchiveCandidates(packageDir: string): Promise<string[
   try {
     files = (await fs.promises.readdir(packageDir, { withFileTypes: true }))
       .filter((entry) => entry.isFile())
-      .map((entry) => path.join(packageDir, entry.name));
+      .map((entry) => path.join(packageDir, entry.name))
+      .filter((filePath) => !ignored?.has(pathSetKey(path.resolve(filePath))));
   } catch {
     return [];
   }
@@ -795,13 +870,16 @@ export async function findArchiveCandidates(packageDir: string): Promise<string[
     return true;
   });
 
+  const existingPaths = new Set(files.map(pathSetKey));
+  const isPreferred = (filePath: string): boolean => preferred?.has(pathSetKey(path.resolve(filePath))) === true;
   const unique: string[] = [];
   const seen = new Map<string, number>();
   for (const candidate of [...multipartRar, ...singleRar, ...zipSplit, ...zip, ...sevenSplit, ...seven, ...tarCompressed, ...genericSplit]) {
-    const key = archiveCandidateIdentity(candidate);
+    const key = archiveCandidateIdentity(candidate, existingPaths);
     const existingIndex = seen.get(key);
     if (existingIndex !== undefined) {
-      if (prefersArchiveCandidate(candidate, unique[existingIndex])) {
+      const existing = unique[existingIndex];
+      if (isPreferred(candidate) === isPreferred(existing) ? prefersArchiveCandidate(candidate, existing) : isPreferred(candidate)) {
         unique[existingIndex] = candidate;
       }
       continue;
@@ -951,6 +1029,15 @@ export function collectArchiveCleanupTargets(sourceArchivePath: string, director
       }
     }
   };
+
+  const numberedRar = fileName.match(/^(.*)\.part\d+( \(\d+\))\.rar$/i);
+  if (numberedRar) {
+    for (const alias of planRarVolumeAliases(fileName, filesInDir)) {
+      targets.add(path.join(dir, alias.sourceName));
+    }
+    addMatching(new RegExp(`^${escapeRegex(numberedRar[1])}\\.part\\d+${escapeRegex(numberedRar[2])}\\.rar$`, "i"));
+    return Array.from(targets);
+  }
 
   const multipartRar = fileName.match(/^(.*)\.part\d+\.rar$/i);
   if (multipartRar) {
@@ -1375,9 +1462,26 @@ function appendJvmDiagnosticLine(output: string, line: string): string {
   return appendLimited(output, `${line}\n`);
 }
 
+export const HIGH_PROGRESS_CORRUPT_PERCENT = 50;
+
+function isHighProgressCorruptFailure(
+  percent: number,
+  errorText: string,
+  category: ExtractErrorCategory
+): boolean {
+  if (!Number.isFinite(percent) || percent < HIGH_PROGRESS_CORRUPT_PERCENT) {
+    return false;
+  }
+  if (category === "crc_error") {
+    return true;
+  }
+  return category === "wrong_password" && (CRC_FAILURE_RE.test(errorText) || /corrupt/i.test(errorText));
+}
+
 function withExtractionErrorHints(
   error: unknown,
   hints: {
+    highProgressCorrupt?: boolean;
     suggestRedownload?: boolean;
     jvmFailureReason?: string;
     legacyBestPercent?: number;
@@ -1386,6 +1490,9 @@ function withExtractionErrorHints(
 ): Error {
   const base = error instanceof Error ? error : new Error(String(error || "Entpacken fehlgeschlagen"));
   const enhanced = base as ExtractionErrorWithHints;
+  if (hints.highProgressCorrupt) {
+    enhanced.highProgressCorrupt = true;
+  }
   if (hints.suggestRedownload) {
     enhanced.suggestRedownload = true;
   }
@@ -1418,7 +1525,7 @@ export function classifyExtractionError(errorText: unknown): ExtractErrorCategor
   if (text.includes("missing volume") || text.includes("next volume") || text.includes("unexpected end of archive") || text.includes("missing parts")) return "missing_parts";
   if (text.includes("nicht gefunden") || text.includes("not found") || text.includes("no extractor")) return "no_extractor";
   if (isUnsupportedArchiveFormatError(text)) return "unsupported_format";
-  if (text.includes("disk full") || text.includes("speicherplatz") || text.includes("no space left") || text.includes("not enough space")) return "disk_full";
+  if (text.includes("speicherplatz") || isDiskSpaceErrorText(text)) return "disk_full";
   if (errorText instanceof Error) {
     const fallbackReason = (errorText as ExtractionErrorWithHints).jvmFailureReason;
     if (fallbackReason) return classifyExtractionError(fallbackReason);
@@ -1470,6 +1577,9 @@ export function shouldFallbackLegacyRarToJvm(
   if (text.includes("cannot create")) {
     return false;
   }
+  if (isHighProgressCorruptFailure(bestPercent, errorText, category)) {
+    return false;
+  }
 
   return bestPercent > 0 || category === "unknown";
 }
@@ -1500,6 +1610,10 @@ function isUnsupportedExtractorSwitchError(errorText: string): boolean {
     || text.includes("unsupported option")
     || text.includes("unbekannter schalter")
     || text.includes("falscher parameter");
+}
+
+function isSevenZipCommandLineError(result: ExtractSpawnResult): boolean {
+  return result.exitCode === 7 || /command line error|incorrect command line|too long switch|unknown switch|unsupported switch/i.test(result.errorText);
 }
 
 function isJvmRuntimeMissingError(errorText: string): boolean {
@@ -1552,6 +1666,10 @@ function extractorBackendModeForArchive(archivePath: string): ExtractBackendMode
 
 function isRarArchivePath(filePath: string): boolean {
   return /\.(?:rar|r\d{2,3})$/i.test(String(filePath || ""));
+}
+
+function isArchiveVolumeName(filePath: string): boolean {
+  return /\.(?:rar|[rsz]\d{2,3}|zip|7z|\d{3}|tar\.(?:gz|bz2|xz)|tgz|tbz2|txz)$/i.test(archiveDetectionName(filePath));
 }
 
 function is7zCommand(command: string): boolean {
@@ -1691,7 +1809,7 @@ function extractorProbeArgs(command: string): string[] {
 }
 
 async function resolveExtractorCommandInternal(archivePath = ""): Promise<string> {
-  if (resolvedExtractorCommand) {
+  if (resolvedExtractorCommand && cachedExtractorFitsArchive(resolvedExtractorCommand, archivePath)) {
     return resolvedExtractorCommand;
   }
   if (resolveFailureReason) {
@@ -1708,10 +1826,15 @@ async function resolveExtractorCommandInternal(archivePath = ""): Promise<string
     if (isAbsoluteCommand(command) && !(await fileExistsAsync(command))) {
       continue;
     }
+    if (workingExtractorCommands.has(command)) {
+      resolvedExtractorCommand = command;
+      return command;
+    }
     const probeArgs = extractorProbeArgs(command);
     const probe = await runExtractCommand(command, probeArgs, undefined, undefined, EXTRACTOR_PROBE_TIMEOUT_MS);
     if (probe.ok || (!probe.missingCommand && !probe.timedOut)) {
       resolvedExtractorCommand = command;
+      workingExtractorCommands.add(command);
       resolveFailureReason = "";
       resolveFailureAt = 0;
       logger.info(`Entpacker erkannt: ${command}`);
@@ -1729,7 +1852,8 @@ async function resolveExtractorCommand(archivePath = ""): Promise<string> {
     return resolvedExtractorCommand;
   }
   if (resolveExtractorCommandInFlight) {
-    return resolveExtractorCommandInFlight;
+    const command = await resolveExtractorCommandInFlight;
+    if (cachedExtractorFitsArchive(command, archivePath)) return command;
   }
 
   const pending = resolveExtractorCommandInternal(archivePath);
@@ -2000,8 +2124,7 @@ function runRarListingCommand(
     let stdoutBytes = 0;
     let stdoutTruncated = false;
     let stderrText = "";
-    const child = spawnHosted(command, args, { windowsHide: true });
-    child.once("spawn", () => lowerExtractProcessPriority(child.pid, currentExtractCpuPriority));
+    const child = spawnHosted(command, args, { windowsHide: true, cpuPriority: currentExtractCpuPriority });
     let timeoutId: NodeJS.Timeout | null = null;
     let timedOutByWatchdog = false;
     let abortedBySignal = false;
@@ -2238,7 +2361,7 @@ function buildRarChunkExtractArgs(
   const pass = password ? `-p${password}` : "-p-";
   const charsetArgs = useUtf8Listfile ? ["-scfl"] : [];
   const perfArgs = usePerformanceFlags && shouldUseExtractorPerformanceFlags()
-    ? ["-idc", extractorThreadSwitch(hybridMode, currentExtractCpuPriority)]
+    ? ["-idc", "-c-", extractorThreadSwitch(hybridMode, currentExtractCpuPriority)]
     : [];
   const targetArg = targetDir.endsWith(path.sep) ? targetDir : `${targetDir}${path.sep}`;
   return [extractCmd, "-o+", pass, "-y", ...charsetArgs, ...perfArgs, archivePath, `@${listfilePath}`, targetArg];
@@ -2250,7 +2373,7 @@ async function runRarChunkBatchExtract(
   entryNames: string[],
   targetDir: string,
   passwordCandidates: string[],
-  onBatchProgress: (percent: number) => void,
+  progress: ToolProgressListener,
   signal: AbortSignal | undefined,
   timeoutMs: number,
   hybridMode: boolean,
@@ -2263,11 +2386,10 @@ async function runRarChunkBatchExtract(
   const listfilePath = path.join(os.tmpdir(), `mdd-rar-chunk-${crypto.randomUUID()}.lst`);
   const listContent = entryNames.map((entry) => entry.replace(/\//g, "\\")).join("\r\n") + "\r\n";
   await fs.promises.writeFile(listfilePath, listContent, "utf8");
-  let subst: SubstMapping | null = null;
+  let target: ExtractTargetPath | null = null;
   try {
     await fs.promises.mkdir(targetDir, { recursive: true });
-    subst = await createSubstMapping(targetDir);
-    const effectiveTargetDir = subst ? `${subst.drive}:\\` : targetDir;
+    const extractTarget = target = await openExtractTargetPath(targetDir);
     const passwords = passwordCandidates.length > 0 ? passwordCandidates : [""];
     const extractorName = path.basename(rarCommand).replace(/\.exe$/i, "") || rarCommand;
     let usePerformanceFlags = externalExtractorSupportsPerfFlags && shouldUseExtractorPerformanceFlags();
@@ -2282,16 +2404,6 @@ async function runRarChunkBatchExtract(
       for (const password of passPasswords) {
         if (signal?.aborted) throw new Error("aborted:extract");
         attempt += 1;
-        let attemptPercent = 0;
-        const onChunk = (chunk: string): void => {
-          const parsed = parseProgressPercent(chunk);
-          if (parsed === null) return;
-          const next = nextArchivePercent(attemptPercent, parsed);
-          if (next !== attemptPercent) {
-            attemptPercent = next;
-            onBatchProgress(next);
-          }
-        };
         const attemptDetails: PasswordAttemptDetails = {
           ...diagnosticContext,
           archivePath,
@@ -2300,27 +2412,24 @@ async function runRarChunkBatchExtract(
           attempt,
           total: passPasswords.length
         };
-        await prepareTarget();
-        let args = buildRarChunkExtractArgs(archivePath, listfilePath, effectiveTargetDir, password, usePerformanceFlags, hybridMode, passFlatMode, useUtf8Listfile);
-        let result = await runExtractCommand(rarCommand, args, onChunk, signal, timeoutMs, attemptDetails);
-        if (!result.ok && isUnsupportedExtractorSwitchError(result.errorText)) {
-          if (usePerformanceFlags) {
-            usePerformanceFlags = false;
-            externalExtractorSupportsPerfFlags = false;
-            await prepareTarget();
-            args = buildRarChunkExtractArgs(archivePath, listfilePath, effectiveTargetDir, password, false, hybridMode, passFlatMode, useUtf8Listfile);
-            result = await runExtractCommand(rarCommand, args, onChunk, signal, timeoutMs, attemptDetails);
-          }
-          if (!result.ok && useUtf8Listfile && isUnsupportedExtractorSwitchError(result.errorText)) {
-            useUtf8Listfile = false;
-            await prepareTarget();
-            args = buildRarChunkExtractArgs(archivePath, listfilePath, effectiveTargetDir, password, usePerformanceFlags, hybridMode, passFlatMode, false);
-            result = await runExtractCommand(rarCommand, args, onChunk, signal, timeoutMs, attemptDetails);
-          }
+        const runAttempt = async (): Promise<ExtractSpawnResult> => {
+          progress.onAttempt?.(attemptDetails.attempt, attemptDetails.total);
+          await prepareTarget();
+          const args = buildRarChunkExtractArgs(archivePath, listfilePath, extractTarget.dir, password, usePerformanceFlags, hybridMode, passFlatMode, useUtf8Listfile);
+          return runExtractCommand(rarCommand, args, progress.onPercent, signal, timeoutMs, attemptDetails);
+        };
+        let result = await runAttempt();
+        if (!result.ok && usePerformanceFlags && isUnsupportedExtractorSwitchError(result.errorText)) {
+          usePerformanceFlags = false;
+          externalExtractorSupportsPerfFlags = false;
+          result = await runAttempt();
+        }
+        if (!result.ok && useUtf8Listfile && isUnsupportedExtractorSwitchError(result.errorText)) {
+          useUtf8Listfile = false;
+          result = await runAttempt();
         }
         if (result.ok) {
           if (passFlatMode) flatModeResult.needed = true;
-          onBatchProgress(100);
           return { ok: true, password };
         }
         if (result.aborted) throw new Error("aborted:extract");
@@ -2329,7 +2438,7 @@ async function runRarChunkBatchExtract(
           break;
         }
         const category = classifyExtractionError(result.errorText);
-        if (!passFlatMode && !createErrorText && result.errorText.includes("Cannot create")) {
+        if (!passFlatMode && !createErrorText && PATH_CREATE_ERROR_RE.test(result.errorText)) {
           createErrorText = result.errorText;
           createErrorPassword = password;
         }
@@ -2348,8 +2457,15 @@ async function runRarChunkBatchExtract(
       return primary.password;
     }
     if (!flatMode && createErrorText) {
-      onLog?.("WARN", `Chunk-Batch Pfadfehler: Wiederholung mit flachem Modus: ${path.basename(archivePath)}`);
       const flatPasswords = createErrorPassword ? prioritizePassword(passwords, createErrorPassword) : passwords;
+      if (await extractTarget.shorten()) {
+        onLog?.("WARN", `Chunk-Batch Pfadfehler: Wiederholung mit verkürztem Zielpfad: ${path.basename(archivePath)}`);
+        const shortAttempt = await runPass(flatPasswords, false);
+        if (shortAttempt.ok) {
+          return shortAttempt.password;
+        }
+      }
+      onLog?.("WARN", `Chunk-Batch Pfadfehler: Wiederholung mit flachem Modus: ${path.basename(archivePath)}`);
       const flatAttempt = await runPass(flatPasswords, true);
       if (flatAttempt.ok) {
         return flatAttempt.password;
@@ -2357,7 +2473,7 @@ async function runRarChunkBatchExtract(
     }
     throw new Error(lastError || "Chunk-Batch fehlgeschlagen");
   } finally {
-    if (subst) await removeSubstMapping(subst);
+    await target?.release();
     await fs.promises.rm(listfilePath, { force: true }).catch(() => {});
   }
 }
@@ -2384,9 +2500,15 @@ async function findAlternativeExtractor(currentCommand: string, archivePath = ""
   return null;
 }
 
-function jvmMaxHeapArg(): string {
-  const totalGb = os.totalmem() / (1024 ** 3);
-  const heapGb = Math.max(1, Math.min(Math.floor(totalGb - 4), 16));
+export function jvmMaxHeapArg(totalBytes = os.totalmem()): string {
+  const totalGb = totalBytes / (1024 ** 3);
+  if (totalGb <= 16.5) {
+    return totalGb < 6 ? "-Xmx1g" : "-Xmx2g";
+  }
+  if (totalGb <= 32.5) {
+    return "-Xmx4g";
+  }
+  const heapGb = Math.max(4, Math.min(Math.floor(totalGb / 4), 8));
   return `-Xmx${heapGb}g`;
 }
 
@@ -2395,41 +2517,22 @@ function shouldUseExtractorPerformanceFlags(): boolean {
   return raw !== "0" && raw !== "false" && raw !== "off" && raw !== "no";
 }
 
-function extractCpuBudgetFromPriority(priority?: string): number {
-  switch (priority) {
-    case "low": return 25;
-    case "middle":
-    case "below_normal": return 50;
-    default: return 75;
-  }
-}
-
-export function extractOsPriority(priority?: string): number {
-  switch (priority) {
-    case "low": return os.constants.priority.PRIORITY_LOW;
-    default: return os.constants.priority.PRIORITY_BELOW_NORMAL;
-  }
-}
-
 function extractCpuBudgetPercent(priority?: string): number {
   const envValue = Number(process.env.RD_EXTRACT_CPU_BUDGET_PERCENT ?? NaN);
   if (Number.isFinite(envValue) && envValue >= 40 && envValue <= 95) {
     return Math.floor(envValue);
   }
-  return extractCpuBudgetFromPriority(priority);
+  return toolCpuBudgetPercent(priority);
 }
 
-let activeNestedExtractorCount = 0;
-
-function activeExtractorDivisor(): number {
-  const snapshot = extractionLimiter.snapshot();
-  const outerConcurrent = Math.max(snapshot.active, Math.min(snapshot.limit, snapshot.active + snapshot.waiting));
-  return Math.max(1, outerConcurrent + activeNestedExtractorCount, activeNestedExtractorCount);
+function reservesCoresForDownloads(hybridMode: boolean): boolean {
+  const downloads = getDownloadsWritingState();
+  return downloads === "unknown" ? hybridMode : downloads === "writing";
 }
 
 export function computeExtractorThreadCount(
   cpuCount: number,
-  hybridMode = false,
+  downloadsNeedCores = false,
   priority?: string,
   activeExtractors = 1
 ): number {
@@ -2439,33 +2542,18 @@ export function computeExtractorThreadCount(
   if (Number.isFinite(envValue) && envValue >= 1 && envValue <= 32) {
     return Math.max(1, Math.floor(Math.floor(envValue) / divisor));
   }
-  const budgetPct = extractCpuBudgetPercent(priority);
-  const budgeted = Math.max(1, Math.floor((cores * budgetPct) / 100));
-  const hybridCoreCap = Math.max(1, Math.min(12, cores - Math.min(4, Math.ceil(cores / 2))));
-  const totalBudget = hybridMode
-    ? Math.min(hybridCoreCap, budgeted)
+  const budgeted = Math.max(1, Math.floor((cores * extractCpuBudgetPercent(priority)) / 100));
+  const coresLeftByDownloads = Math.max(1, Math.min(12, cores - Math.min(4, Math.ceil(cores / 2))));
+  const totalBudget = downloadsNeedCores
+    ? Math.min(coresLeftByDownloads, budgeted)
     : Math.min(16, budgeted);
-  return Math.max(1, Math.floor(totalBudget / divisor));
+  const minimum = cores >= MIN_CORES_FOR_TWO_EXTRACT_THREADS ? 2 : 1;
+  return Math.max(minimum, Math.floor(totalBudget / divisor));
 }
 
 function extractorThreadSwitch(hybridMode = false, priority?: string): string {
   const cpuCount = Math.max(1, os.cpus().length || 1);
-  const threadCount = computeExtractorThreadCount(cpuCount, hybridMode, priority, activeExtractorDivisor());
-  return `-mt${threadCount}`;
-}
-
-function lowerExtractProcessPriority(childPid: number | undefined, cpuPriority?: string): void {
-  if (process.platform !== "win32") {
-    return;
-  }
-  const pid = Number(childPid || 0);
-  if (!Number.isFinite(pid) || pid <= 0) {
-    return;
-  }
-  try {
-    os.setPriority(pid, extractOsPriority(cpuPriority));
-  } catch {
-  }
+  return `-mt${computeExtractorThreadCount(cpuCount, reservesCoresForDownloads(hybridMode), priority, runningExtractorCount())}`;
 }
 
 function killProcessTree(child: { pid?: number; kill: () => void }): void {
@@ -2505,26 +2593,6 @@ function killProcessTree(child: { pid?: number; kill: () => void }): void {
   }
 }
 
-function parseProgressPercent(chunk: string): number | null {
-  const text = String(chunk || "");
-  const matches = text.match(/(?:^|\D)(\d{1,3})%/g);
-  if (!matches) {
-    return null;
-  }
-  let latest: number | null = null;
-  for (const raw of matches) {
-    const digits = raw.match(/(\d{1,3})%/);
-    if (!digits) {
-      continue;
-    }
-    const value = Number(digits[1]);
-    if (Number.isFinite(value) && value >= 0 && value <= 100) {
-      latest = value;
-    }
-  }
-  return latest;
-}
-
 function nextArchivePercent(previous: number, incoming: number): number {
   const prev = Math.max(0, Math.min(100, Math.floor(Number(previous) || 0)));
   const next = Math.max(0, Math.min(100, Math.floor(Number(incoming) || 0)));
@@ -2534,7 +2602,7 @@ function nextArchivePercent(previous: number, incoming: number): number {
 function runExtractCommand(
   command: string,
   args: string[],
-  onChunk?: (chunk: string) => void,
+  onPercent?: (percent: number) => void,
   signal?: AbortSignal,
   timeoutMs?: number,
   passwordAttempt?: PasswordAttemptDetails
@@ -2548,9 +2616,8 @@ function runExtractCommand(
     let output = "";
     let diagnosticOutput = "";
     let diagnosticCategory: ExtractErrorCategory = "unknown";
-    const child = spawnHosted(command, args, { windowsHide: true });
+    const child = spawnHosted(command, args, { windowsHide: true, cpuPriority: currentExtractCpuPriority });
     const activePasswordAttempt = passwordAttempt ? beginPasswordAttempt(passwordAttempt) : undefined;
-    child.once("spawn", () => lowerExtractProcessPriority(child.pid, currentExtractCpuPriority));
     let timeoutId: NodeJS.Timeout | null = null;
     let timedOutByWatchdog = false;
     let abortedBySignal = false;
@@ -2596,8 +2663,12 @@ function runExtractCommand(
       signal.addEventListener("abort", onAbort, { once: true });
     }
 
-    const consumeOutput = (chunk: unknown): void => {
+    const stdoutCarriesOnlyProgress = args.includes("-bso0");
+    const consumeOutput = (chunk: unknown, parsePercent: (chunk: string) => number | null, onlyProgress: boolean): void => {
       const text = typeof chunk === "string" ? chunk : Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk || "");
+      const percent = onPercent && !settled ? parsePercent(text) : null;
+      if (percent !== null) onPercent?.(percent);
+      if (onlyProgress) return;
       if (text && !/^[\s\b\r\d%.,:/\\-]+$/.test(text)) {
         const diagnosticWindow = output.slice(-256) + text;
         const category = classifyExtractionError(diagnosticWindow);
@@ -2607,10 +2678,11 @@ function runExtractCommand(
         }
       }
       output = appendLimited(output, text);
-      onChunk?.(text);
     };
-    child.stdout.on("data", consumeOutput);
-    child.stderr.on("data", consumeOutput);
+    const parseStdoutPercent = createProgressParser();
+    const parseStderrPercent = createProgressParser();
+    child.stdout.on("data", (chunk) => consumeOutput(chunk, parseStdoutPercent, stdoutCarriesOnlyProgress));
+    child.stderr.on("data", (chunk) => consumeOutput(chunk, parseStderrPercent, false));
 
     child.on("error", (error) => {
       const text = cleanErrorText(String(error));
@@ -2662,7 +2734,8 @@ function runExtractCommand(
         missingCommand: false,
         aborted: false,
         timedOut: false,
-        errorText: cleaned || `Exit Code ${String(code ?? "?")}`
+        errorText: cleaned || `Exit Code ${String(code ?? "?")}`,
+        exitCode: code
       });
     });
   });
@@ -2751,7 +2824,7 @@ async function resolveJvmExtractorLayout(): Promise<JvmExtractorLayout | null> {
 
 function parseJvmLine(
   line: string,
-  onArchiveProgress: ((percent: number) => void) | undefined,
+  progress: ToolProgressListener,
   state: JvmParseState
 ): void {
   const trimmed = String(line || "").trim();
@@ -2762,9 +2835,12 @@ function parseJvmLine(
   if (trimmed.startsWith("RD_ATTEMPT_START ")) {
     const match = /^RD_ATTEMPT_START (\d+) (\d+)$/.exec(trimmed);
     const diagnostics = state.diagnostics;
-    if (!match || !diagnostics || diagnostics.closed) return;
+    if (!match || diagnostics?.closed) return;
     const attempt = Number(match[1]);
     const total = Number(match[2]);
+    state.attemptPercent = 0;
+    progress.onAttempt?.(attempt, total);
+    if (!diagnostics) return;
     if (total !== diagnostics.passwords.length || attempt < 1 || attempt > total || diagnostics.seen.has(attempt)) return;
     finishPasswordAttempt(diagnostics.active, "error");
     diagnostics.seen.add(attempt);
@@ -2786,13 +2862,13 @@ function parseJvmLine(
   }
 
   if (trimmed.startsWith("RD_PROGRESS ")) {
-    const parsed = parseProgressPercent(trimmed);
-    if (parsed !== null) {
-      const next = nextArchivePercent(state.bestPercent, parsed);
-      if (next !== state.bestPercent) {
-        state.bestPercent = next;
-        onArchiveProgress?.(next);
-      }
+    const match = /^RD_PROGRESS\s+(\d{1,3})%/.exec(trimmed);
+    if (!match) return;
+    const next = nextArchivePercent(state.attemptPercent, Number(match[1]));
+    if (next !== state.attemptPercent) {
+      state.attemptPercent = next;
+      state.bestPercent = Math.max(state.bestPercent, next);
+      progress.onPercent?.(next);
     }
     return;
   }
@@ -2817,6 +2893,8 @@ function parseJvmLine(
   }
 }
 
+export const JVM_DAEMON_IDLE_SHUTDOWN_MS = 3 * 60 * 1000;
+
 let daemonProcess: HostedChildProcess | null = null;
 let daemonReady = false;
 let daemonBusy = false;
@@ -2825,10 +2903,32 @@ let daemonStdoutBuffer = "";
 let daemonStderrBuffer = "";
 let daemonOutput = "";
 let daemonTimeoutId: NodeJS.Timeout | null = null;
+let daemonIdleTimer: NodeJS.Timeout | null = null;
 let daemonAbortHandler: (() => void) | null = null;
 let daemonLayout: JvmExtractorLayout | null = null;
 
+function clearDaemonIdleTimer(): void {
+  if (daemonIdleTimer) {
+    clearTimeout(daemonIdleTimer);
+    daemonIdleTimer = null;
+  }
+}
+
+function scheduleDaemonIdleShutdown(): void {
+  clearDaemonIdleTimer();
+  if (!daemonProcess || daemonBusy) return;
+  daemonIdleTimer = setTimeout(() => {
+    daemonIdleTimer = null;
+    if (daemonProcess && !daemonBusy) {
+      logger.info("JVM Daemon nach 3 Minuten Leerlauf beendet");
+      shutdownDaemon();
+    }
+  }, JVM_DAEMON_IDLE_SHUTDOWN_MS);
+  daemonIdleTimer.unref?.();
+}
+
 export function shutdownDaemon(): void {
+  clearDaemonIdleTimer();
   if (daemonCurrentRequest) finishJvmPasswordDiagnostics(daemonCurrentRequest.parseState, "aborted");
   if (daemonProcess) {
     try { daemonProcess.stdin?.end(); } catch {  }
@@ -2860,6 +2960,9 @@ function finishDaemonRequest(result: JvmExtractResult): void {
     req.signal.removeEventListener("abort", daemonAbortHandler);
     daemonAbortHandler = null;
   }
+  if (daemonProcess && daemonReady) {
+    scheduleDaemonIdleShutdown();
+  }
   req.resolve(result);
 }
 
@@ -2869,12 +2972,12 @@ function flushDaemonParseBuffers(req: DaemonRequest | null): void {
   }
   if (daemonStdoutBuffer.trim()) {
     daemonOutput = appendJvmDiagnosticLine(daemonOutput, daemonStdoutBuffer);
-    parseJvmLine(daemonStdoutBuffer, req.onArchiveProgress, req.parseState);
+    parseJvmLine(daemonStdoutBuffer, req.progress, req.parseState);
     daemonStdoutBuffer = "";
   }
   if (daemonStderrBuffer.trim()) {
     daemonOutput = appendJvmDiagnosticLine(daemonOutput, daemonStderrBuffer);
-    parseJvmLine(daemonStderrBuffer, req.onArchiveProgress, req.parseState);
+    parseJvmLine(daemonStderrBuffer, req.progress, req.parseState);
     daemonStderrBuffer = "";
   }
 }
@@ -2885,6 +2988,7 @@ function handleDaemonLine(line: string): void {
 
   if (trimmed === "RD_DAEMON_READY") {
     daemonReady = true;
+    scheduleDaemonIdleShutdown();
     logger.info("JVM Daemon bereit (persistent)");
     return;
   }
@@ -2905,7 +3009,6 @@ function handleDaemonLine(line: string): void {
       );
 
       if (code === 0) {
-        req.onArchiveProgress?.(100);
         finishDaemonRequest({
           ok: true, missingCommand: false, missingRuntime: false,
           aborted: false, timedOut: false, errorText: "",
@@ -2932,7 +3035,7 @@ function handleDaemonLine(line: string): void {
   }
 
   if (daemonCurrentRequest) {
-    parseJvmLine(trimmed, daemonCurrentRequest.onArchiveProgress, daemonCurrentRequest.parseState);
+    parseJvmLine(trimmed, daemonCurrentRequest.progress, daemonCurrentRequest.parseState);
   }
 }
 
@@ -2947,7 +3050,7 @@ async function startDaemon(layout: JvmExtractorLayout): Promise<boolean> {
   const args = [
     "-Dfile.encoding=UTF-8",
     `-Djava.io.tmpdir=${jvmTmpDir}`,
-    "-Xms1g",
+    "-Xms128m",
     jvmMaxHeapArg(),
     "-XX:+UseG1GC",
     "-XX:MaxGCPauseMillis=50",
@@ -2960,9 +3063,9 @@ async function startDaemon(layout: JvmExtractorLayout): Promise<boolean> {
   try {
     const child = spawnHosted(layout.javaCommand, args, {
       windowsHide: true,
-      stdio: ["pipe", "pipe", "pipe"]
+      stdio: ["pipe", "pipe", "pipe"],
+      cpuPriority: currentExtractCpuPriority
     });
-    child.once("spawn", () => lowerExtractProcessPriority(child.pid, currentExtractCpuPriority));
     daemonProcess = child;
     daemonLayout = layout;
 
@@ -2987,7 +3090,7 @@ async function startDaemon(layout: JvmExtractorLayout): Promise<boolean> {
       for (const line of lines) {
         daemonOutput = appendJvmDiagnosticLine(daemonOutput, line);
         if (daemonCurrentRequest) {
-          parseJvmLine(line, daemonCurrentRequest.onArchiveProgress, daemonCurrentRequest.parseState);
+          parseJvmLine(line, daemonCurrentRequest.progress, daemonCurrentRequest.parseState);
         }
       }
     });
@@ -3007,6 +3110,7 @@ async function startDaemon(layout: JvmExtractorLayout): Promise<boolean> {
     child.on("close", () => {
       fs.rm(jvmTmpDir, { recursive: true, force: true }, () => {});
       if (daemonProcess !== child) return;
+      clearDaemonIdleTimer();
       if (daemonCurrentRequest) {
         const req = daemonCurrentRequest;
         flushDaemonParseBuffers(req);
@@ -3057,7 +3161,7 @@ function sendDaemonRequest(
   targetDir: string,
   conflictMode: ConflictMode,
   passwordCandidates: string[],
-  onArchiveProgress?: (percent: number) => void,
+  progress: ToolProgressListener,
   signal?: AbortSignal,
   timeoutMs?: number,
   diagnosticContext?: PasswordDiagnosticContext
@@ -3067,11 +3171,12 @@ function sendDaemonRequest(
     const parseState = createJvmParseState(archivePath, passwordCandidates, diagnosticContext);
     const archiveName = path.basename(archivePath);
 
+    clearDaemonIdleTimer();
     daemonBusy = true;
     daemonOutput = "";
     daemonCurrentRequest = {
       resolve,
-      onArchiveProgress,
+      progress,
       signal,
       timeoutMs,
       parseState,
@@ -3139,7 +3244,7 @@ async function runJvmExtractCommand(
   targetDir: string,
   conflictMode: ConflictMode,
   passwordCandidates: string[],
-  onArchiveProgress?: (percent: number) => void,
+  progress: ToolProgressListener,
   signal?: AbortSignal,
   timeoutMs?: number,
   diagnosticContext?: PasswordDiagnosticContext
@@ -3153,9 +3258,9 @@ async function runJvmExtractCommand(
   }
 
   if (await isDaemonAvailable(layout)) {
-    lowerExtractProcessPriority(daemonProcess?.pid, currentExtractCpuPriority);
+    changeRunningToolCpuPriority(daemonProcess?.pid, currentExtractCpuPriority);
     logger.info(`JVM Daemon: Sofort verfügbar, sende Request für ${path.basename(archivePath)} (pwCandidates=${passwordCandidates.length})`);
-    return sendDaemonRequest(archivePath, targetDir, conflictMode, passwordCandidates, onArchiveProgress, signal, timeoutMs, diagnosticContext);
+    return sendDaemonRequest(archivePath, targetDir, conflictMode, passwordCandidates, progress, signal, timeoutMs, diagnosticContext);
   }
 
   if (daemonProcess) {
@@ -3165,11 +3270,11 @@ async function runJvmExtractCommand(
     const ready = await waitForDaemonReady(15_000, signal);
     const waitedMs = Date.now() - waitStartedAt;
     if (ready) {
-      lowerExtractProcessPriority(daemonProcess?.pid, currentExtractCpuPriority);
-      logger.info(`JVM Daemon: Bereit nach ${waitedMs}ms — sende Request für ${path.basename(archivePath)}`);
-      return sendDaemonRequest(archivePath, targetDir, conflictMode, passwordCandidates, onArchiveProgress, signal, timeoutMs, diagnosticContext);
+      changeRunningToolCpuPriority(daemonProcess?.pid, currentExtractCpuPriority);
+      logger.info(`JVM Daemon: Bereit nach ${waitedMs}ms - sende Request für ${path.basename(archivePath)}`);
+      return sendDaemonRequest(archivePath, targetDir, conflictMode, passwordCandidates, progress, signal, timeoutMs, diagnosticContext);
     }
-    logger.warn(`JVM Daemon: Timeout nach ${waitedMs}ms beim Warten — Fallback auf neuen Prozess für ${path.basename(archivePath)}`);
+    logger.warn(`JVM Daemon: Timeout nach ${waitedMs}ms beim Warten - Fallback auf neuen Prozess für ${path.basename(archivePath)}`);
   }
 
   logger.info(`JVM Spawn: Neuer Prozess für ${path.basename(archivePath)}`);
@@ -3180,7 +3285,7 @@ async function runJvmExtractCommand(
   const args = [
     "-Dfile.encoding=UTF-8",
     `-Djava.io.tmpdir=${jvmTmpDir}`,
-    "-Xms1g",
+    "-Xms128m",
     jvmMaxHeapArg(),
     "-XX:+UseG1GC",
     "-XX:MaxGCPauseMillis=50",
@@ -3211,8 +3316,7 @@ async function runJvmExtractCommand(
     let stdoutBuffer = "";
     let stderrBuffer = "";
 
-    const child = spawnHosted(layout.javaCommand, args, { windowsHide: true });
-    child.once("spawn", () => lowerExtractProcessPriority(child.pid, currentExtractCpuPriority));
+    const child = spawnHosted(layout.javaCommand, args, { windowsHide: true, cpuPriority: currentExtractCpuPriority });
 
     const flushLines = (rawChunk: string, fromStdErr = false): void => {
       if (!rawChunk) {
@@ -3223,7 +3327,7 @@ async function runJvmExtractCommand(
       const keep = lines.pop() || "";
       for (const line of lines) {
         output = appendJvmDiagnosticLine(output, line);
-        parseJvmLine(line, onArchiveProgress, parseState);
+        parseJvmLine(line, progress, parseState);
       }
       if (fromStdErr) {
         stderrBuffer = keep;
@@ -3301,8 +3405,8 @@ async function runJvmExtractCommand(
     child.on("close", (code) => {
       output = appendJvmDiagnosticLine(output, stdoutBuffer);
       output = appendJvmDiagnosticLine(output, stderrBuffer);
-      parseJvmLine(stdoutBuffer, onArchiveProgress, parseState);
-      parseJvmLine(stderrBuffer, onArchiveProgress, parseState);
+      parseJvmLine(stdoutBuffer, progress, parseState);
+      parseJvmLine(stderrBuffer, progress, parseState);
 
       if (abortedBySignal) {
         finish({
@@ -3324,7 +3428,6 @@ async function runJvmExtractCommand(
 
       const message = cleanErrorText(parseState.reportedError || output) || `Exit Code ${String(code ?? "?")}`;
       if (code === 0) {
-        onArchiveProgress?.(100);
         finish({
           ok: true, missingCommand: false, missingRuntime: false,
           aborted: false, timedOut: false, errorText: "",
@@ -3351,7 +3454,8 @@ export function buildExternalExtractArgs(
   password = "",
   usePerformanceFlags = true,
   hybridMode = false,
-  flatMode = false
+  flatMode = false,
+  useProgressSwitch = sevenZipSupportsProgressSwitch
 ): string[] {
   const mode = effectiveConflictMode(conflictMode);
   if (isRarNativeCommand(command)) {
@@ -3359,7 +3463,7 @@ export function buildExternalExtractArgs(
     const overwrite = mode === "overwrite" ? "-o+" : mode === "rename" ? "-or" : "-o-";
     const pass = password ? `-p${password}` : "-p-";
     const perfArgs = usePerformanceFlags && shouldUseExtractorPerformanceFlags()
-      ? ["-idc", extractorThreadSwitch(hybridMode, currentExtractCpuPriority)]
+      ? ["-idc", "-c-", extractorThreadSwitch(hybridMode, currentExtractCpuPriority)]
       : [];
     return [extractCmd, overwrite, pass, "-y", ...perfArgs, archivePath, `${targetDir}${path.sep}`];
   }
@@ -3367,20 +3471,20 @@ export function buildExternalExtractArgs(
   const extractCmd = flatMode ? "e" : "x";
   const overwrite = mode === "overwrite" ? "-aoa" : mode === "rename" ? "-aou" : "-aos";
   const pass = password ? `-p${password}` : "-p";
-  return [extractCmd, "-y", overwrite, pass, archivePath, `-o${targetDir}`];
+  const progressArgs = useProgressSwitch && is7zCommand(command) ? ["-bso0", "-bsp1"] : [];
+  return [extractCmd, "-y", overwrite, pass, ...progressArgs, archivePath, `-o${targetDir}`];
 }
 
 async function runExternalExtractInner(
   command: string,
   archivePath: string,
-  targetDir: string,
+  target: ExtractTargetPath,
   conflictMode: ConflictMode,
   passwordCandidates: string[],
-  onArchiveProgress: ((percent: number) => void) | undefined,
+  progress: ToolProgressListener,
   signal: AbortSignal | undefined,
   timeoutMs: number,
   hybridMode = false,
-  onPasswordAttempt?: (attempt: number, total: number) => void,
   forceFlatMode = false,
   flatModeResult?: { needed: boolean },
   onLog?: ExtractOptions["onLog"],
@@ -3420,27 +3524,57 @@ async function runExternalExtractInner(
   });
 
   const emptyPasswordCount = passwords.filter((candidate) => candidate === "").length;
-  onLog?.("INFO", `Legacy-Extractor Start: archive=${path.basename(archivePath)}, extractor=${extractorName}, passwordCount=${passwords.length}, forceFlatMode=${forceFlatMode}, targetDir=${targetDir}`);
+  onLog?.("INFO", `Legacy-Extractor Start: archive=${path.basename(archivePath)}, extractor=${extractorName}, passwordCount=${passwords.length}, forceFlatMode=${forceFlatMode}, targetDir=${target.dir}`);
   logger.info(`Legacy-Extractor (${extractorName}): ${path.basename(archivePath)}, passwordCount=${passwords.length}, redacted=true, emptyCandidates=${emptyPasswordCount}${forceFlatMode ? " (flat-mode cached)" : ""}`);
 
-  let announcedStart = false;
+  const isSevenZip = extractorCommandKind(command) === "seven_zip";
   let bestPercent = 0;
   let passwordAttempt = 0;
   let attemptPercent = 0;
-  const reportAttemptProgress = (chunk: string): void => {
-    const parsed = parseProgressPercent(chunk);
-    if (parsed === null) return;
-    const next = nextArchivePercent(attemptPercent, parsed);
+  const reportAttemptProgress = (percent: number): void => {
+    if (isSevenZip) {
+      progress.onPercent?.(Math.min(SEVEN_ZIP_MAX_RUNNING_PERCENT, percent));
+      return;
+    }
+    const next = nextArchivePercent(attemptPercent, percent);
     if (next !== attemptPercent) {
       attemptPercent = next;
       bestPercent = Math.max(bestPercent, next);
-      onArchiveProgress?.(next);
+      progress.onPercent?.(next);
     }
   };
   let usePerformanceFlags = externalExtractorSupportsPerfFlags && shouldUseExtractorPerformanceFlags();
+  let useProgressSwitch = isSevenZip && sevenZipSupportsProgressSwitch;
+  const runAttempt = async (password: string, total: number, flat: boolean): Promise<ExtractSpawnResult> => {
+    const mode = flat ? "/flat" : "";
+    const run = async (backendMode: string): Promise<ExtractSpawnResult> => {
+      attemptPercent = 0;
+      progress.onAttempt?.(passwordAttempt, total);
+      const args = buildExternalExtractArgs(command, archivePath, target.dir, conflictMode, password, usePerformanceFlags, hybridMode, flat, useProgressSwitch);
+      await prepareTarget?.();
+      return runExtractCommand(command, args, reportAttemptProgress, signal, timeoutMs, attemptDetails(password, passwordAttempt, total, backendMode));
+    };
+    let result = await run(mode);
+    if (!result.ok && useProgressSwitch && isSevenZipCommandLineError(result)) {
+      useProgressSwitch = false;
+      onLog?.("WARN", `Entpacker ohne Fortschrittsausgabe fortgesetzt: ${path.basename(archivePath)}`);
+      logger.warn(`Entpacker ohne Fortschrittsausgabe fortgesetzt: ${path.basename(archivePath)}`);
+      result = await run(`${mode}/compat`);
+      if (!isSevenZipCommandLineError(result)) sevenZipSupportsProgressSwitch = false;
+    }
+    if (!result.ok && usePerformanceFlags && isRarNativeCommand(command) && isUnsupportedExtractorSwitchError(result.errorText)) {
+      usePerformanceFlags = false;
+      externalExtractorSupportsPerfFlags = false;
+      onLog?.("WARN", `Entpacker ohne Performance-Flags fortgesetzt: ${path.basename(archivePath)}`);
+      logger.warn(`Entpacker ohne Performance-Flags fortgesetzt: ${path.basename(archivePath)}`);
+      result = await run(`${mode}/compat`);
+    }
+    return result;
+  };
   const summarizeResultError = (errorText: string): string => cleanErrorText(errorText);
   let createErrorText = "";
   let createErrorPassword = "";
+  let highProgressCorruptDetected = false;
 
   if (forceFlatMode) {
     logger.info(`Flat-Modus direkt (gespeichert vom vorherigen Archiv): ${path.basename(archivePath)}`);
@@ -3448,17 +3582,12 @@ async function runExternalExtractInner(
     for (const password of passwords) {
       if (signal?.aborted) throw new Error("aborted:extract");
       passwordAttempt += 1;
-      attemptPercent = 0;
-      onPasswordAttempt?.(passwordAttempt, passwords.length);
-      onArchiveProgress?.(0);
       onLog?.("INFO", `Flach-Extraktion Versuch ${passwordAttempt}/${passwords.length}: archive=${path.basename(archivePath)}, password=<redacted>`);
       logger.info(`Flach-Extraktion Versuch ${passwordAttempt}/${passwords.length} für ${path.basename(archivePath)} (password=<redacted>)`);
-      const args = buildExternalExtractArgs(command, archivePath, targetDir, conflictMode, password, usePerformanceFlags, hybridMode, true);
-      await prepareTarget?.();
-      const result = await runExtractCommand(command, args, reportAttemptProgress, signal, timeoutMs, attemptDetails(password, passwordAttempt, passwords.length, "/flat"));
+      const result = await runAttempt(password, passwords.length, true);
       logger.info(`Flach-Extraktion Versuch ${passwordAttempt}/${passwords.length}: ok=${result.ok}, bestPercent=${bestPercent}`);
       onLog?.("INFO", `Flach-Extraktion Ergebnis ${passwordAttempt}/${passwords.length}: archive=${path.basename(archivePath)}, ok=${result.ok}, timedOut=${result.timedOut}, missingCommand=${result.missingCommand}, bestPercent=${bestPercent}`);
-      if (result.ok) { if (flatModeResult) flatModeResult.needed = true; onArchiveProgress?.(100); return password; }
+      if (result.ok) { if (flatModeResult) flatModeResult.needed = true; return password; }
       if (result.aborted) throw new Error("aborted:extract");
       if (result.timedOut || result.missingCommand) {
         rememberError(result.errorText);
@@ -3466,6 +3595,7 @@ async function runExternalExtractInner(
       }
       const attemptCategory = classifyExtractionError(result.errorText);
       const unencryptedCrcFailure = await isUnencryptedCrcAttempt(result.errorText, attemptCategory);
+      const highProgressCorrupt = passwordAttempt === passwords.length && isHighProgressCorruptFailure(attemptPercent, result.errorText, attemptCategory);
       if ((passwordAttempt === passwords.length || unencryptedCrcFailure) && ["crc_error", "wrong_password"].includes(attemptCategory)) {
         const damage = await checkDamage?.();
         if (damage) throw damage;
@@ -3478,6 +3608,10 @@ async function runExternalExtractInner(
         }
         break;
       }
+      if (highProgressCorrupt) {
+        highProgressCorruptDetected = true;
+        break;
+      }
       if (unencryptedCrcFailure) {
         if (passwordAttempt < passwords.length) {
           logger.info(`Unverschlüsseltes RAR mit CRC-Fehler: weitere Passwortversuche übersprungen (${passwordAttempt}/${passwords.length}): ${path.basename(archivePath)}`);
@@ -3486,41 +3620,22 @@ async function runExternalExtractInner(
         break;
       }
     }
-    throw withExtractionErrorHints(new Error(lastError || "Entpacken fehlgeschlagen (flat-mode)"), { legacyBestPercent: bestPercent, legacyExtractor: extractorName });
+    throw withExtractionErrorHints(new Error(lastError || "Entpacken fehlgeschlagen (flat-mode)"), {
+      highProgressCorrupt: highProgressCorruptDetected,
+      legacyBestPercent: bestPercent,
+      legacyExtractor: extractorName
+    });
   }
 
   for (const password of passwords) {
     if (signal?.aborted) {
       throw new Error("aborted:extract");
     }
-    if (!announcedStart) {
-      announcedStart = true;
-      onArchiveProgress?.(0);
-    }
     passwordAttempt += 1;
-    attemptPercent = 0;
     const attemptStartedAt = Date.now();
     onLog?.("INFO", `Legacy-Passwort-Versuch ${passwordAttempt}/${passwords.length}: archive=${path.basename(archivePath)}, password=<redacted>`);
     logger.info(`Legacy-Passwort-Versuch ${passwordAttempt}/${passwords.length} für ${path.basename(archivePath)} (password=<redacted>)`);
-    if (passwords.length > 1) {
-      onPasswordAttempt?.(passwordAttempt, passwords.length);
-    }
-    let args = buildExternalExtractArgs(command, archivePath, targetDir, conflictMode, password, usePerformanceFlags, hybridMode);
-    await prepareTarget?.();
-    let result = await runExtractCommand(command, args, reportAttemptProgress, signal, timeoutMs, attemptDetails(password, passwordAttempt, passwords.length));
-
-    if (!result.ok && usePerformanceFlags && isUnsupportedExtractorSwitchError(result.errorText)) {
-      usePerformanceFlags = false;
-      externalExtractorSupportsPerfFlags = false;
-      onLog?.("WARN", `Entpacker ohne Performance-Flags fortgesetzt: ${path.basename(archivePath)}`);
-      logger.warn(`Entpacker ohne Performance-Flags fortgesetzt: ${path.basename(archivePath)}`);
-      args = buildExternalExtractArgs(command, archivePath, targetDir, conflictMode, password, false, hybridMode);
-      await prepareTarget?.();
-      attemptPercent = 0;
-      onPasswordAttempt?.(passwordAttempt, passwords.length);
-      onArchiveProgress?.(0);
-      result = await runExtractCommand(command, args, reportAttemptProgress, signal, timeoutMs, attemptDetails(password, passwordAttempt, passwords.length, "/compat"));
-    }
+    const result = await runAttempt(password, passwords.length, false);
 
       logger.info(
         `Legacy-Passwort-Versuch Ergebnis: archive=${path.basename(archivePath)}, attempt=${passwordAttempt}/${passwords.length}, ` +
@@ -3536,7 +3651,6 @@ async function runExternalExtractInner(
       }
 
     if (result.ok) {
-      onArchiveProgress?.(100);
       return password;
     }
 
@@ -3551,6 +3665,7 @@ async function runExternalExtractInner(
 
     if (result.missingCommand) {
       resolvedExtractorCommand = null;
+      workingExtractorCommands.clear();
       resolveFailureReason = NO_EXTRACTOR_MESSAGE;
       resolveFailureAt = Date.now();
       throw withExtractionErrorHints(new Error(NO_EXTRACTOR_MESSAGE), { legacyBestPercent: bestPercent, legacyExtractor: extractorName });
@@ -3558,13 +3673,14 @@ async function runExternalExtractInner(
 
     const attemptCategory = classifyExtractionError(result.errorText);
     const unencryptedCrcFailure = await isUnencryptedCrcAttempt(result.errorText, attemptCategory);
+    const highProgressCorrupt = passwordAttempt === passwords.length && isHighProgressCorruptFailure(attemptPercent, result.errorText, attemptCategory);
 
     if ((passwordAttempt === passwords.length || unencryptedCrcFailure) && ["crc_error", "wrong_password"].includes(attemptCategory)) {
       const damage = await checkDamage?.();
       if (damage) throw damage;
     }
 
-    if (!createErrorText && result.errorText.includes("Cannot create")) {
+    if (!createErrorText && PATH_CREATE_ERROR_RE.test(result.errorText)) {
       createErrorText = result.errorText;
       createErrorPassword = password;
       logger.warn(`Entpack-Pfadfehler gemerkt: archive=${path.basename(archivePath)}, attempt=${passwordAttempt}/${passwords.length}, extractor=${extractorName}, password=<redacted>`);
@@ -3578,6 +3694,11 @@ async function runExternalExtractInner(
         logger.info(`Fehlende Archivteile erkannt: weitere Passwortversuche übersprungen (${passwordAttempt}/${passwords.length}): ${path.basename(archivePath)}`);
         onLog?.("INFO", `Fehlende Archivteile erkannt: weitere Passwortversuche übersprungen (${passwordAttempt}/${passwords.length}): ${path.basename(archivePath)}`);
       }
+      break;
+    }
+
+    if (highProgressCorrupt) {
+      highProgressCorruptDetected = true;
       break;
     }
 
@@ -3598,11 +3719,19 @@ async function runExternalExtractInner(
     }
   }
 
-  const pathCreateError = missingPartsError ? "" : (createErrorText || (lastError.includes("Cannot create") ? lastError : ""));
+  const pathCreateError = missingPartsError || highProgressCorruptDetected ? "" : (createErrorText || (PATH_CREATE_ERROR_RE.test(lastError) ? lastError : ""));
   if (pathCreateError) {
     const flatPasswords = createErrorPassword
       ? prioritizePassword(passwords, createErrorPassword)
       : passwords;
+    if (await target.shorten()) {
+      logger.warn(`Entpack-Pfadfehler: Wiederholung mit verkürztem Zielpfad: ${path.basename(archivePath)}`);
+      onLog?.("WARN", `Entpack-Pfadfehler: Wiederholung mit verkürztem Zielpfad: ${path.basename(archivePath)}`);
+      return runExternalExtractInner(
+        command, archivePath, target, conflictMode, flatPasswords, progress, signal, timeoutMs, hybridMode,
+        false, flatModeResult, onLog, prepareTarget, diagnosticContext, checkDamage
+      );
+    }
     logger.warn(`Entpack-Pfadfehler: Wiederholung mit flachem Modus: ${path.basename(archivePath)}`);
     onLog?.("WARN", `Entpack-Pfadfehler: Wiederholung mit flachem Modus: ${path.basename(archivePath)}`);
     bestPercent = 0;
@@ -3613,17 +3742,10 @@ async function runExternalExtractInner(
       passwordAttempt += 1;
       logger.info(`Flach-Extraktion Versuch ${passwordAttempt}/${passwords.length} für ${path.basename(archivePath)} (password=<redacted>)`);
       onLog?.("INFO", `Flach-Extraktion Versuch ${passwordAttempt}/${flatPasswords.length}: archive=${path.basename(archivePath)}, password=<redacted>`);
-      const args = buildExternalExtractArgs(command, archivePath, targetDir, conflictMode, password, usePerformanceFlags, hybridMode, true);
-      await prepareTarget?.();
-      const result = await runExtractCommand(command, args, (chunk) => {
-        const parsed = parseProgressPercent(chunk);
-        if (parsed === null) return;
-        const next = nextArchivePercent(bestPercent, parsed);
-        if (next !== bestPercent) { bestPercent = next; onArchiveProgress?.(bestPercent); }
-      }, signal, timeoutMs, attemptDetails(password, passwordAttempt, flatPasswords.length, "/flat"));
+      const result = await runAttempt(password, flatPasswords.length, true);
       logger.info(`Flach-Extraktion Versuch ${passwordAttempt}/${passwords.length}: ok=${result.ok}, bestPercent=${bestPercent}`);
       onLog?.("INFO", `Flach-Extraktion Ergebnis ${passwordAttempt}/${flatPasswords.length}: archive=${path.basename(archivePath)}, ok=${result.ok}, timedOut=${result.timedOut}, missingCommand=${result.missingCommand}, bestPercent=${bestPercent}`);
-      if (result.ok) { if (flatModeResult) flatModeResult.needed = true; onArchiveProgress?.(100); return password; }
+      if (result.ok) { if (flatModeResult) flatModeResult.needed = true; return password; }
       if (result.aborted) throw new Error("aborted:extract");
       if (result.timedOut || result.missingCommand) {
         rememberError(result.errorText);
@@ -3631,21 +3753,42 @@ async function runExternalExtractInner(
       }
       const attemptCategory = classifyExtractionError(result.errorText);
       const unencryptedCrcFailure = await isUnencryptedCrcAttempt(result.errorText, attemptCategory);
+      const highProgressCorrupt = passwordAttempt === flatPasswords.length && isHighProgressCorruptFailure(attemptPercent, result.errorText, attemptCategory);
       if ((passwordAttempt === flatPasswords.length || unencryptedCrcFailure) && ["crc_error", "wrong_password"].includes(attemptCategory)) {
         const damage = await checkDamage?.();
         if (damage) throw damage;
       }
       rememberError(result.errorText);
+      if (highProgressCorrupt) {
+        highProgressCorruptDetected = true;
+        break;
+      }
       if (attemptCategory === "missing_parts" || unencryptedCrcFailure) break;
     }
   }
 
-  throw withExtractionErrorHints(new Error(lastError || "Entpacken fehlgeschlagen"), { legacyBestPercent: bestPercent, legacyExtractor: extractorName });
+  throw withExtractionErrorHints(new Error(lastError || "Entpacken fehlgeschlagen"), {
+    highProgressCorrupt: highProgressCorruptDetected,
+    legacyBestPercent: bestPercent,
+    legacyExtractor: extractorName
+  });
 }
 
-function isFinalRarRecoveryFailure(error: unknown): boolean {
-  return classifyExtractionError(error) === "crc_error"
-    || String(error).includes("RAR-Wiederherstellung mit den vorhandenen Passwort-Kandidaten fehlgeschlagen");
+function isRepairableError(error: unknown): error is Error {
+  const category = classifyExtractionError(error);
+  return error instanceof Error && (category === "crc_error" || category === "wrong_password");
+}
+
+function provesDamagedCopy(error: unknown): boolean {
+  const category = classifyExtractionError(error);
+  return category !== "disk_full" && category !== "no_extractor" && !isSystemError(error) && !PATH_CREATE_ERROR_RE.test(String(error));
+}
+
+async function findRarRepairCommand(archivePath: string): Promise<string | undefined> {
+  for (const candidate of nativeExtractorCandidates(archivePath)) {
+    if (/^rar(?:\.exe)?$/i.test(path.basename(candidate)) && isAbsoluteCommand(candidate) && await fileExistsAsync(candidate)) return candidate;
+  }
+  return undefined;
 }
 
 async function runExternalExtract(
@@ -3653,95 +3796,14 @@ async function runExternalExtract(
   targetDir: string,
   conflictMode: ConflictMode,
   passwordCandidates: string[],
-  onArchiveProgress?: (percent: number) => void,
+  progress: ArchiveProgressListener,
   signal?: AbortSignal,
   hybridMode = false,
-  onPasswordAttempt?: (attempt: number, total: number) => void,
   forceFlatMode = false,
   flatModeResult?: { needed: boolean },
   onLog?: ExtractOptions["onLog"],
   prepareTarget?: () => Promise<void>,
-  diagnosticContext?: PasswordDiagnosticContext,
-  onActivity?: (activity: ExtractProgressUpdate["activity"]) => void
-): Promise<string> {
-  const extract = (source: string, activeSignal = signal): Promise<string> => runExternalExtractUnrepaired(
-    source, targetDir, conflictMode, passwordCandidates, onArchiveProgress, activeSignal,
-    hybridMode, onPasswordAttempt, forceFlatMode, flatModeResult, onLog, prepareTarget, diagnosticContext, onActivity
-  );
-  try {
-    return await extract(archivePath);
-  } catch (originalError) {
-    if (signal?.aborted || !["crc_error", "wrong_password"].includes(classifyExtractionError(originalError)) || !isRarArchivePath(archivePath)) throw originalError;
-    const volumes = (await collectArchiveCleanupTargetsAsync(archivePath)).filter(file => /\.(rar|r\d{2,3})$/i.test(file));
-    let recoverable = false;
-    const intactVolumes = (originalError as ExtractionErrorWithHints).intactVolumes || [];
-    const damagedVolumes = excludeIntactVolumes(volumes, intactVolumes);
-    for (const volume of damagedVolumes) if (await hasRarRecoveryRecord(volume, passwordCandidates, signal)) recoverable = true;
-    if (!recoverable) throw originalError;
-    let command: string | undefined;
-    for (const candidate of nativeExtractorCandidates(archivePath)) {
-      if (/^rar(?:\.exe)?$/i.test(path.basename(candidate)) && isAbsoluteCommand(candidate) && await fileExistsAsync(candidate)) {
-        command = candidate;
-        break;
-      }
-    }
-    if (!command) throw originalError;
-    if (await isRarSetUnrecoverable(volumes)) {
-      onLog?.("INFO", `RAR-Wiederherstellung übersprungen, unveränderte Dateien waren bereits nicht reparierbar: archive=${path.basename(archivePath)}`);
-      throw originalError;
-    }
-    const volumeBytes = new Map(await Promise.all(volumes.map(async (volume): Promise<[string, number]> => [volume, await fs.promises.stat(volume).then((stat) => stat.size, () => 0)])));
-    const totalTimeoutMs = rarRecoveryTotalTimeoutMs([...volumeBytes.values()].reduce((total, size) => total + size, 0));
-    let repairTimedOut = false;
-    onActivity?.("repairing");
-    onLog?.("INFO", `RAR-Wiederherstellung auf Arbeitskopie: archive=${path.basename(archivePath)}, volumes=${volumes.length}, zu reparieren=${damagedVolumes.length}`);
-    try {
-      return await withRecoveredRar(archivePath, volumes, async (source, destination, recoverySignal) => {
-        const repairPasswords = await selectRarRepairPasswords(source, passwordCandidates, recoverySignal);
-        if (!repairPasswords.length) throw new Error("RAR-Wiederherstellung: kein gültiger Header-Schlüssel");
-        await repairRarWithPasswords(source, destination, repairPasswords, async (file, attempt, password) => {
-          const warmSource = keepFilePageCacheWarm(file, { signal: recoverySignal });
-          try {
-            const result = await runExtractCommand(command, ["r", "-y", password ? `-p${password}` : "-p-", "-idq", file, `${attempt}${path.sep}`], undefined, recoverySignal, rarRecoveryAttemptTimeoutMs(volumeBytes.get(file) || 0));
-            if (result.aborted || recoverySignal?.aborted) throw new Error("aborted:extract");
-            if (result.timedOut) {
-              repairTimedOut = true;
-              throw new Error(`RAR-Wiederherstellung abgebrochen: ${result.errorText}`);
-            }
-            return result.ok;
-          } finally {
-            await warmSource.stop();
-          }
-        }, recoverySignal, true);
-      }, async (source, recoverySignal) => {
-        const password = await extract(source, recoverySignal);
-        onLog?.("INFO", `RAR-Wiederherstellung erfolgreich geprüft: archive=${path.basename(archivePath)}`);
-        return password;
-      }, signal, passwordCandidates, totalTimeoutMs, intactVolumes);
-    } catch (recoveryError) {
-      if (signal?.aborted) throw new Error("aborted:extract");
-      if (!repairTimedOut && isFinalRarRecoveryFailure(recoveryError)) await markRarSetUnrecoverable(volumes);
-      onLog?.("WARN", `RAR-Wiederherstellung nicht erfolgreich: archive=${path.basename(archivePath)}, reason=${cleanErrorText(String(recoveryError))}`);
-      throw originalError;
-    }
-  }
-}
-
-async function runExternalExtractUnrepaired(
-  archivePath: string,
-  targetDir: string,
-  conflictMode: ConflictMode,
-  passwordCandidates: string[],
-  onArchiveProgress?: (percent: number) => void,
-  signal?: AbortSignal,
-  hybridMode = false,
-  onPasswordAttempt?: (attempt: number, total: number) => void,
-  forceFlatMode = false,
-  flatModeResult?: { needed: boolean },
-  onLog?: ExtractOptions["onLog"],
-  prepareTarget?: () => Promise<void>,
-  diagnosticContext?: PasswordDiagnosticContext,
-  onActivity?: (activity: ExtractProgressUpdate["activity"]) => void
+  diagnosticContext?: PasswordDiagnosticContext
 ): Promise<string> {
   const timeoutMs = await computeExtractTimeoutMs(archivePath);
   const configuredBackendMode = extractorBackendMode();
@@ -3754,7 +3816,7 @@ async function runExternalExtractUnrepaired(
   let damageCheck: Promise<Error | undefined> | undefined;
   const checkDamage = (): Promise<Error | undefined> => damageCheck ??= (async () => {
     if (!isRarArchivePath(archivePath)) return;
-    onActivity?.("integrity");
+    progress.onActivity("integrity");
     const volumes = (await collectArchiveCleanupTargetsAsync(archivePath)).filter(file => /\.(rar|r\d{2,3})$/i.test(file));
     const intactVolumes: string[] = [];
     let damageMessage = "";
@@ -3781,11 +3843,11 @@ async function runExternalExtractUnrepaired(
 
   await fs.promises.mkdir(targetDir, { recursive: true });
 
-  let subst: SubstMapping | null = null;
+  let target: ExtractTargetPath | null = null;
 
   try {
     if (backendMode !== "legacy") {
-      onActivity?.("checking");
+      progress.onActivity("opening");
       const layout = await resolveJvmExtractorLayout();
       if (!layout) {
         jvmFailureReason = NO_JVM_EXTRACTOR_MESSAGE;
@@ -3801,7 +3863,7 @@ async function runExternalExtractUnrepaired(
         await prepareTarget?.();
         const jvmResult = await runJvmExtractCommand(
           layout, archivePath, targetDir, conflictMode, passwordCandidates,
-          onArchiveProgress, signal, timeoutMs, diagnosticContext
+          progress, signal, timeoutMs, diagnosticContext
         );
         const jvmMs = Date.now() - jvmStartedAt;
         onLog?.("INFO", `JVM-Extractor Ergebnis: archive=${archiveName}, ok=${jvmResult.ok}, ms=${jvmMs}, timedOut=${jvmResult.timedOut}, aborted=${jvmResult.aborted}, backend=${jvmResult.backend || "unknown"}, usedPassword=${jvmResult.usedPassword ? "yes" : "no"}`);
@@ -3850,12 +3912,9 @@ async function runExternalExtractUnrepaired(
       }
     }
 
-    subst = await createSubstMapping(targetDir);
-    const effectiveTargetDir = subst ? `${subst.drive}:\\` : targetDir;
-    if (subst) {
-      onLog?.("INFO", `Legacy-Zielpfad verkuerzt via subst: archive=${archiveName}, originalTargetDir=${targetDir}, effectiveTargetDir=${effectiveTargetDir}`);
-    } else {
-      onLog?.("INFO", `Legacy-Zielpfad unveraendert: archive=${archiveName}, effectiveTargetDir=${effectiveTargetDir}`);
+    const extractTarget = target = await openExtractTargetPath(targetDir);
+    if (extractTarget.dir !== targetDir) {
+      onLog?.("INFO", `Legacy-Zielpfad verkürzt via subst: archive=${archiveName}, originalTargetDir=${targetDir}, effectiveTargetDir=${extractTarget.dir}`);
     }
 
     const command = await resolveExtractorCommand(archivePath);
@@ -3865,27 +3924,36 @@ async function runExternalExtractUnrepaired(
     try {
       try {
         password = await runExternalExtractInner(
-          command, archivePath, effectiveTargetDir, conflictMode, passwordCandidates,
-          onArchiveProgress, signal, timeoutMs, hybridMode, onPasswordAttempt,
+          command, archivePath, extractTarget, conflictMode, passwordCandidates,
+          progress, signal, timeoutMs, hybridMode,
           forceFlatMode, flatModeResult, onLog, prepareTarget, diagnosticContext, checkDamage
         );
       } catch (primaryError) {
         if ((primaryError as ExtractionErrorWithHints).confirmedArchiveDamage) throw primaryError;
+        const primaryHints = primaryError as ExtractionErrorWithHints;
         const isRar = /\.rar$/i.test(archiveName) || /\.r\d{2,3}$/i.test(archiveName);
         const errText = String((primaryError as Error)?.message || primaryError || "");
         const primaryCategory = classifyExtractionError(errText);
+        const primaryBestPercent = Number.isFinite(primaryHints.legacyBestPercent) ? Number(primaryHints.legacyBestPercent || 0) : 0;
+        if (primaryHints.highProgressCorrupt || isHighProgressCorruptFailure(primaryBestPercent, errText, primaryCategory)) {
+          const damage = await checkDamage();
+          if (damage) throw damage;
+          logger.info(`Legacy-Alternativ-Entpacker übersprungen (CRC-/Datenbeschädigung bei ${primaryBestPercent}%): ${archiveName}`);
+          onLog?.("INFO", `Legacy-Alternativ-Entpacker übersprungen (CRC-/Datenbeschädigung bei ${primaryBestPercent}%): ${archiveName}`);
+          throw primaryError;
+        }
         const isPasswordOrCorrupt = primaryCategory !== "missing_parts" && /wrong.password|checksum error|corrupt/i.test(errText);
         if (isRar && isPasswordOrCorrupt && !signal?.aborted) {
           const alt = await findAlternativeExtractor(command, archivePath);
           if (alt) {
-            onActivity?.("checking");
+            progress.onActivity("checking");
             const altName = path.basename(alt).replace(/\.exe$/i, "");
             onLog?.("INFO", `Legacy-Fallback: primary=${path.basename(command)}, alternative=${altName}, archive=${archiveName}`);
             logger.info(`Legacy-Fallback: ${path.basename(command)} fehlgeschlagen bei RAR, versuche ${altName}: ${archiveName}`);
             usedCommand = alt;
             password = await runExternalExtractInner(
-              alt, archivePath, effectiveTargetDir, conflictMode, passwordCandidates,
-              onArchiveProgress, signal, timeoutMs, hybridMode, onPasswordAttempt,
+              alt, archivePath, extractTarget, conflictMode, passwordCandidates,
+              progress, signal, timeoutMs, hybridMode,
               forceFlatMode, flatModeResult, onLog, prepareTarget, diagnosticContext, checkDamage
             );
           } else {
@@ -3904,11 +3972,23 @@ async function runExternalExtractUnrepaired(
         ? Number(initialLegacyHints.legacyBestPercent || 0)
         : 0;
       const isCrcOrWrongPw = initialLegacyCategory === "crc_error" || initialLegacyCategory === "wrong_password";
+      const isHighProgressLegacyCorrupt = initialLegacyHints.highProgressCorrupt === true
+        || isHighProgressCorruptFailure(initialLegacyBestPercent, initialLegacyText, initialLegacyCategory);
       const alreadyTriedAlternativeExtractor = usedCommand !== command;
       let finalLegacyError: Error;
 
-      if (isCrcOrWrongPw && !alreadyTriedAlternativeExtractor && !signal?.aborted) {
-        onActivity?.("retrying");
+      if (isHighProgressLegacyCorrupt && !signal?.aborted) {
+        const damage = await checkDamage();
+        if (damage) throw damage;
+        logger.info(`Legacy-Retry übersprungen (CRC-/Datenbeschädigung bei ${initialLegacyBestPercent}%): ${archiveName}`);
+        onLog?.("INFO", `Legacy-Retry übersprungen (CRC-/Datenbeschädigung bei ${initialLegacyBestPercent}%): ${archiveName}`);
+        finalLegacyError = withExtractionErrorHints(legacyError, {
+          highProgressCorrupt: true,
+          suggestRedownload: true,
+          jvmFailureReason: jvmFailureReason || undefined
+        });
+      } else if (isCrcOrWrongPw && !alreadyTriedAlternativeExtractor && !signal?.aborted) {
+        progress.onActivity("retrying");
         const retryDelayMs = 2500;
         logger.warn(
           `Legacy-Extraktion fehlgeschlagen (${initialLegacyCategory}), Retry nach ${retryDelayMs}ms Delay: ${archiveName}`
@@ -3921,14 +4001,13 @@ async function runExternalExtractUnrepaired(
             const retryPassword = await runExternalExtractInner(
               retryCmd,
               archivePath,
-              effectiveTargetDir,
+              extractTarget,
               conflictMode,
               passwordCandidates,
-              onArchiveProgress,
+              progress,
               signal,
               timeoutMs,
               hybridMode,
-              onPasswordAttempt,
               forceFlatMode,
               flatModeResult,
               onLog,
@@ -3983,7 +4062,7 @@ async function runExternalExtractUnrepaired(
       if (!signal?.aborted && shouldFallbackLegacyRarToJvm(archivePath, configuredBackendMode, backendMode, finalLegacyText, finalLegacyBestPercent)) {
         const layout = await resolveJvmExtractorLayout();
         if (layout) {
-          onActivity?.("checking");
+          progress.onActivity("checking");
           logger.warn(`Legacy->JVM-Fallback: archive=${archiveName}, bestPercent=${finalLegacyBestPercent}, reason=${cleanErrorText(finalLegacyText)}`);
           onLog?.("WARN", `Legacy->JVM-Fallback: archive=${archiveName}, bestPercent=${finalLegacyBestPercent}, reason=${cleanErrorText(finalLegacyText)}`);
           const jvmStartedAt = Date.now();
@@ -3994,7 +4073,7 @@ async function runExternalExtractUnrepaired(
             targetDir,
             conflictMode,
             passwordCandidates,
-            onArchiveProgress,
+            progress,
             signal,
             timeoutMs,
             diagnosticContext
@@ -4017,8 +4096,8 @@ async function runExternalExtractUnrepaired(
           logger.warn(`Legacy->JVM-Fallback ebenfalls fehlgeschlagen: ${archiveName} (${cleanErrorText(jvmResult.errorText || "JVM-Extractor fehlgeschlagen")})`);
           onLog?.("WARN", `Legacy->JVM-Fallback ebenfalls fehlgeschlagen: archive=${archiveName}, error=${cleanErrorText(jvmResult.errorText || "JVM-Extractor fehlgeschlagen")}`);
         } else {
-          logger.warn(`Legacy->JVM-Fallback uebersprungen: JVM-Extractor nicht verfuegbar fuer ${archiveName}`);
-          onLog?.("WARN", `Legacy->JVM-Fallback uebersprungen: archive=${archiveName}, reason=no_jvm_extractor`);
+          logger.warn(`Legacy->JVM-Fallback übersprungen: JVM-Extractor nicht verfügbar für ${archiveName}`);
+          onLog?.("WARN", `Legacy->JVM-Fallback übersprungen: archive=${archiveName}, reason=no_jvm_extractor`);
         }
       }
 
@@ -4035,7 +4114,7 @@ async function runExternalExtractUnrepaired(
     onLog?.("INFO", `Extract-Backend Ende: archive=${archiveName}, backend=legacy/${extractorName}, mode=${backendMode}, ms=${Date.now() - totalStartedAt}, legacyMs=${legacyMs}, fallbackFromJvm=${fallbackFromJvm}, usedPassword=${password ? "yes" : "no"}`);
     return password;
   } finally {
-    if (subst) await removeSubstMapping(subst);
+    await target?.release();
   }
 }
 
@@ -4050,7 +4129,7 @@ function isZipInternalLimitError(error: unknown): boolean {
   const text = String(error || "").toLowerCase();
   return text.includes("zip-eintrag zu groß")
     || text.includes("zip-eintrag komprimiert zu groß")
-    || text.includes("zip-eintrag ohne sichere groessenangabe");
+    || text.includes("zip-eintrag ohne sichere größenangabe");
 }
 
 function shouldFallbackToExternalZip(error: unknown): boolean {
@@ -4075,11 +4154,33 @@ export function selectZipFallbackError(internalError: unknown, externalError: un
   return externalError;
 }
 
-async function extractZipArchive(archivePath: string, targetDir: string, conflictMode: ConflictMode, signal?: AbortSignal): Promise<void> {
+function readZipEntry(entry: AdmZip.IZipEntry): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    entry.getDataAsync((data, error) => {
+      if (error) reject(error);
+      else resolve(data);
+    });
+  });
+}
+
+async function extractZipArchive(
+  archivePath: string,
+  targetDir: string,
+  conflictMode: ConflictMode,
+  signal?: AbortSignal,
+  onPercent?: (percent: number) => void
+): Promise<void> {
   const mode = effectiveConflictMode(conflictMode);
   const memoryLimitBytes = zipEntryMemoryLimitBytes();
-  const zip = new AdmZip(archivePath);
+  const zip = new AdmZip(await fs.promises.readFile(archivePath));
   const entries = zip.getEntries();
+  const totalBytes = entries.reduce((sum, entry) => sum + (Number(entry.header?.size) || 0), 0);
+  let handledBytes = 0;
+  const finishEntry = async (entryBytes: number): Promise<void> => {
+    handledBytes += entryBytes;
+    if (totalBytes > 0) onPercent?.((handledBytes / totalBytes) * 100);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
   const resolvedTarget = path.resolve(targetDir);
   const usedOutputs = new Set<string>();
   const renameCounters = new Map<string, number>();
@@ -4114,10 +4215,10 @@ async function extractZipArchive(archivePath: string, targetDir: string, conflic
     const compressedSize = Number(header?.compressedSize ?? header?.dataHeader?.compressedSize ?? NaN);
 
     if (!Number.isFinite(uncompressedSize) || uncompressedSize < 0) {
-      throw new Error("ZIP-Eintrag ohne sichere Groessenangabe fur internen Entpacker");
+      throw new Error("ZIP-Eintrag ohne sichere Größenangabe für internen Entpacker");
     }
     if (!Number.isFinite(compressedSize) || compressedSize < 0) {
-      throw new Error("ZIP-Eintrag ohne sichere Groessenangabe fur internen Entpacker");
+      throw new Error("ZIP-Eintrag ohne sichere Größenangabe für internen Entpacker");
     }
 
     if (uncompressedSize > memoryLimitBytes) {
@@ -4138,6 +4239,7 @@ async function extractZipArchive(archivePath: string, targetDir: string, conflic
     const outputExists = usedOutputs.has(outputKey) || await fs.promises.access(outputPath).then(() => true, () => false);
     if (outputExists) {
       if (mode === "skip") {
+        await finishEntry(uncompressedSize);
         continue;
       }
       if (mode === "rename") {
@@ -4169,7 +4271,7 @@ async function extractZipArchive(archivePath: string, targetDir: string, conflic
     if (signal?.aborted) {
       throw new Error("aborted:extract");
     }
-    const data = entry.getData();
+    const data = await readZipEntry(entry);
     if (data.length > memoryLimitBytes) {
       const entryMb = Math.ceil(data.length / (1024 * 1024));
       const limitMb = Math.ceil(memoryLimitBytes / (1024 * 1024));
@@ -4181,6 +4283,7 @@ async function extractZipArchive(archivePath: string, targetDir: string, conflic
     }
     await fs.promises.writeFile(outputPath, data);
     usedOutputs.add(outputKey);
+    await finishEntry(uncompressedSize);
   }
 }
 
@@ -4280,7 +4383,7 @@ async function computeEffectiveMaxParallel(
       concurrentBytes += sizes[i];
     }
     if (computeRequiredExtractBytes(concurrentBytes) <= freeBytes) {
-      return { effectiveMaxParallel: workers, freeBytes, totalBytes };
+      return { effectiveMaxParallel: workers === sizes.length ? safeRequested : workers, freeBytes, totalBytes };
     }
   }
   return { effectiveMaxParallel: 1, freeBytes, totalBytes };
@@ -4333,36 +4436,6 @@ async function computeArchiveSetBytesAsync(
   } catch {
     return 0;
   }
-}
-
-async function measureDirectoryBytesAsync(rootDir: string, maxEntries = 2000): Promise<number> {
-  let total = 0;
-  let seen = 0;
-  const stack = [rootDir];
-  while (stack.length > 0 && seen < maxEntries) {
-    const dir = stack.pop();
-    if (!dir) continue;
-    let entries: fs.Dirent[];
-    try {
-      entries = await fs.promises.readdir(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      seen += 1;
-      if (seen > maxEntries) break;
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        stack.push(fullPath);
-      } else if (entry.isFile()) {
-        try {
-          total += (await fs.promises.stat(fullPath)).size;
-        } catch {
-        }
-      }
-    }
-  }
-  return total;
 }
 
 async function computeExtractTimeoutMs(
@@ -4478,7 +4551,51 @@ function effectiveConflictMode(conflictMode: ConflictMode): "overwrite" | "skip"
   return "skip";
 }
 
-export async function extractPackageArchives(options: ExtractOptions): Promise<{ extracted: number; failed: number; lastError: string }> {
+async function describeArchiveFiles(archivePath: string): Promise<string> {
+  const files = await collectArchiveCleanupTargetsAsync(archivePath);
+  const states = await Promise.all(files.sort().map((file) => fs.promises.stat(file).then((stat) => `${file}|${stat.size}|${stat.mtimeMs}`, () => file)));
+  return states.join("\n");
+}
+
+async function waitForArchiveFilesToSettle(archivePath: string, signal?: AbortSignal): Promise<void> {
+  const deadline = Date.now() + ADDED_ARCHIVE_SETTLE_LIMIT_MS;
+  for (;;) {
+    if (signal?.aborted) throw new Error("aborted:extract");
+    const files = await collectArchiveCleanupTargetsAsync(archivePath);
+    const writtenAt = await Promise.all(files.map((file) => fs.promises.stat(file).then((stat) => stat.mtimeMs, () => 0)));
+    const ageMs = Date.now() - Math.max(0, ...writtenAt);
+    if (ageMs >= ADDED_ARCHIVE_SETTLE_AGE_MS || ageMs < -ADDED_ARCHIVE_SETTLE_AGE_MS || Date.now() >= deadline) return;
+    await extractRetryDelay(ADDED_ARCHIVE_SETTLE_POLL_MS);
+  }
+}
+
+interface PackageExtractionResult {
+  extracted: number;
+  failed: number;
+  lastError: string;
+  nestedFailedNames?: string[];
+}
+
+export async function extractPackageArchives(options: ExtractOptions): Promise<PackageExtractionResult> {
+  const slots = new ExtractionRunSlots(options.signal);
+  const repairs = options.repairs ?? new RarRepairScope({ signal: options.signal, reserveSpace: options.reserveRepairSpace });
+  try {
+    return await runPackageExtraction(options, slots, repairs);
+  } finally {
+    slots.close();
+    if (repairs !== options.repairs) await repairs.close();
+  }
+}
+
+async function collectRarVolumes(archivePath: string): Promise<string[]> {
+  const targets = await collectArchiveCleanupTargetsAsync(archivePath);
+  const names = await fs.promises.readdir(path.dirname(archivePath)).catch((): string[] => []);
+  const aliases = planRarVolumeAliases(path.basename(archivePath), names);
+  if (aliases.length > 0) return aliases.map(({ sourceName }) => path.join(path.dirname(archivePath), sourceName));
+  return targets.filter((file) => RAR_VOLUME_NAME_RE.test(file));
+}
+
+async function runPackageExtraction(options: ExtractOptions, slots: ExtractionRunSlots, repairs: RarRepairScope): Promise<PackageExtractionResult> {
   if (options.signal?.aborted) {
     throw new Error("aborted:extract");
   }
@@ -4486,7 +4603,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     await fs.promises.mkdir(options.targetDir, { recursive: true });
   } catch {  }
   options.onProgress?.({ current: 0, total: 0, percent: 0, archiveName: "Archive scannen...", phase: "preparing" });
-  const allCandidates = options.drainNestedOnly ? [] : await findArchiveCandidates(options.packageDir);
+  const allCandidates = options.drainNestedOnly ? [] : await findArchiveCandidates(options.packageDir, { preferred: options.onlyArchives });
   const candidates = options.drainNestedOnly
     ? []
     : options.onlyArchives
@@ -4494,7 +4611,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
         const key = process.platform === "win32" ? path.resolve(archivePath).toLowerCase() : path.resolve(archivePath);
         return options.onlyArchives!.has(key);
       })
-      : allCandidates;
+      : [...allCandidates];
   const nestedAtStart = options.extractNested !== false
     ? await findNestedArchiveCandidates(options.targetDir)
     : [];
@@ -4507,7 +4624,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
   logger.info(`Entpacken gestartet: packageDir=${options.packageDir}, targetDir=${options.targetDir}, archives=${candidates.length}${modeSuffix}${nestedSuffix}, cleanupMode=${options.cleanupMode}, conflictMode=${options.conflictMode}`);
   options.onLog?.("INFO", `Entpacken gestartet: packageDir=${options.packageDir}, targetDir=${options.targetDir}, archives=${candidates.length}${modeSuffix}${nestedSuffix}, cleanupMode=${options.cleanupMode}, conflictMode=${options.conflictMode}`);
 
-  if (candidates.length === 0 && nestedAtStart.length === 0) {
+  if (candidates.length === 0 && nestedAtStart.length === 0 && !options.archiveSource) {
     if (!options.onlyArchives && !options.drainNestedOnly) {
       const existingResume = await readExtractResumeState(options.packageDir, options.packageId);
       if (existingResume.size > 0 && await hasAnyEntries(options.targetDir)) {
@@ -4578,8 +4695,9 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     await clearExtractResumeState(options.packageDir, options.packageId);
   }
 
-  let pendingCandidates = candidates.filter((archivePath) => !resumeCompleted.has(archiveNameKey(path.basename(archivePath))));
-  let extracted = candidates.length - pendingCandidates.length;
+  const unfinishedCandidates = candidates.filter((archivePath) => !resumeCompleted.has(archiveNameKey(path.basename(archivePath))));
+  let pendingCandidates = unfinishedCandidates.filter((archivePath) => repairs.find(archivePath)?.settled !== false);
+  let extracted = candidates.length - unfinishedCandidates.length;
   let committedOutputCount = 0;
   let failed = 0;
   let lastError = "";
@@ -4589,6 +4707,9 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
   const skippedNonArchives = new Set<string>();
   const failedArchiveCategories = new Map<string, ExtractErrorCategory>();
   const replacedArchives = new Set<string>();
+  const addedArchives = new Set<string>();
+  const repeatedArchives = new Set<string>();
+  const unrepairableArchives = new Set<string>();
   for (const archivePath of candidates) {
     if (resumeCompleted.has(archiveNameKey(path.basename(archivePath)))) {
       const resumedName = path.basename(archivePath);
@@ -4622,7 +4743,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     phase: "extracting" | "done",
     archivePercent?: number,
     elapsedMs?: number,
-    pwInfo?: Pick<ExtractProgressUpdate, "passwordAttempt" | "passwordTotal" | "passwordFound" | "activity">,
+    stateInfo?: Pick<ExtractProgressUpdate, "passwordAttempt" | "passwordTotal" | "activity" | "percentKnown">,
     archiveInfo?: {
       archiveDone?: boolean;
       archiveSuccess?: boolean;
@@ -4632,6 +4753,8 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       nestedTotal?: number;
       nestedItemPercent?: number;
       nestedPassDone?: boolean;
+      nestedFailed?: number;
+      nestedFailedNames?: string[];
     },
     archivePath?: string
   ): void => {
@@ -4659,7 +4782,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
         elapsedMs,
         phase,
         ...(archiveInfo || {}),
-        ...(pwInfo || {})
+        ...(stateInfo || {})
       });
     } catch (error) {
       logger.warn(`onProgress callback Fehler unterdrückt: ${cleanErrorText(String(error))}`);
@@ -4669,12 +4792,13 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
   emitProgress(extracted, "", "extracting");
 
   for (const archivePath of candidates) {
-    if (resumeCompleted.has(archiveNameKey(path.basename(archivePath)))) {
+    if (resumeCompleted.has(archiveNameKey(path.basename(archivePath))) && repairs.ofOuterArchive(archivePath).length === 0) {
       emitProgress(extracted, path.basename(archivePath), "extracting", 100, 0, undefined, { archiveDone: true, archiveSuccess: true }, archivePath);
     }
   }
 
   const maxParallel = Math.max(1, options.maxParallel || 1);
+  extractionLimiter.updateLimit(maxParallel);
   let effectiveMaxParallel = maxParallel;
   const skipOuterCleanup = Boolean(options.skipPostCleanup || options.drainNestedOnly);
   const sourceAndTargetEqual = pathSetKey(path.resolve(options.packageDir)) === pathSetKey(path.resolve(options.targetDir));
@@ -4731,96 +4855,239 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     return { nestedName, safeNestedRelDir, nestedKey };
   };
   const inFlightNestedKeys = new Set<string>();
-  interface NestedProgressContext {
-    parentArchiveName?: string;
-    total: number;
-    completed: number;
-    activePercents: Map<string, number>;
-    maxOverallPct: number;
+  interface FailedNestedArchive {
+    name: string;
+    counted: boolean;
+    damagedState: string;
   }
+  const failedNested = new Map<string, FailedNestedArchive>();
+  const publishedBy = repairs.nestedOrigins;
+  const rememberOrigin = (publishedFiles: string[], origin: string): void => {
+    for (const file of publishedFiles.filter(isArchiveVolumeName)) {
+      const nestedArchive = path.join(options.targetDir, file);
+      publishedBy.set(nestedKeyForPath(nestedArchive).nestedKey, origin);
+      repairs.find(nestedArchive)?.assignOwner(candidates.find((candidate) => path.basename(candidate) === origin));
+    }
+  };
+  const owningArchiveName = (nestedKey: string): string | undefined => {
+    let origin = publishedBy.get(nestedKey);
+    for (let depth = 0; depth < 5 && origin?.startsWith("nested:"); depth += 1) origin = publishedBy.get(origin);
+    return origin?.startsWith("nested:") ? undefined : origin;
+  };
+  const archivesAwaitingNested = new Map<string, () => void>();
+  const rememberFailedNested = (nestedKey: string, name: string, counted = false, damagedState = ""): void => {
+    failedNested.set(nestedKey, { name, counted: counted || failedNested.get(nestedKey)?.counted === true, damagedState });
+    repairs.nestedFailures.set(nestedKey, name);
+  };
+  const describeProgress = ({ activity, percentKnown, passwordAttempt, passwordTotal }: ArchiveProgressState): Pick<ExtractProgressUpdate, "activity" | "percentKnown" | "passwordAttempt" | "passwordTotal"> => ({
+    activity,
+    percentKnown,
+    ...(passwordAttempt !== undefined ? { passwordAttempt, passwordTotal } : {})
+  });
+  const describeFailedNested = (parentArchiveName: string): Pick<ExtractProgressUpdate, "nestedFailed" | "nestedFailedNames"> => {
+    const names = [...repairs.nestedFailures].filter(([nestedKey]) => owningArchiveName(nestedKey) === parentArchiveName).map(([, name]) => name);
+    return names.length > 0 ? { nestedFailed: names.length, nestedFailedNames: names } : {};
+  };
+  const listenToTool = (progress: ArchiveProgress, onAttempt?: (attempt: number, total: number) => void): ArchiveProgressListener => ({
+    onPercent: (percent) => progress.report(percent),
+    onAttempt: (attempt, total) => {
+      progress.startAttempt(attempt, total);
+      onAttempt?.(attempt, total);
+    },
+    onActivity: (activity) => progress.enter(activity)
+  });
+  const publishPhases = (progress: ArchiveProgress, slot: ExtractionSlot, claimFiles: (files: string[]) => void): StagedExtractionHooks => ({
+    onPublishWait: () => {
+      slot.toolFinished();
+      progress.enter("publish_wait");
+    },
+    onPublishStart: (files) => {
+      claimFiles(files);
+      progress.enter("publishing");
+    }
+  });
+  const showRepairState = (repair: RarRepair): void => {
+    if (repair.settled) return;
+    const { nested, ownerPath } = repair.request;
+    const name = path.basename(repair.archivePath);
+    emitProgress(
+      extracted + failed,
+      nested ? `nested: ${name}` : name,
+      "extracting",
+      0,
+      Date.now() - repair.since,
+      { activity: repair.state === "repairing" ? "repairing" : "repair_wait", percentKnown: false },
+      nested ? { nestedCurrent: 1, nestedTotal: 1, ...(ownerPath ? { parentArchiveName: path.basename(ownerPath) } : {}) } : undefined,
+      repair.archivePath
+    );
+  };
+  if (repairs !== options.repairs) repairs.subscribe(showRepairState);
+  const openRepair = async (
+    archivePath: string,
+    error: unknown,
+    passwords: string[],
+    nestedKey?: string
+  ): Promise<"opened" | "exhausted" | "unavailable"> => {
+    if (!isRepairableError(error) || !isRarArchivePath(archivePath)) return "unavailable";
+    const volumes = await collectRarVolumes(archivePath);
+    const intactVolumes = (error as ExtractionErrorWithHints).intactVolumes || [];
+    let repairable = false;
+    for (const volume of excludeIntactVolumes(volumes, intactVolumes)) {
+      repairable = await hasRarRecoveryRecord(volume, passwords, options.signal);
+      if (repairable) break;
+    }
+    const command = repairable ? await findRarRepairCommand(archivePath) : undefined;
+    if (!command) return "unavailable";
+    if (await hasFailedRepair(volumes)) {
+      emitExtractLog(options.onLog, "INFO", `RAR-Wiederherstellung übersprungen, unveränderte Dateien waren bereits nicht reparierbar: archive=${path.basename(archivePath)}`);
+      return "exhausted";
+    }
+    const ownerName = nestedKey === undefined ? undefined : owningArchiveName(nestedKey);
+    const knownOwners = [...candidates, ...repairs.all.flatMap(({ request }) => request.ownerPath ?? [])];
+    showRepairState(repairs.open({
+      archivePath,
+      nested: nestedKey !== undefined,
+      ownerPath: ownerName === undefined ? undefined : knownOwners.find((ownerPath) => path.basename(ownerPath) === ownerName),
+      volumes,
+      intactVolumes,
+      passwords,
+      command,
+      failure: error,
+      log: (level, message) => emitExtractLog(options.onLog, level, message),
+      terminate: killProcessTree
+    }));
+    return "opened";
+  };
+  const failureAfterRepair = async (repair: RarRepair | undefined, error: unknown): Promise<unknown> => {
+    if (!repair || isExtractAbortError(String(error))) return error;
+    if (repair.state === "repaired") {
+      if (provesDamagedCopy(error)) await repair.reject(error);
+      else repair.discard(error);
+    }
+    return isRepairableError(error) ? repair.request.failure : error;
+  };
+  const finishSuccessfulRepair = async (repair: RarRepair): Promise<void> => {
+    repair.confirm();
+    if (repair.filesKey) options.repairedArchives?.add(repair.filesKey);
+    await repairs.finish(repair);
+  };
+  const wasExtractedFromRepairedCopy = async (archivePath: string): Promise<boolean> => {
+    if (!options.repairedArchives?.size || !isRarArchivePath(archivePath)) return false;
+    const files = await describeRarSet(await collectRarVolumes(archivePath));
+    return files !== null && options.repairedArchives.has(files.key);
+  };
+  const readArchive = <T>(archivePath: string, repair: RarRepair | undefined, operation: (readablePath: string) => Promise<T>): Promise<T> =>
+    repair ? operation(repair.repairedPath) : withRarVolumeAliases(archivePath, operation, options.signal);
+  const notifyNestedExtracted = async (archivePath: string): Promise<void> => {
+    try {
+      await options.onNestedArchiveExtracted?.(archivePath);
+    } catch (callbackError) {
+      if (isExtractAbortError(String(callbackError))) throw callbackError;
+      emitExtractLog(options.onLog, "WARN", `Nachbearbeitung nach dem Entpacken fehlgeschlagen: archive=${path.basename(archivePath)}, reason=${cleanErrorText(String(callbackError))}`);
+    }
+  };
+  const logUnusedAudioCleanup = (archivePath: string, reason: string): null => {
+    if (options.audioCleanup) emitExtractLog(options.onLog, "INFO", describeSkippedAudioCleanup(archivePath, reason));
+    return null;
+  };
+  const extractWithAudioCleanup = async (
+    archivePath: string,
+    stagingDir: string,
+    relativeRoot: string,
+    archiveConflictMode: ConflictMode,
+    passwords: string[],
+    progress: ArchiveProgress
+  ): Promise<string | null> => {
+    if (!options.audioCleanup) return null;
+    const audioCleanup = options.audioCleanup;
+    const notUsed = (reason: string): null => logUnusedAudioCleanup(archivePath, reason);
+    if (!isRarArchivePath(archivePath)) return notUsed("kein RAR-Archiv");
+    if (packageNeedsFlatMode) return notUsed("flacher Entpackmodus");
+    if (extractorBackendModeForArchive(archivePath) !== "legacy") return notUsed("Java-Entpacker eingestellt");
+    const command = await resolveExtractorCommand(archivePath);
+    if (!isRarNativeCommand(command) || /^winrar/i.test(path.basename(command))) {
+      return notUsed(`Rar.exe oder UnRAR.exe nicht gefunden, Entpacker=${path.basename(command)}`);
+    }
+    const parsePercent = createProgressParser();
+    const streamed = await extractVideoWithSingleAudioTrack({
+      command,
+      switches: externalExtractorSupportsPerfFlags && shouldUseExtractorPerformanceFlags()
+        ? ["-idc", "-c-", extractorThreadSwitch(Boolean(options.hybridMode), options.extractCpuPriority)]
+        : [],
+      archivePath,
+      archiveBytes: await computeArchiveSetBytesAsync(archivePath),
+      outputDir: stagingDir,
+      relativeRoot,
+      passwords,
+      cleanup: audioCleanup,
+      timeoutMs: await computeExtractTimeoutMs(archivePath),
+      signal: options.signal,
+      cpuPriority: options.extractCpuPriority,
+      isUnencrypted: () => isUnencryptedRarArchive(archivePath, options.signal),
+      existingOutputSize: archiveConflictMode === "skip" || archiveConflictMode === "ask"
+        ? (relativePath) => fs.promises.stat(toWindowsLongPathIfNeeded(path.join(options.targetDir, relativePath))).then((stat) => stat.size, () => null)
+        : undefined,
+      terminate: killProcessTree,
+      onExtractorOutput: (text) => {
+        const percent = parsePercent(text);
+        if (percent !== null) progress.report(percent);
+      },
+      onPhase: (phase) => progress.enter(phase),
+      onLog: (level, message) => emitExtractLog(options.onLog, level, message),
+      beginAttempt: (password) => {
+        const attempt = beginPasswordAttempt({
+          packageId: options.packageId, archivePath, backend: "legacy/stream", password,
+          attempt: passwords.indexOf(password) + 1, total: passwords.length
+        });
+        return (outcome) => finishPasswordAttempt(attempt, outcome);
+      }
+    });
+    if (!streamed) {
+      return null;
+    }
+    audioCleanup.onCleaned(streamed.video);
+    return streamed.password;
+  };
+
   const extractOneNestedArchive = async (
     nestedArchive: string,
     depth: number,
-    nestedContext?: NestedProgressContext
+    group: NestedProgressGroup
   ): Promise<boolean> => {
     if (depth >= 5 || options.signal?.aborted) return false;
     const { nestedName, safeNestedRelDir, nestedKey } = nestedKeyForPath(nestedArchive);
-    if (resumeCompleted.has(nestedKey) || inFlightNestedKeys.has(nestedKey)) {
+    const repair = repairs.find(nestedArchive);
+    if (resumeCompleted.has(nestedKey) || inFlightNestedKeys.has(nestedKey) || repair?.settled === false) {
       return false;
     }
     inFlightNestedKeys.add(nestedKey);
-    activeNestedExtractorCount += 1;
-    let nestedPulse: ReturnType<typeof setInterval> | null = null;
+    const slot = slots.createSlot();
+    const nested: NestedArchive = group.begin(nestedName, nestedArchive, depth === 0);
+    const { progress } = nested;
+    let nestedState = "";
     try {
+      nestedState = `${learnedPassword}\n${await describeArchiveFiles(nestedArchive)}`;
+      if (!repair && failedNested.get(nestedKey)?.damagedState === nestedState) return false;
+      if (!repair && await wasExtractedFromRepairedCopy(nestedArchive)) {
+        resumeCompleted.add(nestedKey);
+        return false;
+      }
+      if (repair?.state === "failed") throw repair.request.failure;
+      await slot.acquire();
       if (options.cleanupMode === "delete") {
         try {
           await checkDiskSpaceForExtraction(options.targetDir, [nestedArchive]);
         } catch (spaceError) {
-          logger.warn(`Nested-Extraction Disk-Space-Check fehlgeschlagen (${nestedName}): ${String(spaceError)}`);
+          emitExtractLog(options.onLog, "WARN", `Nested-Extraction Disk-Space-Check fehlgeschlagen (${nestedName}): ${String(spaceError)}`);
+          rememberFailedNested(nestedKey, nestedName);
           return false;
         }
       }
-      const nestedStartedAt = Date.now();
-      let nestedPercent = 0;
-      let nestedActiveStagingDir: string | null = null;
-      let nestedProbeInFlight = false;
-      const nestedExpectedBytes = await computeArchiveSetBytesAsync(nestedArchive);
-      const emitNestedProgress = (elapsed: number): void => {
-        const totalItems = nestedContext?.total || 0;
-        const completedItems = nestedContext?.completed || 0;
-        const currentItem = totalItems > 0 ? Math.min(totalItems, completedItems + 1) : undefined;
-        const itemPct = Math.max(0, Math.min(99, Math.floor(nestedPercent)));
-        let leadItemPct = itemPct;
-        let overallPct = itemPct;
-        if (depth === 0 && nestedContext && totalItems > 0) {
-          nestedContext.activePercents.set(nestedKey, itemPct);
-          let activeSum = 0;
-          leadItemPct = itemPct;
-          for (const pct of nestedContext.activePercents.values()) {
-            activeSum += pct;
-            if (pct > leadItemPct) leadItemPct = pct;
-          }
-          const rawOverall = Math.max(1, Math.min(99, Math.floor(((completedItems + (activeSum / 100)) / totalItems) * 100)));
-          nestedContext.maxOverallPct = Math.max(nestedContext.maxOverallPct, rawOverall);
-          overallPct = nestedContext.maxOverallPct;
-        } else if (totalItems > 0) {
-          overallPct = Math.max(1, Math.min(99, Math.floor(((completedItems + (nestedPercent / 100)) / totalItems) * 100)));
-        }
-        emitProgress(
-          extracted + failed,
-          `nested: ${nestedName}`,
-          "extracting",
-          overallPct,
-          elapsed,
-          { activity: "extracting" },
-          {
-            ...(nestedContext?.parentArchiveName ? { parentArchiveName: nestedContext.parentArchiveName } : {}),
-            ...(totalItems > 0 ? { nestedCurrent: currentItem, nestedTotal: totalItems, nestedItemPercent: leadItemPct } : {})
-          },
-          nestedArchive
-        );
-      };
-      emitNestedProgress(0);
-      nestedPulse = setInterval(() => {
-        if (nestedActiveStagingDir && !nestedProbeInFlight) {
-          const probeDir = nestedActiveStagingDir;
-          nestedProbeInFlight = true;
-          void measureDirectoryBytesAsync(probeDir).then((stagedBytes) => {
-            if (nestedActiveStagingDir !== probeDir || stagedBytes <= 0 || nestedExpectedBytes <= 0) return;
-            const inferredPct = Math.max(1, Math.min(98, Math.floor((stagedBytes / nestedExpectedBytes) * 100)));
-            nestedPercent = nextArchivePercent(nestedPercent, inferredPct);
-          }).finally(() => {
-            nestedProbeInFlight = false;
-          });
-        }
-        emitNestedProgress(Date.now() - nestedStartedAt);
-      }, 1100);
+      progress.enter("opening");
       const hybrid = Boolean(options.hybridMode);
       logger.info(`Nested-Entpacke (Ebene ${depth + 1}): ${nestedName} -> ${options.targetDir}${hybrid ? " (hybrid)" : ""}`);
-      const searchDir = path.dirname(nestedArchive);
-      const beforeChildren = new Set((await findNestedArchiveCandidates(searchDir)).map((p) => pathSetKey(p)));
       const ext = path.extname(nestedArchive).toLowerCase();
-      committedOutputCount += await withStagedExtraction(options.targetDir, options.conflictMode, async (stagingDir, resetStage) => {
+      const publishedFiles = await withStagedExtraction(options.targetDir, options.conflictMode, async (stagingDir, resetStage) => {
         const nestedStagingDir = safeNestedRelDir ? path.join(stagingDir, safeNestedRelDir) : stagingDir;
         const prepareNestedStaging = async (): Promise<void> => {
           if (safeNestedRelDir) {
@@ -4832,96 +5099,160 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
           await resetStage();
           await prepareNestedStaging();
         };
-        nestedActiveStagingDir = nestedStagingDir;
-        try {
-          if (ext === ".zip" && !(await shouldPreferExternalZip(nestedArchive))) {
-            try {
-              await extractZipArchive(nestedArchive, nestedStagingDir, "overwrite", options.signal);
-              nestedPercent = 100;
-            } catch (zipErr) {
-              if (!shouldFallbackToExternalZip(zipErr)) throw zipErr;
-              const usedPw = await runExternalExtract(nestedArchive, nestedStagingDir, "overwrite", passwordCandidates, (v) => { nestedPercent = nextArchivePercent(nestedPercent, v); }, options.signal, hybrid, undefined, false, undefined, options.onLog, resetNestedStage, { packageId: options.packageId });
-              rememberLearnedPassword(usedPw);
-            }
-          } else {
-            const usedPw = await runExternalExtract(nestedArchive, nestedStagingDir, "overwrite", passwordCandidates, (v) => { nestedPercent = nextArchivePercent(nestedPercent, v); }, options.signal, hybrid, undefined, false, undefined, options.onLog, resetNestedStage, { packageId: options.packageId });
+        if (ext === ".zip" && !(await shouldPreferExternalZip(nestedArchive))) {
+          logUnusedAudioCleanup(nestedArchive, "kein RAR-Archiv");
+          try {
+            progress.enter("extracting");
+            await extractZipArchive(nestedArchive, nestedStagingDir, "overwrite", options.signal, (percent) => progress.report(percent));
+          } catch (zipErr) {
+            if (!shouldFallbackToExternalZip(zipErr)) throw zipErr;
+            const usedPw = await runExternalExtract(nestedArchive, nestedStagingDir, "overwrite", passwordCandidates, listenToTool(progress), options.signal, hybrid, false, undefined, options.onLog, resetNestedStage, { packageId: options.packageId });
             rememberLearnedPassword(usedPw);
           }
-        } finally {
-          nestedActiveStagingDir = null;
+        } else {
+          currentExtractCpuPriority = normalizeToolCpuPriority(options.extractCpuPriority);
+          const nestedFilenamePasswords = archiveFilenamePasswords(nestedName);
+          const nestedNonEmptyBase = passwordCandidates.filter((p) => p !== "");
+          const nestedOrderedNonEmpty = learnedPassword
+            ? [learnedPassword, ...nestedNonEmptyBase.filter((p) => p !== learnedPassword), ...nestedFilenamePasswords]
+            : [...nestedFilenamePasswords, ...nestedNonEmptyBase];
+          const nestedPasswordCandidates = learnedPassword
+            ? Array.from(new Set([...nestedOrderedNonEmpty, ""]))
+            : Array.from(new Set(["", ...nestedOrderedNonEmpty]));
+          const usedPw = await readArchive(nestedArchive, repair, async (readableNestedArchive) => {
+            const cleanedPassword = repair ? null : await extractWithAudioCleanup(
+              readableNestedArchive,
+              nestedStagingDir,
+              safeNestedRelDir,
+              options.conflictMode,
+              nestedPasswordCandidates,
+              progress
+            );
+            if (cleanedPassword !== null) return cleanedPassword;
+            if (options.audioCleanup) {
+              progress.enter("opening");
+              await resetNestedStage();
+            }
+            return runExternalExtract(
+              readableNestedArchive,
+              nestedStagingDir,
+              "overwrite",
+              nestedPasswordCandidates,
+              listenToTool(progress),
+              options.signal,
+              hybrid,
+              false,
+              undefined,
+              options.onLog,
+              resetNestedStage,
+              { packageId: options.packageId }
+            );
+          });
+          rememberLearnedPassword(usedPw);
         }
-      }, options.signal, options.publishOutput);
+        progress.complete();
+      }, options.signal, options.publishOutput, publishPhases(progress, slot, (files) => rememberOrigin(files, nestedKey)));
+      const publishedArchives = new Set(publishedFiles.filter(isArchiveVolumeName).map((file) => pathSetKey(path.join(options.targetDir, file))));
+      rememberOrigin(publishedFiles, nestedKey);
+      committedOutputCount += publishedFiles.length;
       extracted += 1;
       extractedArchives.add(nestedArchive);
       resumeCompleted.add(nestedKey);
+      if (failedNested.get(nestedKey)?.counted) failed -= 1;
+      failedNested.delete(nestedKey);
+      repairs.nestedFailures.delete(nestedKey);
       await queueResumeStateWrite();
       logger.info(`Nested-Entpacken erfolgreich (Ebene ${depth + 1}): ${nestedName}`);
+      if (repair) {
+        await finishSuccessfulRepair(repair);
+      }
       if (options.cleanupMode !== "none") {
+        progress.enter("cleaning");
         await cleanupArchives([nestedArchive], options.cleanupMode);
       }
-      const afterChildren = (await findNestedArchiveCandidates(searchDir)).filter((child) => {
-        if (beforeChildren.has(pathSetKey(child))) return false;
+      slot.release();
+      if (publishedArchives.size > 0) progress.enter("scanning");
+      const childArchives = (publishedArchives.size > 0 ? await findNestedArchiveCandidates(path.dirname(nestedArchive)) : []).filter((child) => {
+        if (!publishedArchives.has(pathSetKey(child))) return false;
         const childInfo = nestedKeyForPath(child);
         return !resumeCompleted.has(childInfo.nestedKey) && !inFlightNestedKeys.has(childInfo.nestedKey);
       });
       let descendedChild = false;
-      if (afterChildren.length > 0 && depth + 1 < 5) {
-        for (const childArchive of afterChildren) {
+      if (childArchives.length > 0 && depth + 1 < 5) {
+        for (const childArchive of childArchives) {
           if (options.signal?.aborted) throw new Error("aborted:extract");
-          const childOk = await extractOneNestedArchive(childArchive, depth + 1, nestedContext);
+          const childOk = await extractOneNestedArchive(childArchive, depth + 1, group);
           if (childOk) descendedChild = true;
         }
       }
       if (!descendedChild && options.onNestedArchiveExtracted) {
-        await options.onNestedArchiveExtracted(nestedArchive);
-      }
-      if (depth === 0 && nestedContext) {
-        nestedContext.activePercents.delete(nestedKey);
-        nestedContext.completed += 1;
+        progress.enter("publishing");
+        await notifyNestedExtracted(nestedArchive);
       }
       return true;
-    } catch (nestedErr) {
+    } catch (caughtError) {
+      slot.release();
+      const nestedErr = await failureAfterRepair(repair, caughtError);
       const errText = String(nestedErr);
       if (isExtractAbortError(errText)) throw new Error("aborted:extract");
       if (isNoExtractorError(errText)) {
+        if (!resumeCompleted.has(nestedKey)) rememberFailedNested(nestedKey, nestedName);
         logger.warn(`Nested-Extraction: Kein Extractor, übersprungen`);
         noExtractorEncountered = true;
         return false;
       }
-      failed += 1;
-      lastError = errText;
+      if (!repair && !resumeCompleted.has(nestedKey)) {
+        const repairPasswords = [...new Set([learnedPassword, ...passwordCandidates, ...archiveFilenamePasswords(nestedName)])];
+        if (await openRepair(nestedArchive, nestedErr, repairPasswords, nestedKey) === "opened") return false;
+      }
       const nestedCategory = classifyExtractionError(nestedErr);
+      if (!failedNested.get(nestedKey)?.counted) failed += 1;
+      if (!resumeCompleted.has(nestedKey)) {
+        const damaged = nestedCategory === "crc_error" || nestedCategory === "wrong_password" || nestedCategory === "missing_parts";
+        rememberFailedNested(nestedKey, nestedName, true, damaged ? nestedState : "");
+      }
+      lastError = errText;
       logger.error(`Nested-Entpack-Fehler ${nestedName} [${nestedCategory}]: ${errText}`);
       return false;
     } finally {
-      if (nestedPulse) clearInterval(nestedPulse);
-      if (depth === 0 && nestedContext) {
-        nestedContext.activePercents.delete(nestedKey);
-      }
+      group.end(nested);
       inFlightNestedKeys.delete(nestedKey);
-      activeNestedExtractorCount = Math.max(0, activeNestedExtractorCount - 1);
+      slot.release();
+      if (repair) await repairs.finish(repair);
     }
   };
-  const runNestedExtractionPass = (parentArchiveName?: string): Promise<number> => {
+  const runNestedExtractionPass = (parentArchiveName?: string, knownArchives?: string[]): Promise<number> => {
     const run = async (): Promise<number> => {
-      if (options.extractNested === false || options.signal?.aborted) return 0;
+      if (options.extractNested === false) return 0;
+      if (options.signal?.aborted) throw new Error("aborted:extract");
       let totalPassExtracted = 0;
       try {
         for (let round = 0; round < 5; round += 1) {
-          const allNestedCandidates = await findNestedArchiveCandidates(options.targetDir);
+          const allNestedCandidates = round === 0 && knownArchives ? knownArchives : await findNestedArchiveCandidates(options.targetDir);
+          const archivesOfThisRun = new Set(candidates.map(pathSetKey));
           const nestedCandidates = allNestedCandidates.filter((nestedArchive) => {
             const { nestedKey } = nestedKeyForPath(nestedArchive);
-            return !resumeCompleted.has(nestedKey) && !inFlightNestedKeys.has(nestedKey);
+            return !archivesOfThisRun.has(pathSetKey(nestedArchive))
+              && !resumeCompleted.has(nestedKey) && !inFlightNestedKeys.has(nestedKey) && repairs.find(nestedArchive)?.settled !== false;
           });
           if (nestedCandidates.length === 0) {
             break;
           }
           nestedCandidates.sort((a, b) => b.split(/[\\/]/).length - a.split(/[\\/]/).length || a.localeCompare(b));
+          const parentNames = nestedCandidates.map((nestedArchive) => {
+            const owner = owningArchiveName(nestedKeyForPath(nestedArchive).nestedKey);
+            return owner !== undefined && archivesAwaitingNested.has(owner) ? owner : parentArchiveName;
+          });
+          if (round > 0 && !parentNames.includes(parentArchiveName)) break;
           if (options.cleanupMode !== "delete") {
             try {
               await checkDiskSpaceForExtraction(options.targetDir, nestedCandidates);
             } catch (spaceError) {
-              logger.warn(`Nested-Extraction Disk-Space-Check fehlgeschlagen: ${String(spaceError)}`);
+              emitExtractLog(options.onLog, "WARN", `Nested-Extraction Disk-Space-Check fehlgeschlagen: ${String(spaceError)}`);
+              for (const nestedArchive of nestedCandidates) {
+                const { nestedKey, nestedName } = nestedKeyForPath(nestedArchive);
+                if (!failedNested.has(nestedKey)) rememberFailedNested(nestedKey, nestedName);
+              }
               break;
             }
           }
@@ -4931,29 +5262,44 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
             : { effectiveMaxParallel: 1, freeBytes: null, totalBytes: 0 };
           const nestedWorkerCount = Math.min(nestedParallelPlan.effectiveMaxParallel, nestedCandidates.length);
           logger.info(`Nested-Extraction (Runde ${round + 1}): ${nestedCandidates.length} Archive im Output gefunden${nestedWorkerCount > 1 ? ` (parallel=${nestedWorkerCount})` : ""}`);
-          const nestedContext: NestedProgressContext = {
-            parentArchiveName,
-            total: nestedCandidates.length,
-            completed: 0,
-            activePercents: new Map(),
-            maxOverallPct: 0
+          const groups = new Map([...new Set(parentNames)].map((parentName) => [parentName, new NestedProgressGroup(
+            parentNames.filter((name) => name === parentName).length,
+            parentName,
+            (report) => emitProgress(
+              extracted + failed,
+              `nested: ${report.name}`,
+              "extracting",
+              report.percent,
+              Date.now() - report.startedAt,
+              describeProgress(report),
+              {
+                ...(report.parentArchiveName ? { parentArchiveName: report.parentArchiveName } : {}),
+                nestedCurrent: report.current,
+                nestedTotal: report.total,
+                ...(report.itemPercent !== undefined ? { nestedItemPercent: report.itemPercent } : {})
+              },
+              report.archivePath
+            )
+          )] as const));
+          const extractCandidate = async (nestedArchive: string): Promise<boolean> => {
+            const parentName = parentNames[nestedCandidates.indexOf(nestedArchive)];
+            const group = groups.get(parentName)!;
+            const exists = await fileExistsAsync(nestedArchive);
+            const ok = exists && await extractOneNestedArchive(nestedArchive, 0, group);
+            if (!exists) group.skip();
+            if (parentName !== undefined && groups.size > 1 && group.finished) archivesAwaitingNested.get(parentName)?.();
+            return ok;
           };
           let roundExtracted = 0;
           if (nestedWorkerCount <= 1) {
             for (const nestedArchive of nestedCandidates) {
               if (options.signal?.aborted || noExtractorEncountered) break;
-              if (!(await fileExistsAsync(nestedArchive))) continue;
-              const ok = await extractOneNestedArchive(nestedArchive, 0, nestedContext);
-              if (ok) roundExtracted += 1;
+              if (await extractCandidate(nestedArchive)) roundExtracted += 1;
             }
           } else {
             let parallelNestedQueue = nestedCandidates;
-            if (passwordCandidates.length > 1 && !learnedPassword && nestedCandidates.length > 1) {
-              const firstNested = nestedCandidates[0];
-              if (await fileExistsAsync(firstNested)) {
-                const ok = await extractOneNestedArchive(firstNested, 0, nestedContext);
-                if (ok) roundExtracted += 1;
-              }
+            if (passwordCandidates.length > 1 && !learnedPassword && !await isUnencryptedRarArchive(nestedCandidates[0], options.signal)) {
+              if (await extractCandidate(nestedCandidates[0])) roundExtracted += 1;
               parallelNestedQueue = nestedCandidates.slice(1);
             }
             if (parallelNestedQueue.length > 0 && !options.signal?.aborted && !noExtractorEncountered) {
@@ -4964,11 +5310,8 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
                   if (options.signal?.aborted) break;
                   const idx = nextIdx;
                   nextIdx += 1;
-                  const candidate = parallelNestedQueue[idx];
-                  if (!(await fileExistsAsync(candidate))) continue;
                   try {
-                    const ok = await extractOneNestedArchive(candidate, 0, nestedContext);
-                    if (ok) roundExtracted += 1;
+                    if (await extractCandidate(parallelNestedQueue[idx])) roundExtracted += 1;
                   } catch (err) {
                     const errText = String(err);
                     if (isExtractAbortError(errText)) {
@@ -4988,8 +5331,9 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
             break;
           }
         }
-        if (!parentArchiveName && totalPassExtracted > 0 && !options.signal?.aborted) {
-          emitProgress(extracted + failed, "nested:done", "extracting", 100, 0, undefined, { nestedPassDone: true });
+        if (options.signal?.aborted) throw new Error("aborted:extract");
+        if (!parentArchiveName && totalPassExtracted > 0) {
+          emitProgress(extracted + failed, "nested:done", "extracting", 100, 0, undefined, { nestedPassDone: true, nestedFailed: failedNested.size, nestedFailedNames: [...failedNested.values()].map((entry) => entry.name) });
         }
       } catch (nestedError) {
         const errText = String(nestedError);
@@ -5003,16 +5347,45 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     return next;
   };
 
-  const extractSingleArchive = async (archivePath: string): Promise<void> => {
-    const release = await extractionLimiter.acquire(effectiveMaxParallel, options.signal);
-    try {
-      await extractSingleArchiveWithSlot(archivePath);
-    } finally {
-      release();
+  const extractRepairedNestedArchives = async (): Promise<void> => {
+    for (const repair of repairs.settled.filter(({ request }) => request.nested)) {
+      const { ownerPath } = repair.request;
+      const ownerName = ownerPath && path.basename(ownerPath);
+      await runNestedExtractionPass(ownerName, [repair.archivePath]);
+      await repairs.finish(repair);
+      if (!ownerName || repairs.ofOuterArchive(ownerPath).length > 0) continue;
+      emitProgress(extracted + failed, ownerName, "extracting", 100, undefined, undefined, { archiveDone: true, archiveSuccess: true, ...describeFailedNested(ownerName) }, ownerPath);
     }
   };
 
-  const extractSingleArchiveWithSlot = async (archivePath: string): Promise<void> => {
+  const forgetNestedResults = (archivePath: string, publishedFiles: string[]): void => {
+    if (!repeatedArchives.has(pathSetKey(archivePath))) return;
+    for (const file of publishedFiles.filter(isArchiveVolumeName)) {
+      const nestedArchive = path.join(options.targetDir, file);
+      resumeCompleted.delete(nestedKeyForPath(nestedArchive).nestedKey);
+      if (extractedArchives.delete(nestedArchive)) extracted -= 1;
+    }
+  };
+
+  const extractSingleArchive = async (archivePath: string, onNestedStage?: () => void): Promise<void> => {
+    const slot = slots.createSlot();
+    const repair = repairs.find(archivePath);
+    try {
+      if (repair?.state !== "failed") await slot.acquire();
+      await extractSingleArchiveWithSlot(archivePath, slot, onNestedStage, repair);
+    } finally {
+      archivesAwaitingNested.delete(path.basename(archivePath));
+      slot.release();
+      if (repair) await repairs.finish(repair);
+    }
+  };
+
+  const extractSingleArchiveWithSlot = async (
+    archivePath: string,
+    slot: ExtractionSlot,
+    onNestedStage?: () => void,
+    repair?: RarRepair
+  ): Promise<void> => {
     if (options.signal?.aborted) {
       throw new Error("aborted:extract");
     }
@@ -5026,21 +5399,23 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     if (lastArchiveFinishedAt !== null) {
       logger.info(`Extract-Trace Gap: before=${archiveName}, prevDoneToStartMs=${archiveStartedAt - lastArchiveFinishedAt}, progress=${startedCurrent}/${candidates.length}`);
     }
-    let archivePercent = 0;
-    let activityInfo: Pick<ExtractProgressUpdate, "activity" | "passwordAttempt" | "passwordTotal"> = { activity: "extracting" };
-    let activeStagingDir: string | null = null;
-    let stagingProbeInFlight = false;
-    let stagingProbeGeneration = 0;
-    let lastStdoutProgressAt = 0;
-    let pulseTickCount = 0;
-    const archiveExpectedBytes = await computeArchiveSetBytesAsync(archivePath, archiveSizeCaches);
-    const onActivity = (activity: ExtractProgressUpdate["activity"]): void => {
-      activityInfo = { activity };
-      if (activity !== "publishing") archivePercent = 0;
-      emitProgress(extracted + failed, archiveName, "extracting", archivePercent, Date.now() - archiveStartedAt, activityInfo, undefined, archivePath);
-    };
     let reached99At: number | null = null;
-    let archiveOutcome: "success" | "failed" | "skipped" = "failed";
+    const progress = new ArchiveProgress((state) => {
+      if (reached99At === null && state.percent >= 99) {
+        reached99At = Date.now();
+        logger.info(`Extract-Trace 99%: archive=${archiveName}, elapsedMs=${reached99At - archiveStartedAt}`);
+      }
+      emitProgress(extracted + failed, archiveName, "extracting", state.percent, Date.now() - archiveStartedAt, describeProgress(state), undefined, archivePath);
+    });
+    const claimNestedArchives = (files: string[]): void => {
+      if (!files.some(isArchiveVolumeName)) return;
+      rememberOrigin(files, archiveName);
+      archivesAwaitingNested.set(archiveName, () => emitProgress(
+        extracted + failed, archiveName, "extracting", progress.state.percent, Date.now() - archiveStartedAt, describeProgress(progress.state), undefined, archivePath
+      ));
+    };
+    let publishedArchives = false;
+    let archiveOutcome: "success" | "failed" | "skipped" | "repair" = "failed";
     let archiveOutputCount = 0;
     const isGenericSplit = /\.\d{3}$/i.test(archiveName) && !/\.(zip|7z)\.\d{3}$/i.test(archiveName);
     if (isGenericSplit) {
@@ -5070,43 +5445,22 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     const archivePasswordCandidates = learnedPassword
       ? Array.from(new Set([...orderedNonEmpty, ""]))
       : Array.from(new Set(["", ...orderedNonEmpty]));
-    const reportArchiveProgress = (value: number): void => {
-      lastStdoutProgressAt = Date.now();
-      archivePercent = nextArchivePercent(archivePercent, value);
-      if (archivePercent > 0 && activityInfo.activity === "password") {
-        activityInfo = { activity: "extracting" };
-      }
-      if (reached99At === null && archivePercent >= 99) {
-        reached99At = Date.now();
-        logger.info(`Extract-Trace 99%: archive=${archiveName}, elapsedMs=${reached99At - archiveStartedAt}`);
-      }
-      emitProgress(extracted + failed, archiveName, "extracting", archivePercent, Date.now() - archiveStartedAt, activityInfo, undefined, archivePath);
-    };
-
-    const hasManyPasswords = archivePasswordCandidates.length > 1;
-    const onPwAttempt = hasManyPasswords
-      ? (attempt: number, total: number) => {
-        stagingProbeGeneration += 1;
-        archivePercent = 0;
-        activityInfo = { activity: "password", passwordAttempt: attempt, passwordTotal: total };
-        emitProgress(extracted + failed, archiveName, "extracting", archivePercent, Date.now() - archiveStartedAt, activityInfo, undefined, archivePath);
+    const toolProgress = listenToTool(progress, (attempt, total) => {
+      if (total > 1) {
         options.onLog?.("INFO", `Passwort-Versuch ${attempt}/${total}: archive=${archiveName}, password=<redacted>`);
       }
-      : undefined;
-    let pulseTimer: ReturnType<typeof setInterval> | null = null;
+    });
     let completedViaChunkedFallback = false;
-    let chunkBaseCompletedBytes = 0;
-    let chunkTotalBytesForProbe = 0;
-    let chunkInNestedDrain = false;
     try {
+      if (repair?.state === "failed") throw repair.request.failure;
       let chunkedFallbackPlan: RarChunkedExtractionPlan | null = null;
-      if (options.cleanupMode === "delete") {
+      if (options.cleanupMode === "delete" || addedArchives.has(pathSetKey(archivePath))) {
         try {
           await checkDiskSpaceForExtraction(options.targetDir, [archivePath], archiveSizeCaches);
         } catch (spaceError) {
-          if (classifyExtractionError(spaceError) === "disk_full" && isRarArchivePath(archivePath)) {
+          if (options.cleanupMode === "delete" && classifyExtractionError(spaceError) === "disk_full" && isRarArchivePath(archivePath)) {
             chunkedFallbackPlan = await planChunkedRarExtraction(
-              archivePath,
+              repair?.repairedPath || archivePath,
               options.targetDir,
               archivePasswordCandidates,
               resumeCompleted,
@@ -5122,43 +5476,12 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
           }
         }
       }
-      emitProgress(extracted + failed, archiveName, "extracting", archivePercent, 0, undefined, undefined, archivePath);
-      pulseTimer = setInterval(() => {
-        if (chunkInNestedDrain) return;
-        pulseTickCount += 1;
-        const nowTick = Date.now();
-        const stdoutSilent = lastStdoutProgressAt === 0 || (nowTick - lastStdoutProgressAt) >= 3_000;
-        if (activeStagingDir && !stagingProbeInFlight && stdoutSilent && (pulseTickCount % 2 === 1) && (activityInfo.activity === "extracting" || activityInfo.activity === "password")) {
-          const probeDir = activeStagingDir;
-          const probeGen = stagingProbeGeneration;
-          stagingProbeInFlight = true;
-          void measureDirectoryBytesAsync(probeDir).then((stagedBytes) => {
-            if (probeGen !== stagingProbeGeneration || activeStagingDir !== probeDir) return;
-            if (stagedBytes > 0) {
-              if (activityInfo.activity === "password") {
-                activityInfo = { activity: "extracting" };
-              }
-              const denominatorBytes = chunkTotalBytesForProbe > 0 ? chunkTotalBytesForProbe : archiveExpectedBytes;
-              if (denominatorBytes > 0) {
-                const maxPct = chunkTotalBytesForProbe > 0 ? 99 : 98;
-                const inferredPct = Math.max(1, Math.min(maxPct, Math.floor(((chunkBaseCompletedBytes + stagedBytes) / denominatorBytes) * 100)));
-                archivePercent = nextArchivePercent(archivePercent, inferredPct);
-              }
-            }
-          }).finally(() => {
-            stagingProbeInFlight = false;
-          });
-        }
-        emitProgress(extracted + failed, archiveName, "extracting", archivePercent, nowTick - archiveStartedAt, activityInfo, undefined, archivePath);
-      }, 1100);
-      logger.info(`Entpacke Archiv: ${path.basename(archivePath)} -> ${options.targetDir}${hybrid ? " (hybrid, reduced threads, low I/O)" : ""}${chunkedFallbackPlan ? " (chunked fallback)" : ""}`);
-      options.onLog?.("INFO", `Entpacke Archiv: ${path.basename(archivePath)} -> ${options.targetDir}${hybrid ? " (hybrid, reduced threads, low I/O)" : ""}${chunkedFallbackPlan ? " (chunked fallback)" : ""}`);
+      progress.enter("opening");
+      logger.info(`Entpacke Archiv: ${path.basename(archivePath)} -> ${options.targetDir}${reservesCoresForDownloads(hybrid) ? " (Downloads aktiv, weniger Threads)" : ""}${chunkedFallbackPlan ? " (chunked fallback)" : ""}`);
+      options.onLog?.("INFO", `Entpacke Archiv: ${path.basename(archivePath)} -> ${options.targetDir}${reservesCoresForDownloads(hybrid) ? " (Downloads aktiv, weniger Threads)" : ""}${chunkedFallbackPlan ? " (chunked fallback)" : ""}`);
       const emptyArchivePasswordCount = archivePasswordCandidates.filter((candidate) => candidate === "").length;
       options.onLog?.("INFO", `Archiv-Passwortliste: archive=${archiveName}, passwordCount=${archivePasswordCandidates.length}, redacted=true, emptyCandidates=${emptyArchivePasswordCount}`);
-      if (hasManyPasswords && !chunkedFallbackPlan) {
-        emitProgress(extracted + failed, archiveName, "extracting", 0, 0, { passwordAttempt: 0, passwordTotal: archivePasswordCandidates.length }, undefined, archivePath);
-      }
-      currentExtractCpuPriority = options.extractCpuPriority;
+      currentExtractCpuPriority = normalizeToolCpuPriority(options.extractCpuPriority);
       const ext = path.extname(archivePath).toLowerCase();
       const archiveConflictMode = options.overwriteArchives?.has(pathSetKey(path.resolve(archivePath)))
         ? "overwrite"
@@ -5170,6 +5493,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
         : "";
       if (chunkedFallbackPlan) {
         completedViaChunkedFallback = true;
+        logUnusedAudioCleanup(archivePath, "stückweise entpackt wegen knappem Speicherplatz");
         const { rarCommand, groups, totalArchiveBytes, listingPassword } = chunkedFallbackPlan;
         let chunkPasswords = listingPassword
           ? prioritizePassword(archivePasswordCandidates, listingPassword)
@@ -5180,7 +5504,6 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
         const chunkPrefix = `chunk:${archiveResumeKey}:`;
         const chunkKeyFor = (groupKey: string): string => archiveNameKey(`${chunkPrefix}${groupKey}`);
         const totalGroups = groups.length;
-        chunkTotalBytesForProbe = totalArchiveBytes;
         let completedBytes = 0;
         let completedGroupCount = 0;
         const remainingGroups: RarChunkGroup[] = [];
@@ -5192,13 +5515,12 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
             remainingGroups.push(group);
           }
         }
-        chunkBaseCompletedBytes = completedBytes;
+        const completedPercent = (): number => mapBatchPercent(0, {
+          completedBytes, batchBytes: 0, totalBytes: totalArchiveBytes,
+          completedGroups: completedGroupCount, batchGroups: 0, totalGroups
+        });
         if (completedGroupCount > 0) {
-          const resumedPct = totalArchiveBytes > 0
-            ? Math.max(1, Math.min(99, Math.floor((completedBytes / totalArchiveBytes) * 100)))
-            : Math.max(1, Math.min(99, Math.floor((completedGroupCount / totalGroups) * 100)));
-          archivePercent = nextArchivePercent(archivePercent, resumedPct);
-          emitProgress(extracted + failed, archiveName, "extracting", archivePercent, Date.now() - archiveStartedAt, { activity: "extracting" }, undefined, archivePath);
+          progress.setBase(completedPercent());
           logger.info(`Chunked-Extraction Resume: archive=${archiveName}, bereitsFertig=${completedGroupCount}/${totalGroups}, verbleibend=${remainingGroups.length}`);
           options.onLog?.("INFO", `Chunked-Extraction Resume: archive=${archiveName}, bereitsFertig=${completedGroupCount}/${totalGroups}, verbleibend=${remainingGroups.length}`);
         } else {
@@ -5212,6 +5534,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
           if (options.signal?.aborted) {
             throw new Error("aborted:extract");
           }
+          await slot.acquire();
           const currentFreeBytes = await getFreeDiskBytes(options.targetDir);
           const firstGroupNeeded = computeRequiredExtractBytes(remainingGroups[0].totalBytes);
           if (currentFreeBytes !== null && currentFreeBytes < firstGroupNeeded) {
@@ -5248,14 +5571,17 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
 
           batchIndex += 1;
           const batchEntryNames = batchGroups.flatMap((group) => group.entries.map((entry) => entry.name));
-          logger.info(`Chunk-Batch ${batchIndex}: archive=${archiveName}, gruppen=${batchGroups.length}, dateien=${batchEntryNames.length}, groesse=${humanSizeGB(batchBytes)}, frei=${currentFreeBytes !== null ? humanSizeGB(currentFreeBytes) : "unbekannt"}`);
-          options.onLog?.("INFO", `Chunk-Batch ${batchIndex}: archive=${archiveName}, gruppen=${batchGroups.length}, dateien=${batchEntryNames.length}, groesse=${humanSizeGB(batchBytes)}, frei=${currentFreeBytes !== null ? humanSizeGB(currentFreeBytes) : "unbekannt"}`);
+          logger.info(`Chunk-Batch ${batchIndex}: archive=${archiveName}, gruppen=${batchGroups.length}, dateien=${batchEntryNames.length}, größe=${humanSizeGB(batchBytes)}, frei=${currentFreeBytes !== null ? humanSizeGB(currentFreeBytes) : "unbekannt"}`);
+          options.onLog?.("INFO", `Chunk-Batch ${batchIndex}: archive=${archiveName}, gruppen=${batchGroups.length}, dateien=${batchEntryNames.length}, größe=${humanSizeGB(batchBytes)}, frei=${currentFreeBytes !== null ? humanSizeGB(currentFreeBytes) : "unbekannt"}`);
 
-          chunkBaseCompletedBytes = completedBytes;
-          activityInfo = { activity: "extracting" };
+          const batch = {
+            completedBytes, batchBytes, totalBytes: totalArchiveBytes,
+            completedGroups: completedGroupCount, batchGroups: batchGroups.length, totalGroups
+          };
+          progress.enter("opening");
           const flatResult = { needed: false };
           let batchUsedPassword = "";
-          const batchOutputCount = await withStagedExtraction(options.targetDir, archiveConflictMode, async (stagingDir, resetStage) => {
+          const batchFiles = await withStagedExtraction(options.targetDir, archiveConflictMode, async (stagingDir, resetStage) => {
             const extractStagingDir = safeOutputSubdir ? path.join(stagingDir, safeOutputSubdir) : stagingDir;
             const prepareExtractStaging = async (): Promise<void> => {
               if (safeOutputSubdir) {
@@ -5264,48 +5590,39 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
             };
             await prepareExtractStaging();
             const resetExtractStage = async (): Promise<void> => {
-              stagingProbeGeneration += 1;
               await resetStage();
               await prepareExtractStaging();
             };
-            activeStagingDir = extractStagingDir;
-            try {
-              batchUsedPassword = await withRarVolumeAliases(
-                archivePath,
-                (readableArchivePath) => runRarChunkBatchExtract(
-                  rarCommand,
-                  readableArchivePath,
-                  batchEntryNames,
-                  extractStagingDir,
-                  chunkPasswords,
-                  (batchPct) => {
-                    const effectiveBytes = completedBytes + Math.floor((batchPct / 100) * batchBytes);
-                    const overallPct = totalArchiveBytes > 0
-                      ? Math.max(1, Math.min(99, Math.floor((effectiveBytes / totalArchiveBytes) * 100)))
-                      : Math.max(1, Math.min(99, Math.floor(((completedGroupCount + (batchPct / 100) * batchGroups.length) / totalGroups) * 100)));
-                    reportArchiveProgress(overallPct);
-                  },
-                  options.signal,
-                  batchTimeoutMs,
-                  hybrid,
-                  packageNeedsFlatMode,
-                  flatResult,
-                  options.onLog,
-                  resetExtractStage,
-                  { packageId: options.packageId }
-                ),
-                options.signal
-              );
-            } finally {
-              activeStagingDir = null;
-              stagingProbeGeneration += 1;
-            }
-          }, options.signal, options.publishOutput);
+            batchUsedPassword = await readArchive(
+              archivePath,
+              repair,
+              (readableArchivePath) => runRarChunkBatchExtract(
+                rarCommand,
+                readableArchivePath,
+                batchEntryNames,
+                extractStagingDir,
+                chunkPasswords,
+                { ...toolProgress, onPercent: (percent) => progress.report(mapBatchPercent(percent, batch)) },
+                options.signal,
+                batchTimeoutMs,
+                hybrid,
+                packageNeedsFlatMode,
+                flatResult,
+                options.onLog,
+                resetExtractStage,
+                { packageId: options.packageId }
+              )
+            );
+            progress.report(mapBatchPercent(100, batch));
+          }, options.signal, options.publishOutput, publishPhases(progress, slot, claimNestedArchives));
+          slot.release();
+          forgetNestedResults(archivePath, batchFiles);
+          claimNestedArchives(batchFiles);
 
-          if (batchOutputCount === 0) {
+          if (batchFiles.length === 0) {
             throw new Error(`Chunk-Batch ${batchIndex} lieferte keine entpackten Dateien (${archiveName})`);
           }
-          archiveOutputCount += batchOutputCount;
+          archiveOutputCount += batchFiles.length;
           if (flatResult.needed) packageNeedsFlatMode = true;
           if (batchUsedPassword) {
             rememberLearnedPassword(batchUsedPassword);
@@ -5318,26 +5635,17 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
             completedBytes += group.totalBytes;
             completedGroupCount += 1;
           }
-          chunkBaseCompletedBytes = completedBytes;
           await queueResumeStateWrite();
-
-          const batchDonePct = totalArchiveBytes > 0
-            ? Math.max(1, Math.min(99, Math.floor((completedBytes / totalArchiveBytes) * 100)))
-            : Math.max(1, Math.min(99, Math.floor((completedGroupCount / totalGroups) * 100)));
-          archivePercent = nextArchivePercent(archivePercent, batchDonePct);
-          emitProgress(extracted + failed, archiveName, "extracting", archivePercent, Date.now() - archiveStartedAt, { activity: "extracting" }, undefined, archivePath);
+          progress.setBase(completedPercent());
 
           let nestedExtractedInBatch = 0;
-          if (options.extractNested !== false) {
-            chunkInNestedDrain = true;
-            try {
-              nestedExtractedInBatch = await runNestedExtractionPass(archiveName);
-            } finally {
-              chunkInNestedDrain = false;
-            }
+          if (options.extractNested !== false && batchFiles.some(isArchiveVolumeName)) {
+            progress.enter("scanning");
+            nestedExtractedInBatch = await runNestedExtractionPass(archiveName);
           }
           if (nestedExtractedInBatch === 0 && options.onNestedArchiveExtracted) {
-            await options.onNestedArchiveExtracted(archivePath);
+            progress.enter("publishing");
+            await notifyNestedExtracted(archivePath);
           }
         }
 
@@ -5348,7 +5656,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
           }
         }
       } else {
-        archiveOutputCount = await withStagedExtraction(options.targetDir, archiveConflictMode, async (stagingDir, resetStage) => {
+        const publishedFiles = await withStagedExtraction(options.targetDir, archiveConflictMode, async (stagingDir, resetStage) => {
           const extractStagingDir = safeOutputSubdir ? path.join(stagingDir, safeOutputSubdir) : stagingDir;
           const prepareExtractStaging = async (): Promise<void> => {
             if (safeOutputSubdir) {
@@ -5357,41 +5665,34 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
           };
           await prepareExtractStaging();
           const resetExtractStage = async (): Promise<void> => {
-            stagingProbeGeneration += 1;
             await resetStage();
             await prepareExtractStaging();
           };
-          activeStagingDir = extractStagingDir;
-          try {
-            if (ext === ".zip") {
-            const preferExternal = await shouldPreferExternalZip(archivePath);
-            if (preferExternal) {
+          const extractExternally = (source: string, forceFlatMode: boolean, flatResult?: { needed: boolean }): Promise<string> => runExternalExtract(
+            source, extractStagingDir, "overwrite", archivePasswordCandidates, toolProgress, options.signal, hybrid,
+            forceFlatMode, flatResult, options.onLog, resetExtractStage, { packageId: options.packageId }
+          );
+          const extractInternally = (): Promise<void> => {
+            progress.enter("extracting");
+            return extractZipArchive(archivePath, extractStagingDir, "overwrite", options.signal, (percent) => progress.report(percent));
+          };
+          if (ext === ".zip") {
+            logUnusedAudioCleanup(archivePath, "kein RAR-Archiv");
+            if (await shouldPreferExternalZip(archivePath)) {
               try {
-                const usedPassword = await runExternalExtract(archivePath, extractStagingDir, "overwrite", archivePasswordCandidates, (value) => {
-                  reportArchiveProgress(value);
-                }, options.signal, hybrid, onPwAttempt, false, undefined, options.onLog, resetExtractStage, { packageId: options.packageId }, onActivity);
-                rememberLearnedPassword(usedPassword);
+                rememberLearnedPassword(await extractExternally(archivePath, false));
               } catch (error) {
-                if (isNoExtractorError(String(error))) {
-                  await resetExtractStage();
-                  await extractZipArchive(archivePath, extractStagingDir, "overwrite", options.signal);
-                } else {
-                  throw error;
-                }
+                if (!isNoExtractorError(String(error))) throw error;
+                await resetExtractStage();
+                await extractInternally();
               }
             } else {
               try {
-                await extractZipArchive(archivePath, extractStagingDir, "overwrite", options.signal);
-                archivePercent = 100;
+                await extractInternally();
               } catch (error) {
-                if (!shouldFallbackToExternalZip(error)) {
-                  throw error;
-                }
+                if (!shouldFallbackToExternalZip(error)) throw error;
                 try {
-                  const usedPassword = await runExternalExtract(archivePath, extractStagingDir, "overwrite", archivePasswordCandidates, (value) => {
-                    reportArchiveProgress(value);
-                  }, options.signal, hybrid, onPwAttempt, false, undefined, options.onLog, resetExtractStage, { packageId: options.packageId }, onActivity);
-                  rememberLearnedPassword(usedPassword);
+                  rememberLearnedPassword(await extractExternally(archivePath, false));
                 } catch (externalError) {
                   throw selectZipFallbackError(error, externalError);
                 }
@@ -5399,18 +5700,31 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
             }
           } else {
             const flatResult = { needed: false };
-            const usedPassword = await withRarVolumeAliases(archivePath, (readableArchivePath) => runExternalExtract(readableArchivePath, extractStagingDir, "overwrite", archivePasswordCandidates, (value) => {
-              reportArchiveProgress(value);
-            }, options.signal, hybrid, onPwAttempt, packageNeedsFlatMode, flatResult, options.onLog, resetExtractStage, { packageId: options.packageId }, onActivity), options.signal);
+            const usedPassword = await readArchive(archivePath, repair, async (readableArchivePath) => {
+              const cleanedPassword = repair ? null : await extractWithAudioCleanup(
+                readableArchivePath,
+                extractStagingDir,
+                safeOutputSubdir,
+                archiveConflictMode,
+                archivePasswordCandidates,
+                progress
+              );
+              if (cleanedPassword !== null) return cleanedPassword;
+              if (options.audioCleanup) {
+                progress.enter("opening");
+                await resetExtractStage();
+              }
+              return extractExternally(readableArchivePath, packageNeedsFlatMode, flatResult);
+            });
             rememberLearnedPassword(usedPassword);
             if (flatResult.needed) packageNeedsFlatMode = true;
           }
-          } finally {
-            activeStagingDir = null;
-            stagingProbeGeneration += 1;
-          }
-          onActivity("publishing");
-        }, options.signal, options.publishOutput);
+          progress.complete();
+        }, options.signal, options.publishOutput, publishPhases(progress, slot, claimNestedArchives));
+        archiveOutputCount = publishedFiles.length;
+        publishedArchives = publishedFiles.some(isArchiveVolumeName);
+        forgetNestedResults(archivePath, publishedFiles);
+        claimNestedArchives(publishedFiles);
       }
       committedOutputCount += archiveOutputCount;
       extracted += 1;
@@ -5420,12 +5734,17 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       await queueResumeStateWrite();
       logger.info(`Entpacken erfolgreich: ${path.basename(archivePath)}`);
       options.onLog?.("INFO", `Entpacken erfolgreich: ${path.basename(archivePath)}`);
+      if (repair) {
+        await finishSuccessfulRepair(repair);
+      }
       archiveOutcome = "success";
       const successAt = Date.now();
       const tailAfter99Ms = reached99At ? (successAt - reached99At) : -1;
       logger.info(`Extract-Trace Archiv Erfolg: archive=${archiveName}, totalMs=${successAt - archiveStartedAt}, tailAfter99Ms=${tailAfter99Ms >= 0 ? tailAfter99Ms : "n/a"}, pwCandidates=${archivePasswordCandidates.length}`);
       lastArchiveFinishedAt = successAt;
-    } catch (error) {
+    } catch (caughtError) {
+      slot.release();
+      const error = await failureAfterRepair(repair, caughtError);
       const hintedError = error as ExtractionErrorWithHints;
       const errorCategory = classifyExtractionError(error);
       const baseErrorText = String(error);
@@ -5435,18 +5754,36 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       if (isExtractAbortError(errorText)) {
         throw error;
       }
-      failed += 1;
-      lastError = errorText;
-      failedArchiveCategories.set(archivePath, errorCategory);
-      const replacementQueued = await options.onArchiveFailure?.({
+      const failure: ExtractArchiveFailureInfo = {
         archiveName,
         errorText,
         category: errorCategory,
         suggestRedownload: errorCategory === "crc_error" || hintedError?.suggestRedownload === true,
         jvmFailureReason: hintedError?.jvmFailureReason,
         intactVolumes: hintedError?.intactVolumes
-      });
-      if (replacementQueued === true) replacedArchives.add(archivePath);
+      };
+      const downloadFirst = !repair && await options.canDownloadAgain?.(failure) === true;
+      let replacementQueued = downloadFirst && await options.onArchiveFailure?.(failure) === true;
+      let repairFailed = repair?.final === true;
+      if (!replacementQueued && !repair && !completedViaChunkedFallback) {
+        const repairState = await openRepair(archivePath, error, archivePasswordCandidates);
+        if (repairState === "opened") {
+          archiveOutcome = "repair";
+          return;
+        }
+        repairFailed = repairState === "exhausted";
+      }
+      failed += 1;
+      lastError = errorText;
+      failedArchiveCategories.set(archivePath, errorCategory);
+      if (repairFailed) {
+        failure.repairFailed = true;
+        unrepairableArchives.add(archivePath);
+      }
+      if (!replacementQueued && (!downloadFirst || repairFailed)) {
+        replacementQueued = await options.onArchiveFailure?.(failure) === true;
+      }
+      if (replacementQueued) replacedArchives.add(archivePath);
       logger.error(`Entpack-Fehler ${path.basename(archivePath)} [${errorCategory}]: ${errorText}`);
       options.onLog?.("ERROR", `Entpack-Fehler ${path.basename(archivePath)} [${errorCategory}]: ${errorText}`);
       if (errorCategory === "wrong_password" && learnedPassword) {
@@ -5459,21 +5796,21 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       const tailAfter99Ms = reached99At ? (failedAt - reached99At) : -1;
       logger.warn(`Extract-Trace Archiv Fehler: archive=${archiveName}, totalMs=${failedAt - archiveStartedAt}, tailAfter99Ms=${tailAfter99Ms >= 0 ? tailAfter99Ms : "n/a"}, category=${errorCategory}`);
       lastArchiveFinishedAt = failedAt;
-      emitProgress(extracted + failed, archiveName, "extracting", archivePercent, Date.now() - archiveStartedAt, undefined, { archiveDone: true, archiveSuccess: false }, archivePath);
+      emitProgress(extracted + failed, archiveName, "extracting", progress.state.percent, Date.now() - archiveStartedAt, undefined, { archiveDone: true, archiveSuccess: false }, archivePath);
       if (isNoExtractorError(errorText)) {
         noExtractorEncountered = true;
       }
     } finally {
-      if (pulseTimer) clearInterval(pulseTimer);
       if (lastArchiveFinishedAt === null || lastArchiveFinishedAt < archiveStartedAt) {
         lastArchiveFinishedAt = Date.now();
       }
-      logger.info(`Extract-Trace Archiv Ende: archive=${archiveName}, outcome=${archiveOutcome}, elapsedMs=${lastArchiveFinishedAt - archiveStartedAt}, percent=${archivePercent}`);
+      logger.info(`Extract-Trace Archiv Ende: archive=${archiveName}, outcome=${archiveOutcome}, elapsedMs=${lastArchiveFinishedAt - archiveStartedAt}, percent=${progress.state.percent}`);
     }
     if (archiveOutcome === "success") {
       if (options.onOuterArchiveExtracted) {
+        progress.enter("cleaning");
         try {
-          await options.onOuterArchiveExtracted(archivePath);
+          await options.onOuterArchiveExtracted(archivePath, { pending: publishedArchives && options.extractNested !== false, failedNames: describeFailedNested(archiveName).nestedFailedNames ?? [] });
         } catch (cleanupCallbackErr) {
           if (isExtractAbortError(String(cleanupCallbackErr))) {
             throw cleanupCallbackErr;
@@ -5481,19 +5818,31 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
           logger.warn(`onOuterArchiveExtracted Fehler (${archiveName}): ${cleanErrorText(String(cleanupCallbackErr))}`);
         }
       } else if (!skipOuterCleanup && options.cleanupMode === "delete" && !sourceAndTargetEqual && (archiveOutputCount > 0 || completedViaChunkedFallback)) {
+        progress.enter("cleaning");
         inlineRemovedArchives += await cleanupArchives([archivePath], "delete");
         cleanedOuterArchives.add(pathSetKey(archivePath));
       }
-      if (options.extractNested !== false) {
+      slot.release();
+      if (options.extractNested !== false && publishedArchives) {
+        progress.enter("scanning");
+        onNestedStage?.();
         await runNestedExtractionPass(archiveName);
+        const pendingRepairs = repairs.ofOuterArchive(archivePath);
+        if (pendingRepairs.length > 0) {
+          for (const pendingRepair of pendingRepairs) showRepairState(pendingRepair);
+          return;
+        }
       }
-      archivePercent = 100;
-      emitProgress(extracted + failed, archiveName, "extracting", archivePercent, Date.now() - archiveStartedAt, undefined, { archiveDone: true, archiveSuccess: true }, archivePath);
+      emitProgress(extracted + failed, archiveName, "extracting", 100, Date.now() - archiveStartedAt, undefined, { archiveDone: true, archiveSuccess: true, ...describeFailedNested(archiveName) }, archivePath);
     }
   };
 
-  if (options.extractNested !== false) {
-    await runNestedExtractionPass();
+  await extractRepairedNestedArchives();
+  if (nestedAtStart.length > 0) {
+    await runNestedExtractionPass(undefined, nestedAtStart);
+    const handledArchives = await Promise.all(pendingCandidates.map(async (archivePath) =>
+      repairs.find(archivePath)?.request.nested === true || await wasExtractedFromRepairedCopy(archivePath)));
+    pendingCandidates = pendingCandidates.filter((_archivePath, index) => !handledArchives[index]);
   }
 
   if (pendingCandidates.length > 0 && options.cleanupMode !== "delete") {
@@ -5542,132 +5891,279 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
     }
   }
 
-  if (effectiveMaxParallel <= 1) {
-    for (const archivePath of pendingCandidates) {
+  const source = options.archiveSource;
+  const activeArchives = new Map<string, string>();
+  const archivesInNestedStage = new Set<string>();
+  const offeredWhileBusy = new Set<string>();
+  const postponedOffers: string[] = [];
+  let startedInParallel = new Set<string>();
+  let frozenPasswords: string[] | null = null;
+  let passwordDiscoveryActive = false;
+  let firstArchiveStarted = false;
+  let abortedByArchive = false;
+  let unexpectedError: unknown;
+  let archivesChanged = false;
+  let wakeScheduler = (): void => {};
+  const notifyScheduler = (): void => {
+    archivesChanged = true;
+    wakeScheduler();
+  };
+  const schedulingStopped = (): boolean =>
+    abortedByArchive || unexpectedError !== undefined || options.signal?.aborted === true || noExtractorEncountered;
+
+  const planParallelArchives = async (): Promise<void> => {
+    if (options.cleanupMode !== "delete" || maxParallel <= 1) return;
+    const budget = await computeEffectiveMaxParallel(
+      options.targetDir,
+      [...activeArchives.values(), ...pendingCandidates],
+      maxParallel,
+      Boolean(options.skipPostCleanup && !options.onOuterArchiveExtracted),
+      archiveSizeCaches
+    );
+    effectiveMaxParallel = budget.effectiveMaxParallel;
+  };
+
+  const extractedFileStates = new Map<string, string>();
+  const rememberFileState = async (archivePath: string): Promise<void> => {
+    if (source) extractedFileStates.set(pathSetKey(archivePath), await describeArchiveFiles(archivePath));
+  };
+  const isAlreadyExtracted = async (archivePath: string): Promise<boolean> => extractedArchives.has(archivePath)
+    && (!await fileExistsAsync(archivePath) || extractedFileStates.get(pathSetKey(archivePath)) === await describeArchiveFiles(archivePath));
+
+  const forgetArchiveResult = (archivePath: string): void => {
+    const key = pathSetKey(archivePath);
+    const nameKey = archiveNameKey(path.basename(archivePath));
+    if (extractedArchives.delete(archivePath) || skippedNonArchives.delete(key)) {
+      extracted -= 1;
+    } else if (failedArchiveCategories.delete(archivePath)) {
+      failed -= 1;
+    }
+    replacedArchives.delete(archivePath);
+    cleanedOuterArchives.delete(key);
+    for (const resumeKey of Array.from(resumeCompleted)) {
+      if (resumeKey === nameKey || resumeKey.startsWith(archiveNameKey(`chunk:${nameKey}:`))) resumeCompleted.delete(resumeKey);
+    }
+  };
+
+  const adoptOfferedArchive = async (offeredPath: string): Promise<void> => {
+    const key = pathSetKey(offeredPath);
+    const nameKey = archiveNameKey(path.basename(offeredPath));
+    if (activeArchives.has(key) || archivesInNestedStage.has(key) || repairs.find(offeredPath)) {
+      offeredWhileBusy.add(key);
+      return;
+    }
+    if (pendingCandidates.some((entry) => pathSetKey(entry) === key)) return;
+    const knownArchive = candidates.find((entry) => pathSetKey(entry) === key);
+    if (knownArchive && await isAlreadyExtracted(knownArchive)) return;
+    const archivePath = knownArchive ?? offeredPath;
+    archiveSizeCaches.dirFilesCache.delete(path.dirname(archivePath));
+    archiveSizeCaches.archiveBytesCache.delete(archivePath);
+    if (knownArchive) {
+      forgetArchiveResult(knownArchive);
+      repeatedArchives.add(key);
+      await queueResumeStateWrite();
+    } else {
+      candidates.push(archivePath);
+      allCandidateNames.add(nameKey);
+      if (resumeCompleted.has(nameKey)) {
+        extracted += 1;
+        extractedArchives.add(archivePath);
+        await rememberFileState(archivePath);
+        emitProgress(extracted + failed, path.basename(archivePath), "extracting", 100, 0, undefined, { archiveDone: true, archiveSuccess: true }, archivePath);
+        return;
+      }
+    }
+    addedArchives.add(key);
+    pendingCandidates.push(archivePath);
+    logger.info(`Archiv in laufende Extraktion aufgenommen: ${path.basename(archivePath)}, archives=${candidates.length}`);
+    options.onLog?.("INFO", `Archiv in laufende Extraktion aufgenommen: ${path.basename(archivePath)}, archives=${candidates.length}`);
+    emitProgress(extracted + failed, "", "extracting");
+    await planParallelArchives();
+  };
+
+  const askArchiveSource = async (archiveSource: ArchiveSource): Promise<string | null> => {
+    try {
+      return await archiveSource.take();
+    } catch (error) {
+      logger.warn(`Nächstes Archiv konnte nicht abgefragt werden: ${cleanErrorText(String(error))}`);
+      return null;
+    }
+  };
+
+  const takeOfferedArchives = async (): Promise<boolean> => {
+    const offeredKeys = new Set<string>();
+    while (source && pendingCandidates.length === 0 && !schedulingStopped()) {
+      const offered = postponedOffers.shift() ?? await askArchiveSource(source);
+      if (!offered) break;
+      const offeredPath = path.resolve(offered);
+      if (offeredKeys.has(pathSetKey(offeredPath))) break;
+      offeredKeys.add(pathSetKey(offeredPath));
+      await adoptOfferedArchive(offeredPath);
+    }
+    return pendingCandidates.length > 0;
+  };
+
+  const needsPasswordDiscovery = async (archivePath: string): Promise<boolean> => {
+    if (firstArchiveStarted || effectiveMaxParallel <= 1 || learnedPassword || passwordCandidates.length <= 1) return false;
+    if (pendingCandidates.length === 0 && !source) return false;
+    return !await isUnencryptedRarArchive(archivePath, options.signal);
+  };
+
+  const startArchive = async (archivePath: string): Promise<void> => {
+    const key = pathSetKey(archivePath);
+    const discovery = await needsPasswordDiscovery(archivePath);
+    firstArchiveStarted = true;
+    if (discovery) {
+      passwordDiscoveryActive = true;
+      if (pendingCandidates.length > 0) {
+        logger.info(`Passwort-Discovery: Extrahiere erstes Archiv seriell (${passwordCandidates.length} Passwort-Kandidaten)...`);
+        options.onLog?.("INFO", `Passwort-Discovery: Extrahiere erstes Archiv seriell (${passwordCandidates.length} Passwort-Kandidaten)...`);
+      }
+    } else if (effectiveMaxParallel > 1) {
+      frozenPasswords ??= [...passwordCandidates];
+      if (!repairs.find(archivePath)) startedInParallel.add(archivePath);
+    }
+    let discovering = discovery;
+    const endDiscovery = (): void => {
+      if (!discovering) return;
+      discovering = false;
+      passwordDiscoveryActive = false;
+      if (pendingCandidates.length > 0) {
+        logger.info(`Passwort-Discovery abgeschlossen, starte parallele Extraktion für ${pendingCandidates.length} verbleibende Archive`);
+      }
+    };
+    const enterNestedStage = (): void => {
+      activeArchives.delete(key);
+      archivesInNestedStage.add(key);
+      endDiscovery();
+      notifyScheduler();
+    };
+    const run = async (): Promise<void> => {
+      if (addedArchives.has(key)) await waitForArchiveFilesToSettle(archivePath, options.signal);
+      await rememberFileState(archivePath);
+      await extractSingleArchive(archivePath, enterNestedStage);
+    };
+    activeArchives.set(key, archivePath);
+    void run().catch((error: unknown) => {
+      const errText = String(error);
+      if (errText.includes("noextractor:skipped")) return;
+      if (isExtractAbortError(errText)) {
+        abortedByArchive = true;
+      } else if (effectiveMaxParallel <= 1) {
+        unexpectedError ??= error;
+      } else {
+        logger.warn(`Unerwarteter Fehler beim Entpacken: archive=${path.basename(archivePath)}, reason=${cleanErrorText(errText)}`);
+      }
+    }).finally(() => {
+      activeArchives.delete(key);
+      archivesInNestedStage.delete(key);
+      if (offeredWhileBusy.delete(key)) postponedOffers.push(archivePath);
+      endDiscovery();
+      notifyScheduler();
+    });
+  };
+
+  const hasRoomForArchive = (): boolean => {
+    const limit = passwordDiscoveryActive ? 1 : effectiveMaxParallel;
+    const extraDuringNestedStage = maxParallel > 1 && effectiveMaxParallel === maxParallel ? maxParallel : 0;
+    return activeArchives.size < limit && activeArchives.size + archivesInNestedStage.size < limit + extraDuringNestedStage;
+  };
+
+  const runPendingArchives = async (): Promise<void> => {
+    for (;;) {
+      archivesChanged = false;
+      if (source && activeArchives.size > 0) await planParallelArchives();
+      while (!schedulingStopped() && hasRoomForArchive()) {
+        if (!await takeOfferedArchives() || schedulingStopped()) break;
+        if (!hasRoomForArchive()) break;
+        await startArchive(pendingCandidates.shift()!);
+      }
+      if (activeArchives.size + archivesInNestedStage.size === 0 && (schedulingStopped() || !archivesChanged)) return;
+      if (!archivesChanged) {
+        await new Promise<void>((resolve) => {
+          wakeScheduler = resolve;
+        });
+      }
+    }
+  };
+
+  const repeatFailedArchives = async (): Promise<void> => {
+    const parallelArchives = [...startedInParallel];
+    startedInParallel = new Set<string>();
+    if (parallelArchives.length <= 1 || failed === 0 || schedulingStopped()) return;
+    const nothingExtracted = extracted === 0;
+    const failedArchives = parallelArchives.filter((archivePath) =>
+      !replacedArchives.has(archivePath) && !unrepairableArchives.has(archivePath) && !repairs.find(archivePath)
+      && !extractedArchives.has(archivePath) && !resumeCompleted.has(archiveNameKey(path.basename(archivePath))));
+    const failedCategories = failedArchives.map((archivePath) => failedArchiveCategories.get(archivePath) || "unknown");
+    if (failedArchives.length === 0 || (nothingExtracted && !shouldSerialRetryParallelFailures(extracted, failedCategories))) return;
+    const label = nothingExtracted ? "Serielle Wiederholung nach Parallel-Fehlstart" : "Serielle Wiederholung";
+    logger.info(`${label}: ${failedArchives.length} Archive werden einzeln wiederholt (categories=${[...new Set(failedCategories)].join(",")})`);
+    let recovered = 0;
+    for (const archivePath of failedArchives) {
       if (options.signal?.aborted || noExtractorEncountered) break;
-      await extractSingleArchive(archivePath);
-    }
-    if (noExtractorEncountered) {
-      const remaining = candidates.length - (extracted + failed);
-      if (remaining > 0) {
-        failed += remaining;
-        emitProgress(candidates.length, "", "extracting", 0, 0);
-      }
-    }
-  } else {
-    let parallelQueue = pendingCandidates;
-    if (passwordCandidates.length > 1 && pendingCandidates.length > 1) {
-      logger.info(`Passwort-Discovery: Extrahiere erstes Archiv seriell (${passwordCandidates.length} Passwort-Kandidaten)...`);
-      options.onLog?.("INFO", `Passwort-Discovery: Extrahiere erstes Archiv seriell (${passwordCandidates.length} Passwort-Kandidaten)...`);
-      const first = pendingCandidates[0];
+      failed -= 1;
+      const extractedBefore = extracted;
       try {
-        await extractSingleArchive(first);
-      } catch (err) {
-        const errText = String(err);
-        if (/aborted:extract/i.test(errText)) throw err;
-      }
-      parallelQueue = pendingCandidates.slice(1);
-      if (parallelQueue.length > 0) {
-        logger.info(`Passwort-Discovery abgeschlossen, starte parallele Extraktion für ${parallelQueue.length} verbleibende Archive`);
+        await extractSingleArchive(archivePath);
+        recovered += extracted - extractedBefore;
+      } catch (retryError) {
+        if (isExtractAbortError(String(retryError))) throw retryError;
       }
     }
+    if (recovered > 0) logger.info(`${label}: ${recovered}/${failedArchives.length} Archive erfolgreich entpackt`);
+  };
 
-    if (parallelQueue.length > 0 && !options.signal?.aborted && !noExtractorEncountered) {
-      const queue = [...parallelQueue];
-      let nextIdx = 0;
-      let abortError: Error | null = null;
-
-      const worker = async (): Promise<void> => {
-        while (nextIdx < queue.length && !abortError && !noExtractorEncountered) {
-          if (options.signal?.aborted) break;
-          const idx = nextIdx;
-          nextIdx += 1;
-          try {
-            await extractSingleArchive(queue[idx]);
-          } catch (error) {
-            const errText = String(error);
-            if (errText.includes("noextractor:skipped")) {
-              break;
-            }
-            if (isExtractAbortError(errText)) {
-              abortError = error instanceof Error ? error : new Error(errText);
-              break;
-            }
-          }
-        }
-      };
-
-      const workerCount = Math.min(effectiveMaxParallel, parallelQueue.length);
-      logger.info(`Parallele Extraktion: ${workerCount} gleichzeitige Worker für ${parallelQueue.length} Archive`);
-      const frozenPasswords = [...passwordCandidates];
-      await Promise.all(Array.from({ length: workerCount }, () => worker()));
-      passwordCandidates = frozenPasswords;
-
-      if (abortError) throw new Error("aborted:extract");
-
-      if (workerCount > 1 && failed > 0 && extracted === 0) {
-        const failedArchives = parallelQueue.filter((ap) => !replacedArchives.has(ap) && !extractedArchives.has(ap) && !resumeCompleted.has(archiveNameKey(path.basename(ap))));
-        const failedCategories = failedArchives.map((archivePath) => failedArchiveCategories.get(archivePath) || "unknown");
-        if (failedArchives.length > 0 && shouldSerialRetryParallelFailures(extracted, failedCategories)) {
-          const categorySummary = [...new Set(failedCategories)].join(",");
-          logger.info(
-            `Serielle Wiederholung nach Parallel-Fehlstart: ${failedArchives.length} Archive werden einzeln wiederholt ` +
-            `(categories=${categorySummary || "unknown"})`
-          );
-          let retryRecovered = 0;
-          for (const archivePath of failedArchives) {
-            if (options.signal?.aborted || noExtractorEncountered) break;
-            try {
-              failed -= 1;
-              const extractedBefore = extracted;
-              await extractSingleArchive(archivePath);
-              retryRecovered += extracted - extractedBefore;
-            } catch (retryError) {
-              const errText = String(retryError);
-              if (isExtractAbortError(errText)) throw retryError;
-            }
-          }
-          if (retryRecovered > 0) {
-            logger.info(`Serielle Wiederholung nach Parallel-Fehlstart: ${retryRecovered}/${failedArchives.length} Archive erfolgreich entpackt`);
-          }
-        }
+  const waitForRepairs = async (): Promise<boolean> => {
+    repairs.startWaiting();
+    while (repairs !== options.repairs && repairs.all.length > 0 && !schedulingStopped()) {
+      await extractRepairedNestedArchives();
+      const repairedArchives = repairs.settled.filter(({ request }) => !request.nested).map(({ archivePath }) => archivePath);
+      if (repairedArchives.length > 0) {
+        pendingCandidates.push(...repairedArchives);
+        return true;
       }
-
-      else if (workerCount > 1 && failed > 0 && extracted > 0) {
-        const failedArchives = parallelQueue.filter((ap) => !replacedArchives.has(ap) && !extractedArchives.has(ap) && !resumeCompleted.has(archiveNameKey(path.basename(ap))));
-        if (failedArchives.length > 0) {
-          logger.info(`Serielle Wiederholung: ${failedArchives.length} fehlgeschlagene Archive werden einzeln wiederholt (mögliche Parallelitäts-Kollision)`);
-          let retryRecovered = 0;
-          for (const archivePath of failedArchives) {
-            if (options.signal?.aborted || noExtractorEncountered) break;
-            try {
-              failed -= 1;
-              const extractedBefore = extracted;
-              await extractSingleArchive(archivePath);
-              retryRecovered += extracted - extractedBefore;
-            } catch (retryError) {
-              const errText = String(retryError);
-              if (isExtractAbortError(errText)) throw retryError;
-            }
-          }
-          if (retryRecovered > 0) {
-            logger.info(`Serielle Wiederholung: ${retryRecovered}/${failedArchives.length} Archive erfolgreich entpackt`);
-          }
-        }
-      }
+      if (archivesChanged) return true;
+      repairs.startWaiting();
+      slots.rest();
+      await Promise.race([repairs.nextSettled(), new Promise<void>((resolve) => {
+        wakeScheduler = resolve;
+      })]);
     }
+    if (options.signal?.aborted) throw new Error("aborted:extract");
+    return false;
+  };
 
-    if (noExtractorEncountered) {
-      const remaining = candidates.length - (extracted + failed);
-      if (remaining > 0) {
-        failed += remaining;
-        emitProgress(candidates.length, "", "extracting", 0, 0);
+  const stopListening = source?.subscribe(notifyScheduler);
+  try {
+    if (source) await Promise.all([...extractedArchives].filter((archivePath) => candidates.includes(archivePath)).map(rememberFileState));
+    do {
+      if (effectiveMaxParallel > 1 && pendingCandidates.length > 1) {
+        logger.info(`Parallele Extraktion: ${Math.min(effectiveMaxParallel, pendingCandidates.length)} gleichzeitige Worker für ${pendingCandidates.length} Archive`);
       }
+      await runPendingArchives();
+      if (frozenPasswords) passwordCandidates = frozenPasswords;
+      frozenPasswords = null;
+      if (unexpectedError !== undefined) throw unexpectedError;
+      if (abortedByArchive || (options.signal?.aborted && pendingCandidates.length > 0)) throw new Error("aborted:extract");
+      await repeatFailedArchives();
+    } while ((await takeOfferedArchives() || await waitForRepairs()) && !schedulingStopped());
+  } finally {
+    stopListening?.();
+  }
+
+  if (noExtractorEncountered) {
+    const remaining = candidates.length - (extracted + failed);
+    if (remaining > 0) {
+      failed += remaining;
+      emitProgress(candidates.length, "", "extracting", 0, 0);
     }
   }
 
   if (extracted > 0 && failed === 0 && options.extractNested !== false) {
     await runNestedExtractionPass();
+    archivesChanged = false;
+    await waitForRepairs();
   }
 
   if (extracted > 0) {
@@ -5680,7 +6176,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
       logger.error(`Entpacken ohne neue Ausgabe erkannt: ${options.targetDir}. Cleanup wird NICHT ausgeführt.`);
     } else {
       if (!skipOuterCleanup) {
-        const cleanupSources = (failed === 0 ? candidates : Array.from(extractedArchives.values()))
+        const cleanupSources = (failed === 0 ? candidates.filter((archivePath) => extractedArchives.has(archivePath)) : Array.from(extractedArchives.values()))
           .filter((archivePath) => !skippedNonArchives.has(pathSetKey(archivePath)) && !cleanedOuterArchives.has(pathSetKey(archivePath)));
         const removedArchives = sourceAndTargetEqual
           ? 0
@@ -5703,7 +6199,7 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
 
       const allOuterResumed = Array.from(allCandidateNames).every((name) => resumeCompleted.has(name));
       const hasPendingChunkState = Array.from(resumeCompleted).some((key) => key.startsWith("chunk:"));
-      if (failed === 0 && allOuterResumed && !hasPendingChunkState && !skipOuterCleanup) {
+      if (failed === 0 && allOuterResumed && !hasPendingChunkState && !skipOuterCleanup && repairs.all.length === 0) {
         await clearExtractResumeState(options.packageDir, options.packageId);
       }
 
@@ -5735,7 +6231,12 @@ export async function extractPackageArchives(options: ExtractOptions): Promise<{
 
   emitProgress(extracted, "", "done");
 
-  logger.info(`Entpacken beendet: extracted=${extracted}, failed=${failed}, targetDir=${options.targetDir}`);
+  logger.info(`Entpacken beendet: extracted=${extracted}, failed=${failed}, repairs=${repairs.all.length}, targetDir=${options.targetDir}`);
 
-  return { extracted, failed, lastError };
+  return {
+    extracted,
+    failed,
+    lastError,
+    ...(failedNested.size > 0 ? { nestedFailedNames: [...failedNested.values()].map((entry) => entry.name) } : {})
+  };
 }

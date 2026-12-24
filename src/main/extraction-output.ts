@@ -359,7 +359,7 @@ async function publishFiles(
   files: string[],
   conflictMode: ConflictMode,
   signal?: AbortSignal
-): Promise<void> {
+): Promise<string[]> {
   checkAbort(signal);
   await fs.mkdir(targetDir, { recursive: true });
   const targetRoot = await fs.realpath(targetDir);
@@ -398,6 +398,12 @@ async function publishFiles(
     publishedPaths.push(destinationPath);
   }
   await recordVerifiedExtractionOutputs(targetRoot, publishedPaths);
+  return publishedPaths.map(publishedPath => path.relative(targetRoot, publishedPath));
+}
+
+export interface StagedExtractionHooks {
+  onPublishWait?: () => void;
+  onPublishStart?: (files: string[]) => void;
 }
 
 export async function withStagedExtraction(
@@ -405,8 +411,9 @@ export async function withStagedExtraction(
   conflictMode: ConflictMode,
   extract: (stagingDir: string, reset: () => Promise<void>) => Promise<void>,
   signal?: AbortSignal,
-  publishOutput?: (commit: () => Promise<void>) => Promise<void>
-): Promise<number> {
+  publishOutput?: (commit: () => Promise<void>) => Promise<void>,
+  hooks: StagedExtractionHooks = {}
+): Promise<string[]> {
   checkAbort(signal);
   await fs.mkdir(path.resolve(targetDir), { recursive: true });
   const resolvedTarget = await fs.realpath(targetDir);
@@ -431,9 +438,14 @@ export async function withStagedExtraction(
     checkAbort(signal);
     const files = await listStagedFiles(stagingDir);
     if (files.length === 0) throw new Error("Keine entpackten Dateien erkannt");
+    let publishedFiles: string[] = [];
+    hooks.onPublishWait?.();
     const previous = publicationQueues.get(targetKey) ?? Promise.resolve();
     const publication = previous.catch(() => undefined).then(() => {
-      const commit = () => publishFiles(stagingDir, resolvedTarget, files, conflictMode, signal);
+      const commit = async () => {
+        hooks.onPublishStart?.(files);
+        publishedFiles = await publishFiles(stagingDir, resolvedTarget, files, conflictMode, signal);
+      };
       return publishOutput ? publishOutput(commit) : commit();
     });
     publicationQueues.set(targetKey, publication);
@@ -442,7 +454,7 @@ export async function withStagedExtraction(
     } finally {
       if (publicationQueues.get(targetKey) === publication) publicationQueues.delete(targetKey);
     }
-    return files.length;
+    return publishedFiles;
   } finally {
     validateStagingPath();
     await fs.rm(stagingDir, { recursive: true, force: true });

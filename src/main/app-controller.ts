@@ -16,10 +16,12 @@ import {
   AccountSecretRequest,
   AccountSecretResult,
   ArchivePasswordListResult,
+  DailyStartSettings,
   DebridAccountStatus,
   DebridProvider,
   DuplicatePolicy,
   EnableRemoteDiagnosticsInput,
+  ExtractionRequestResult,
   HistoryEntry,
   PackagePriority,
   ParsedPackageInput,
@@ -63,7 +65,7 @@ import { flushPackageLogs, getPackageLogPath, initPackageLogs, shutdownPackageLo
 import { flushSessionLog, initSessionLog, getSessionLogPath, shutdownSessionLog } from "./session-log";
 import { flushDiagnosticLogWrites } from "./diagnostic-log-writer";
 import { MegaWebFallback } from "./mega-web-fallback";
-import { acquirePersistenceBarrier, addHistoryEntry, addHistoryEntryForRetentionAsync, cancelPendingAsyncSaves, clearHistory, createFileRollback, createHistoryRollback, createStoragePaths, flushPendingHistorySaves, hasPendingHistorySaves, loadHistory, loadHistoryForRetention, loadHistoryForRetentionAsync, loadSessionWithStatus, loadSettings, normalizeHistoryEntry, normalizeLoadedSession, normalizeLoadedSessionTransientFields, normalizeSettings, removeHistoryEntries, replaceHistory, resetHistoryForRetention, saveHistory, saveSession, saveSettings } from "./storage";
+import { acquirePersistenceBarrier, addHistoryEntry, addHistoryEntryForRetentionAsync, cancelPendingAsyncSaves, clearHistory, createFileRollback, createHistoryRollback, createStoragePaths, flushPendingHistorySaves, hasPendingHistorySaves, loadHistory, loadHistoryForRetention, loadHistoryForRetentionAsync, loadSessionWithStatus, loadSettings, normalizeHistoryEntry, normalizeLoadedSession, normalizeLoadedSessionTransientFields, normalizeSettings, removeHistoryEntries, replaceHistory, resetHistoryForRetention, saveHistory, saveSession, saveSettings, saveSettingsAsync } from "./storage";
 import { abortActiveUpdateDownload, checkGitHubUpdate, installLatestUpdate, installVerifiedLocalUpdate } from "./update";
 import { runInstallWithResume } from "./update-install-flow";
 import { rotateDebugToken, startDebugServer, stopDebugServer, restartDebugServer, getDebugServerRuntimeStatus, getActiveDebugToken, getDebugAllowlist, writeDebugServerConfig, clearDebugToken } from "./debug-server";
@@ -272,7 +274,7 @@ export class AppController {
       }
       for (const finding of report.findings) {
         const line = finding.hint
-          ? `Health-Check [${finding.code}]: ${finding.message} — ${finding.hint}`
+          ? `Health-Check [${finding.code}]: ${finding.message} - ${finding.hint}`
           : `Health-Check [${finding.code}]: ${finding.message}`;
         if (finding.severity === "ERROR") {
           logger.error(line);
@@ -289,7 +291,7 @@ export class AppController {
         }
       }
     } catch (err) {
-      logger.warn(`Health-Check uebersprungen (Fehler): ${String((err as Error).message || err)}`);
+      logger.warn(`Health-Check übersprungen (Fehler): ${String((err as Error).message || err)}`);
     }
     startDebugServer(this.manager, this.storagePaths.baseDir, () => this.getNotificationSupportPayload());
     this.runtimeStatsTimer = setInterval(() => {
@@ -362,7 +364,7 @@ export class AppController {
   public set onState(handler: ((snapshot: UiSnapshot) => void) | null) {
     this.onStateHandler = handler;
     if (handler) {
-      handler(this.manager.getSnapshot());
+      handler(this.manager.getRendererSnapshot());
       if (this.autoResumePending) {
         this.autoResumePending = false;
         this.beginAutoResume();
@@ -388,6 +390,10 @@ export class AppController {
 
   public getSnapshot(): UiSnapshot {
     return { ...this.manager.getSnapshot(), networkProxyProbe: getNetworkProxyProbe() };
+  }
+
+  public getRendererSnapshot(): UiSnapshot {
+    return { ...this.manager.getRendererSnapshot(), networkProxyProbe: getNetworkProxyProbe() };
   }
 
   public getVersion(): string {
@@ -541,7 +547,7 @@ export class AppController {
     this.audit("INFO", "Ferndiagnose-Einstellungen aus Backup wiederhergestellt", {
       port: restore.port ?? null,
       allowlistCount: restore.allowlist?.length ?? 0,
-      host: restore.host ?? "unveraendert",
+      host: restore.host ?? "unverändert",
       restartNow
     });
   }
@@ -833,6 +839,40 @@ export class AppController {
       });
     }
     return this.settings;
+  }
+
+  public async clearScheduledStart(): Promise<void> {
+    if (this.settings.scheduledStartEpochMs === 0) {
+      return;
+    }
+    this.applyScheduleSettings({ scheduledStartEpochMs: 0 });
+    try {
+      await saveSettingsAsync(this.storagePaths, this.settings);
+    } catch (error) {
+      logger.warn(`Geplanter Start konnte nicht aus den Einstellungen entfernt werden: ${String(error)}`);
+    }
+  }
+
+  public async saveDailyStartState(patch: Partial<DailyStartSettings>): Promise<void> {
+    const previous = this.settings;
+    const keys = Object.keys(patch) as Array<keyof DailyStartSettings>;
+    this.applyScheduleSettings(patch);
+    try {
+      await saveSettingsAsync(this.storagePaths, this.settings);
+    } catch (error) {
+      if (keys.every((key) => this.settings[key] === patch[key])) {
+        this.applyScheduleSettings(Object.fromEntries(keys.map((key) => [key, previous[key]])));
+      }
+      throw error;
+    }
+  }
+
+  private applyScheduleSettings(patch: Partial<DailyStartSettings & Pick<AppSettings, "scheduledStartEpochMs">>): void {
+    const nextSettings = normalizeSettings({ ...this.settings, ...patch });
+    this.overlayLiveUsageCounters(nextSettings);
+    this.settings = nextSettings;
+    this.manager.setSettings(nextSettings, { settingsOnlyImport: true });
+    this.audit("INFO", "Einstellungen aktualisiert", { changedKeys: Object.keys(patch), accountChanges: [] });
   }
 
   public async executeAccountCommand(command: AccountCommand, signal?: AbortSignal): Promise<AccountCommandResult> {
@@ -1296,7 +1336,7 @@ export class AppController {
     ));
     this.manager.applyDebridAccountStatuses(statuses);
     if (proxyFailure) this.throwProxyOnlyAccountFailure(proxyFailure.message || "", proxyFailure.checkFailure);
-    this.audit("INFO", "Debrid-Accounts geprueft", {
+    this.audit("INFO", "Debrid-Accounts geprüft", {
       total: statuses.length,
       scope,
       valid: statuses.filter((s) => s.valid).length,
@@ -1449,14 +1489,14 @@ export class AppController {
     return paused;
   }
 
-  public retryExtraction(packageId: string): void {
+  public retryExtraction(packageId: string): Promise<ExtractionRequestResult> {
     this.audit("INFO", "Extraktion manuell wiederholt", { packageId });
-    this.manager.retryExtraction(packageId);
+    return this.manager.retryExtraction(packageId);
   }
 
-  public extractNow(packageId: string): void {
+  public extractNow(packageId: string): Promise<ExtractionRequestResult> {
     this.audit("INFO", "Jetzt entpacken ausgelöst", { packageId });
-    this.manager.extractNow(packageId);
+    return this.manager.extractNow(packageId);
   }
 
   public resetPackage(packageId: string): void {
@@ -1782,12 +1822,12 @@ export class AppController {
       logger.info(`Backup: ${restoredHistory.length} History-Einträge wiederhergestellt`);
     }
     this.auditRemoteDiagnosticsRestore(remoteRestore, false);
-    logger.info("Backup wiederhergestellt — App startet automatisch neu");
+    logger.info("Backup wiederhergestellt - App startet automatisch neu");
     this.audit("WARN", "Backup importiert", {
       historyEntries: Array.isArray(parsed.history) ? parsed.history.length : 0,
       accountSummary: buildAccountSummary(this.settings)
     });
-    return { restored: true, relaunch: true, message: "Backup wiederhergestellt – App startet automatisch neu…" };
+    return { restored: true, relaunch: true, message: "Backup wiederhergestellt - App startet automatisch neu…" };
   }
 
   public getSessionLogPath(): string | null {

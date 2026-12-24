@@ -14,6 +14,8 @@ import {
   type ReactElement,
   type UIEvent
 } from "react";
+import { flushSync } from "react-dom";
+import { EMPTY_VALUE } from "../../empty-value";
 import {
   DataTable,
   DataTableBody,
@@ -216,15 +218,15 @@ function HistoryRowDetails({
                   <div><dt>Erfolgreich / Fehlgeschlagen / Abgebrochen</dt><dd>{formatHistoryInteger(row.successfulFiles ?? 0, row.language)} / {formatHistoryInteger(row.failedFiles ?? 0, row.language)} / {formatHistoryInteger(row.cancelledFiles ?? 0, row.language)}</dd></div>
                   <div><dt>Archive / Parts / Ausgaben</dt><dd>{formatHistoryInteger(row.archiveCount ?? 0, row.language)} / {formatHistoryInteger(row.partCount ?? 0, row.language)} / {formatHistoryInteger(row.outputCount ?? 0, row.language)}</dd></div>
                   <div><dt>Fehlerphase</dt><dd>{row.failurePhaseLabel}</dd></div>
-                  <div><dt>Fehlerkategorie</dt><dd>{row.errorCategory || "—"}</dd></div>
+                  <div><dt>Fehlerkategorie</dt><dd>{row.errorCategory || EMPTY_VALUE}</dd></div>
                   <div><dt>Download / Offline / Entpacken / Remux / Cleanup / Nachbearbeitung</dt><dd>{row.failureCountsLabel}</dd></div>
                 </>
               ) : (
                 <div><dt>Downloaddauer (Altbestand)</dt><dd>{row.durationLabel}</dd></div>
               )}
               <div><dt>Durchschnitt</dt><dd>{row.averageSpeedLabel}</dd></div>
-              <div className="history-detail-wide"><dt>Zielordner</dt><dd className="history-copyable">{row.outputDir || "—"}</dd></div>
-              <div className="history-detail-wide"><dt>URLs</dt><dd className="history-copyable">{row.urls?.length ? row.urls.join("\n") : "—"}</dd></div>
+              <div className="history-detail-wide"><dt>Zielordner</dt><dd className="history-copyable">{row.outputDir || EMPTY_VALUE}</dd></div>
+              <div className="history-detail-wide"><dt>URLs</dt><dd className="history-copyable">{row.urls?.length ? row.urls.join("\n") : EMPTY_VALUE}</dd></div>
             </dl>
             {row.hasStructuredLifecycle ? (
               <div className="history-operation-groups">
@@ -279,7 +281,7 @@ export function HistorySidebar({ model, actions }: HistoryViewProps): ReactEleme
             type="button"
           >
             <span>{item.label}</span>
-            <span>{model.loading ? "—" : formatHistoryInteger(model.counts[item.id], model.language)}</span>
+            <span>{model.loading ? EMPTY_VALUE : formatHistoryInteger(model.counts[item.id], model.language)}</span>
           </button>
         ))}
       </SlidingSelection>
@@ -493,7 +495,7 @@ export function HistoryContentPage({ model, actions, page, onPageChange }: Histo
     if (!body) return;
     let frame = 0;
     const measure = (): void => {
-      frame = 0;
+      if (body.closest("[hidden]")) return;
       const nextTop = body.scrollTop;
       const nextHeight = body.clientHeight || HISTORY_DEFAULT_VIEWPORT_HEIGHT;
       setViewport((current) => (
@@ -504,24 +506,34 @@ export function HistoryContentPage({ model, actions, page, onPageChange }: Histo
     };
     const schedule = (): void => {
       if (frame !== 0) return;
-      frame = window.requestAnimationFrame(measure);
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        flushSync(measure);
+      });
     };
     measure();
     body.addEventListener("scroll", schedule, { passive: true });
-    window.addEventListener("resize", schedule);
+    const resizeObserver = new ResizeObserver(() => flushSync(measure));
+    resizeObserver.observe(body);
     return () => {
       body.removeEventListener("scroll", schedule);
-      window.removeEventListener("resize", schedule);
+      resizeObserver.disconnect();
       if (frame !== 0) window.cancelAnimationFrame(frame);
     };
   }, []);
 
+  useRendererLayoutEffect(() => {
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
+    setViewport((current) => current.scrollTop === 0 ? current : { ...current, scrollTop: 0 });
+  }, [model.filter, model.query]);
+
   const canWindowRows = expanded.size === 0 && page.rows.length > 30;
+  const windowScrollTop = Math.min(viewport.scrollTop, Math.max(0, page.rows.length * HISTORY_ROW_HEIGHT - viewport.viewportHeight));
   const startIndex = canWindowRows
-    ? Math.max(0, Math.floor(viewport.scrollTop / HISTORY_ROW_HEIGHT) - HISTORY_VIRTUAL_OVERSCAN)
+    ? Math.max(0, Math.floor(windowScrollTop / HISTORY_ROW_HEIGHT) - HISTORY_VIRTUAL_OVERSCAN)
     : 0;
   const endIndex = canWindowRows
-    ? Math.min(page.rows.length, Math.ceil((viewport.scrollTop + viewport.viewportHeight) / HISTORY_ROW_HEIGHT) + HISTORY_VIRTUAL_OVERSCAN)
+    ? Math.min(page.rows.length, Math.ceil((windowScrollTop + viewport.viewportHeight) / HISTORY_ROW_HEIGHT) + HISTORY_VIRTUAL_OVERSCAN)
     : page.rows.length;
   const topSpacerHeight = startIndex * HISTORY_ROW_HEIGHT;
   const bottomSpacerHeight = Math.max(0, page.rows.length - endIndex) * HISTORY_ROW_HEIGHT;

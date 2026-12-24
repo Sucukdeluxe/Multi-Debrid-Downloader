@@ -83,14 +83,28 @@ describe("proxy disk and connection scheduling", () => {
     const gate = new Promise<void>(resolve => { release = resolve; });
     let activeReads = 0;
     let maxReads = 0;
+    let unwrittenBytes = test.content.length;
     vi.spyOn(fs.promises, "open").mockImplementation((async (...args: Parameters<typeof fs.promises.open>) => {
       const handle = await originalOpen(...args);
       if (String(args[0]).includes(".proxy-") && args[1] === "wx+") {
         const read = handle.read.bind(handle);
-        handle.read = (async (...params: any[]) => {
+        const write = handle.write.bind(handle);
+        handle.write = (async (...params: any[]) => {
+          const written = await (write as any)(...params);
+          unwrittenBytes -= written.bytesWritten;
+          return written;
+        }) as typeof handle.write;
+        handle.read = (async (buffer: Buffer, offset: number, length: number, position: number) => {
           activeReads++;
           maxReads = Math.max(maxReads, activeReads);
-          try { await gate; return await (read as any)(...params); }
+          try {
+            if (unwrittenBytes > 0) {
+              await new Promise(resolve => setTimeout(resolve, 1));
+              return await read(buffer, offset, Math.min(64, length), position);
+            }
+            await gate;
+            return await read(buffer, offset, length, position);
+          }
           finally { activeReads--; }
         }) as typeof handle.read;
       }
@@ -99,9 +113,11 @@ describe("proxy disk and connection scheduling", () => {
     const download = test.download("bounded.bin", new AbortController().signal, undefined, true);
     try {
       await expect.poll(() => getProcessingBudget().downloadWrites.waiting + getProxyTransferSnapshot().readback.waiting, { timeout: 10000 }).toBeGreaterThan(0);
-      await expect.poll(() => maxReads, { timeout: 10000 }).toBe(8);
+      await expect.poll(() => maxReads, { timeout: 10000 }).toBe(3);
+      await expect.poll(() => getProxyTransferSnapshot().readback.active, { timeout: 10000 }).toBe(8);
       expect(getProxyTransferSnapshot().readback).toMatchObject({ active: 8, limit: 8 });
-      expect(maxReads).toBe(8);
+      expect(getProcessingBudget().downloadWrites).toMatchObject({ active: 3, limit: 3 });
+      expect(maxReads).toBe(3);
     } finally { release(); }
     expect((await download).status).toBe("completed");
     expect(getProxyTransferSnapshot().readback).toMatchObject({ active: 0, waiting: 0 });

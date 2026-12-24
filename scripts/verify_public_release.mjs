@@ -43,7 +43,7 @@ const REDISTRIBUTION_FILES = Object.freeze([
   Object.freeze({
     sourcePath: "resources/licenses/RUNTIME_LICENSES.txt",
     packagedPath: "resources/licenses/RUNTIME_LICENSES.txt",
-    sha256: "8acd89bf9a93d9bda68ff774e384f77a67776e9002d9a03bd28f4790733f45c2"
+    sha256: "9fada15b3bd999f73d35b6c6121c4dd541a72054fa45ae9425d10f7094d4ab12"
   }),
   Object.freeze({
     sourcePath: "resources/extractor-jvm/licenses/LGPL-2.1.txt",

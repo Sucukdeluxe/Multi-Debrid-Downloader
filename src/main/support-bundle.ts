@@ -126,14 +126,14 @@ function createDeferredHostDiagnostics(reason: string): unknown {
 
 function resolveHostDiagnostics(mode: HostDiagnosticsMode): unknown {
   if (mode === "none") {
-    return createDeferredHostDiagnostics("Host-Diagnose wurde fuer diesen Bundle-Export deaktiviert.");
+    return createDeferredHostDiagnostics("Host-Diagnose wurde für diesen Bundle-Export deaktiviert.");
   }
   if (mode === "cached") {
     const cached = getCachedWindowsHostDiagnostics();
     if (cached) {
       return cached;
     }
-    return createDeferredHostDiagnostics("Host-Diagnose wurde uebersprungen, um den Export nicht zu blockieren. Fuer eine Voll-Diagnose /host/diagnostics nutzen.");
+    return createDeferredHostDiagnostics("Host-Diagnose wurde übersprungen, um den Export nicht zu blockieren. Für eine Voll-Diagnose /host/diagnostics nutzen.");
   }
   return getWindowsHostDiagnostics();
 }

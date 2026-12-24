@@ -262,7 +262,8 @@ describe("Real-Debrid fair use probe limit per package", () => {
   it("shows why the files of a locked package wait and clears it after the release", () => {
     const { internal } = createTestManager(packages.slice(0, 1));
     for (let index = 1; index <= 3; index += 1) internal.noteRealDebridPackageFairUseFailure("a", Date.now());
-    expect(internal.session.items.a5.fullStatus).toMatch(/^Real-Debrid: Datei derzeit nicht freigegeben \(Fair Use\), Tagesreset um \d{2}:\d{2}$/);
+    expect(internal.session.items.a5.statusInfo).toEqual(expect.objectContaining({ phase: "fair_use", park: "rd_package", provider: "Real-Debrid" }));
+    expect(internal.session.items.a5.fullStatus).toMatch(/Real-Debrid: Datei derzeit nicht freigegeben \(Fair Use\), neuer Versuch um \d{2}:\d{2}$/);
     internal.clearRealDebridPackageLock("a");
     expect(internal.session.items.a5.fullStatus).toBe("Wartet");
   });

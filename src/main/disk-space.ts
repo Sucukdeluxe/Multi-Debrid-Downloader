@@ -126,6 +126,14 @@ export class DiskReservationCoordinator {
     });
   }
 
+  public async measureFreeBytes(targetPath: string): Promise<number | null> {
+    try {
+      return Math.max(0, Math.floor((await this.statVolume(targetPath)).freeBytes));
+    } catch {
+      return null;
+    }
+  }
+
   public getReservedBytesByVolume(): ReadonlyMap<string, number> {
     return new Map(this.reservedByVolume);
   }

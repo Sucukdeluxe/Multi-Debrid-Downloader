@@ -91,7 +91,7 @@ describe("packages locked by Real-Debrid after an app restart", () => {
     const { manager, internal } = open(root, createSession(root));
     lock(internal, "locked");
     const restarted = restart(root, manager);
-    expect(restarted.session.items["locked-1"].fullStatus).toMatch(/^Real-Debrid: Datei derzeit nicht freigegeben \(Fair Use\), Tagesreset um /);
+    expect(restarted.session.items["locked-1"].statusInfo).toEqual(expect.objectContaining({ phase: "fair_use", park: "rd_package", provider: "Real-Debrid" }));
     expect(restarted.session.items["open-1"].fullStatus).toBe("Wartet");
     expect(restarted.findNextQueuedItem()?.packageId).toBe("open");
   });

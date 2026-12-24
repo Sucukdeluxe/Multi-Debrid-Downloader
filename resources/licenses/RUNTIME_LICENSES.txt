@@ -1,4 +1,4 @@
-@hono/node-server@2.1.5
+@hono/node-server@2.1.13
 License: MIT
 
 MIT License
@@ -197,7 +197,7 @@ SOFTWARE.
 
 ========================================================================
 
-body-parser@2.3.0
+body-parser@2.4.0
 License: MIT
 
 (The MIT License)
@@ -576,7 +576,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ========================================================================
 
-cross-spawn@7.0.6
+cross-spawn@7.1.2
 License: MIT
 
 The MIT License (MIT)
@@ -1034,7 +1034,7 @@ SOFTWARE.
 
 ========================================================================
 
-fast-uri@3.1.8
+fast-uri@3.1.9
 License: BSD-3-Clause
 
 Copyright (c) 2011-2021, Gary Court until https://github.com/garycourt/uri-js/commit/a1acf730b4bba3f1097c9f52e7d9d3aba8cdcaae
@@ -1325,7 +1325,7 @@ SOFTWARE.
 
 ========================================================================
 
-hono@4.13.13
+hono@4.13.28
 License: MIT
 
 MIT License
