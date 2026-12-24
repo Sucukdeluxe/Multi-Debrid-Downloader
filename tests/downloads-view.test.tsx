@@ -2829,6 +2829,49 @@ describe("download table row contracts", () => {
     expect(calls).toEqual(["select", "stop", "rename"]);
   });
 
+  it("selects a range with shift without marking the names as text", () => {
+    const model = withRuntime(createInput());
+    const row = model.packageRows[0];
+    const item = row.items[0];
+    const actions = createActions({});
+    const packageRow = findElement(PackageCardContent({
+      actions,
+      columnOrder: model.columnOrder,
+      editing: false,
+      editingName: "",
+      gridTemplate: model.gridTemplate,
+      packageSpeedBps: 0,
+      row,
+      selectedIds: new Set<string>(),
+      selectedVersion: 1
+    }), (element) => element.props["data-download-row-id"] === row.package.id);
+    const itemRow = findElement(ItemRowContent({
+      actions,
+      columnOrder: model.columnOrder,
+      gridTemplate: model.gridTemplate,
+      item,
+      selected: false
+    }), (element) => element.props["data-download-row-id"] === item.id);
+    const isTextMarkingPrevented = (target: ReactElement, shiftKey: boolean, insideInput: boolean): boolean => {
+      let prevented = false;
+      target.props.onMouseDown({
+        button: 0,
+        ctrlKey: false,
+        preventDefault: () => { prevented = true; },
+        shiftKey,
+        stopPropagation: () => {},
+        target: { closest: () => insideInput ? {} : null }
+      });
+      return prevented;
+    };
+
+    for (const target of [packageRow, itemRow]) {
+      expect(isTextMarkingPrevented(target, true, false)).toBe(true);
+      expect(isTextMarkingPrevented(target, false, false)).toBe(false);
+      expect(isTextMarkingPrevented(target, true, true)).toBe(false);
+    }
+  });
+
   it("keeps an already selected package selected during a row double click", () => {
     const calls: string[] = [];
     const model = withRuntime(createInput());

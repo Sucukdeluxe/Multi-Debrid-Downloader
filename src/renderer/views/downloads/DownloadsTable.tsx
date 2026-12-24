@@ -23,6 +23,7 @@ export type DownloadSortColumn = "name" | "size" | "hoster" | "progress" | "serv
 const DOWNLOAD_SELECTION_COLUMN_WIDTH = "36px";
 const DOWNLOAD_ACTION_COLUMN_WIDTH = "60px";
 const DOWNLOAD_COLUMN_DRAG_THRESHOLD_PX = 5;
+const TEXT_INPUT_SELECTOR = "input:not([type='checkbox']), textarea, [contenteditable='true']";
 const PACKAGE_ROW_DISCLOSURE_EXCLUSION_SELECTOR = "button, input, select, textarea, a, [contenteditable='true'], .downloads-copyable, .downloads-meter";
 
 interface DownloadColumnPointerGesture {
@@ -131,6 +132,12 @@ function downloadGridStyleForOrder(columnOrder: readonly string[]): CSSPropertie
 function isPackageRowDisclosureExcluded(target: EventTarget | null): boolean {
   const closest = (target as { closest?: (selector: string) => Element | null } | null)?.closest;
   return typeof closest === "function" && closest.call(target, PACKAGE_ROW_DISCLOSURE_EXCLUSION_SELECTOR) !== null;
+}
+
+function preventRangeTextMarking(event: ReactMouseEvent): void {
+  if (!event.shiftKey || event.button !== 0) return;
+  if ((event.target as Element).closest(TEXT_INPUT_SELECTOR)) return;
+  event.preventDefault();
 }
 
 export const downloadColumnDefinitions: Record<string, { label: string; width: string; sortable?: DownloadSortColumn }> = {
@@ -335,6 +342,7 @@ export function ItemRowContent({ item, selected, sessionRunning = true, columnOr
       }}
       onMouseDown={(event) => {
         event.stopPropagation();
+        preventRangeTextMarking(event);
         actions.onSelectionMouseDown(item.id, event);
       }}
       onMouseEnter={() => actions.onSelectionMouseEnter(item.id)}
@@ -577,7 +585,10 @@ export function PackageCardContent({ row, selectedIds, editing, editingName, pac
           event.preventDefault();
           actions.onTogglePackageCollapse(entry.id);
         }}
-        onMouseDown={(event) => actions.onSelectionMouseDown(entry.id, event)}
+        onMouseDown={(event) => {
+          preventRangeTextMarking(event);
+          actions.onSelectionMouseDown(entry.id, event);
+        }}
         onMouseEnter={() => actions.onSelectionMouseEnter(entry.id)}
       >
         <span className="downloads-selection-cell" role="cell"><input aria-label={`${entry.name} auswählen`} checked={selected} onChange={() => {}} onClick={(event) => { event.stopPropagation(); actions.onToggleSelection(entry.id, true, event.shiftKey); }} type="checkbox" /></span>
