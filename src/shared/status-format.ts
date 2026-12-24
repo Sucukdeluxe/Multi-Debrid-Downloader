@@ -639,6 +639,9 @@ function parseRetryStatus(raw: string): ItemStatusInfo | undefined {
   if (/cooldown/.test(lower)) return counted(owned({ phase: "cooldown", park: "cooldown" }), raw);
   if (/downloadfehler/.test(lower)) return counted({ phase: "retry", reason: "direct_link" }, raw);
   if (/neuer versuch|\bretry\b|auto-retry/.test(lower)) return counted(owned({ phase: "retry", reason: "generic", detail: sentence.split(/, | [—-] /)[0] }), raw);
+  const hostState = raw.match(/^AllDebrid (\S+): (Verfügbar|Unverfügbar|Nicht getrackt|Unbekannt)$/i);
+  if (hostState) return owned({ phase: "host_down", host: hostState[1], detail: hostState[2] });
+  if (/^debrid-link: /.test(lower)) return downloadErrorStatus(raw);
   return undefined;
 }
 
