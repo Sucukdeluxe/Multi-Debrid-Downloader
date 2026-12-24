@@ -77,6 +77,7 @@ export class LoopbackDownloads {
   }
 
   public async createProxyList(directory: string, count: number): Promise<string> {
+    this.proxyTunnels.length = 0;
     const ports = await Promise.all(Array.from({ length: count }, (_, index) => this.createConnectProxy(index)));
     const filePath = path.join(directory, `proxies-${count}.txt`);
     await fs.promises.writeFile(filePath, ports.map((port) => `127.0.0.1:${port}`).join("\n"), "utf8");
