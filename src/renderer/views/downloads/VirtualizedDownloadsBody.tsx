@@ -34,8 +34,8 @@ import {
 import {
   buildStickyPackageSpans,
   buildStickyPackageSpansFromPackageRows,
+  getStickyPackageSpansInRange,
   resolveStickyPackageHeader,
-  type StickyPackageHeaderState,
   type StickyPackageSpan
 } from "./sticky-package-header";
 
@@ -46,18 +46,6 @@ const SCROLL_BUFFER_EDGE_MARGIN_PX = DOWNLOAD_FILE_ROW_HEIGHT * 4;
 interface DownloadViewportState {
   scrollTop: number;
   viewportHeight: number;
-}
-
-interface StickyPackageMeta {
-  packageId: string | null;
-  packageTop: number;
-  pushOffsetY: number;
-}
-
-interface AppliedStickyDomState {
-  visible: boolean;
-  packageId: string | null;
-  pushOffsetY: number;
 }
 
 interface VirtualWindowBounds {
@@ -89,56 +77,14 @@ export function shouldAdvanceSmoothRenderWindow(
   return isNearVirtualBufferEdge(next, bounds);
 }
 
-function applyStickyDomState(
-  anchor: HTMLDivElement | null,
-  slot: HTMLDivElement | null,
-  sticky: StickyPackageHeaderState | null,
-  applied: AppliedStickyDomState
-): void {
-  const nextVisible = sticky !== null;
-  const nextPackageId = sticky?.packageId ?? null;
-  const nextOffset = sticky ? sticky.pushOffsetY : 0;
-
-  if (anchor && (applied.visible !== nextVisible || applied.packageId !== nextPackageId)) {
-    if (nextVisible) {
-      anchor.classList.remove("is-hidden");
-      anchor.classList.add("is-visible");
-      anchor.dataset.stickyPackageId = nextPackageId!;
-    } else {
-      anchor.classList.remove("is-visible");
-      anchor.classList.add("is-hidden");
-      delete anchor.dataset.stickyPackageId;
-    }
-  }
-  if (slot && (applied.pushOffsetY !== nextOffset || applied.visible !== nextVisible)) {
-    slot.style.transform = `translate3d(0, ${nextOffset}px, 0)`;
-  }
-
-  applied.visible = nextVisible;
-  applied.packageId = nextPackageId;
-  applied.pushOffsetY = nextOffset;
-}
-
 function useDownloadViewport(
   bodyRef: React.RefObject<HTMLDivElement>,
   scrollportRef: React.MutableRefObject<HTMLElement | null>,
-  stickyAnchorRef: React.RefObject<HTMLDivElement>,
-  stickySlotRef: React.RefObject<HTMLDivElement>,
-  stickySpansRef: React.RefObject<readonly StickyPackageSpan[]>,
-  stickyEnabledRef: React.RefObject<boolean>,
-  virtualBoundsRef: React.RefObject<VirtualWindowBounds>,
-  inReactCommitRef: React.RefObject<boolean>,
-  renderedStickyRef: React.MutableRefObject<StickyPackageMeta>,
-  committedStickyPackageIdRef: React.RefObject<string | null>,
-  appliedStickyDomRef: React.MutableRefObject<AppliedStickyDomState>
-): { viewport: DownloadViewportState; stickyState: { packageId: string | null; revision: number } } {
+  virtualBoundsRef: React.RefObject<VirtualWindowBounds>
+): DownloadViewportState {
   const [viewport, setViewport] = useState<DownloadViewportState>({
     scrollTop: 0,
     viewportHeight: DOWNLOAD_VIRTUAL_DEFAULT_VIEWPORT_HEIGHT
-  });
-  const [stickyState, setStickyState] = useState<{ packageId: string | null; revision: number }>({
-    packageId: null,
-    revision: 0
   });
   const renderedViewportRef = useRef(viewport);
   const cachedClientHeightRef = useRef(DOWNLOAD_VIRTUAL_DEFAULT_VIEWPORT_HEIGHT);
@@ -149,14 +95,6 @@ function useDownloadViewport(
     scrollportRef.current = scrollport;
     if (!body || !scrollport) return;
 
-    const commitState = (synchronous: boolean, fn: () => void): void => {
-      if (synchronous && !inReactCommitRef.current) {
-        flushSync(fn);
-      } else {
-        fn();
-      }
-    };
-
     const sync = (synchronous: boolean, measureHeight: boolean): void => {
       if (measureHeight) {
         cachedClientHeightRef.current = scrollport.clientHeight || DOWNLOAD_VIRTUAL_DEFAULT_VIEWPORT_HEIGHT;
@@ -166,37 +104,14 @@ function useDownloadViewport(
         viewportHeight: cachedClientHeightRef.current
       };
 
-      const nextSticky = stickyEnabledRef.current
-        ? resolveStickyPackageHeader(stickySpansRef.current ?? [], next.scrollTop)
-        : null;
-      const nextPackageId = nextSticky?.packageId ?? null;
-      const stickyPackageChanged = committedStickyPackageIdRef.current !== nextPackageId;
-      renderedStickyRef.current = {
-        packageId: nextPackageId,
-        packageTop: nextSticky?.packageTop ?? 0,
-        pushOffsetY: nextSticky?.pushOffsetY ?? 0
-      };
-      applyStickyDomState(stickyAnchorRef.current, stickySlotRef.current, nextSticky, appliedStickyDomRef.current);
-
       const bounds = virtualBoundsRef.current ?? { startIndex: 0, endIndex: -1, rowCount: 0, startTop: 0, endBottom: 0 };
-      const viewportChanged = shouldAdvanceSmoothRenderWindow(
-        renderedViewportRef.current,
-        next,
-        bounds
-      );
-      if (viewportChanged) {
-        renderedViewportRef.current = next;
+      if (!shouldAdvanceSmoothRenderWindow(renderedViewportRef.current, next, bounds)) return;
+      renderedViewportRef.current = next;
+      if (synchronous && isNearVirtualBufferEdge(next, bounds)) {
+        flushSync(() => setViewport(next));
+      } else {
+        setViewport(next);
       }
-
-      if (!stickyPackageChanged && !viewportChanged) return;
-
-      const mustSyncNow = synchronous && (stickyPackageChanged || isNearVirtualBufferEdge(next, bounds));
-      commitState(mustSyncNow, () => {
-        if (stickyPackageChanged) {
-          setStickyState((prev) => ({ packageId: nextPackageId, revision: prev.revision + 1 }));
-        }
-        if (viewportChanged) setViewport(next);
-      });
     };
 
     const handleScroll = (): void => {
@@ -221,21 +136,9 @@ function useDownloadViewport(
       window.removeEventListener("resize", handleResize);
       resizeObserver?.disconnect();
     };
-  }, [
-    appliedStickyDomRef,
-    bodyRef,
-    committedStickyPackageIdRef,
-    inReactCommitRef,
-    renderedStickyRef,
-    scrollportRef,
-    stickyAnchorRef,
-    stickyEnabledRef,
-    stickySlotRef,
-    stickySpansRef,
-    virtualBoundsRef
-  ]);
+  }, [bodyRef, scrollportRef, virtualBoundsRef]);
 
-  return { viewport, stickyState };
+  return viewport;
 }
 
 function rowStyle(top: number, height: number, opacity: number): CSSProperties {
@@ -284,6 +187,7 @@ interface VirtualRowShellProps {
   editing: boolean;
   editingName: string;
   packageSpeedBps: number;
+  covered: boolean;
 }
 
 const VirtualRowShell = memo(function VirtualRowShell({
@@ -301,7 +205,8 @@ const VirtualRowShell = memo(function VirtualRowShell({
   running,
   editing,
   editingName,
-  packageSpeedBps
+  packageSpeedBps,
+  covered
 }: VirtualRowShellProps): ReactElement {
   const opacity = disclosureOpacity(source);
   const style = useMemo(() => rowStyle(top, height, opacity), [top, height, opacity]);
@@ -351,7 +256,7 @@ const VirtualRowShell = memo(function VirtualRowShell({
   }
   return (
     <div
-      className={`downloads-virtual-row${source.type === "item-group" ? " is-disclosure-group" : ""}${disclosureClassName(source)}`}
+      className={`downloads-virtual-row${source.type === "item-group" ? " is-disclosure-group" : ""}${covered ? " is-covered" : ""}${disclosureClassName(source)}`}
       data-download-row-id={id}
       data-download-virtual-index={index}
       style={style}
@@ -374,6 +279,7 @@ const VirtualRowShell = memo(function VirtualRowShell({
     || previous.editing !== next.editing
     || (next.editing && previous.editingName !== next.editingName)
     || previous.packageSpeedBps !== next.packageSpeedBps
+    || previous.covered !== next.covered
   ) return false;
   if (previous.selectedIds === next.selectedIds && previous.selectedVersion === next.selectedVersion) return true;
   if (next.source.type === "item") {
@@ -393,12 +299,8 @@ export function VirtualizedDownloadsBody({ actions, model, state }: { actions: D
   const bodyRef = useRef<HTMLDivElement>(null);
   const scrollportRef = useRef<HTMLElement | null>(null);
   const spacerRef = useRef<HTMLDivElement>(null);
-  const stickyAnchorRef = useRef<HTMLDivElement>(null);
-  const stickySlotRef = useRef<HTMLDivElement>(null);
   const stickySpansRef = useRef<readonly StickyPackageSpan[]>([]);
   const stickyEnabled = !state && model.displayMode === "packages";
-  const stickyEnabledRef = useRef(stickyEnabled);
-  stickyEnabledRef.current = stickyEnabled;
   const virtualBoundsRef = useRef<VirtualWindowBounds>({
     startIndex: 0,
     endIndex: -1,
@@ -406,24 +308,8 @@ export function VirtualizedDownloadsBody({ actions, model, state }: { actions: D
     startTop: 0,
     endBottom: 0
   });
-  const inReactCommitRef = useRef(false);
-  const renderedStickyRef = useRef<StickyPackageMeta>({ packageId: null, packageTop: 0, pushOffsetY: 0 });
-  const committedStickyPackageIdRef = useRef<string | null>(null);
-  const appliedStickyDomRef = useRef<AppliedStickyDomState>({ visible: false, packageId: null, pushOffsetY: Number.NaN });
 
-  const { viewport, stickyState } = useDownloadViewport(
-    bodyRef,
-    scrollportRef,
-    stickyAnchorRef,
-    stickySlotRef,
-    stickySpansRef,
-    stickyEnabledRef,
-    virtualBoundsRef,
-    inReactCommitRef,
-    renderedStickyRef,
-    committedStickyPackageIdRef,
-    appliedStickyDomRef
-  );
+  const viewport = useDownloadViewport(bodyRef, scrollportRef, virtualBoundsRef);
   const viewportOverscanRows = getDownloadViewportOverscanRows(viewport.viewportHeight) + EXTRA_SCROLL_OVERSCAN_ROWS;
   const desiredRows = useMemo(
     () => model.logicalRows ?? buildDownloadLogicalRows(model),
@@ -547,20 +433,13 @@ export function VirtualizedDownloadsBody({ actions, model, state }: { actions: D
   }, [itemsRemoved, model.packageRows, renderedRows, stickyEnabled, transitionRows]);
   stickySpansRef.current = stickySpans;
 
-  const stickyHeader: StickyPackageHeaderState | null = useMemo(() => {
-    if (!stickyEnabled) return null;
-    const scrollport = scrollportRef.current ?? bodyRef.current?.closest<HTMLElement>(".downloads-table") ?? null;
-    const liveScrollTop = scrollport ? scrollport.scrollTop : viewport.scrollTop;
-    return resolveStickyPackageHeader(stickySpans, liveScrollTop);
-  }, [stickyEnabled, stickySpans, stickyState.packageId, stickyState.revision, viewport.scrollTop]);
-
   const stickyActions = useMemo<DownloadsViewActions>(() => ({
     ...actions,
     onTogglePackageCollapse: (packageId: string) => {
-      const scrollport = scrollportRef.current ?? bodyRef.current?.closest<HTMLElement>(".downloads-table") ?? null;
-      const meta = renderedStickyRef.current;
-      if (scrollport && meta.packageId === packageId && scrollport.scrollTop > meta.packageTop) {
-        scrollport.scrollTop = meta.packageTop;
+      const scrollport = scrollportRef.current;
+      const span = stickySpansRef.current.find((entry) => entry.packageId === packageId);
+      if (scrollport && span && scrollport.scrollTop > span.packageTop) {
+        scrollport.scrollTop = span.packageTop;
       }
       actions.onTogglePackageCollapse(packageId);
     }
@@ -600,20 +479,12 @@ export function VirtualizedDownloadsBody({ actions, model, state }: { actions: D
     endBottom
   };
 
-  useRendererLayoutEffect(() => {
-    inReactCommitRef.current = true;
-    try {
-      committedStickyPackageIdRef.current = stickyHeader?.packageId ?? null;
-      renderedStickyRef.current = {
-        packageId: stickyHeader?.packageId ?? null,
-        packageTop: stickyHeader?.packageTop ?? 0,
-        pushOffsetY: stickyHeader?.pushOffsetY ?? 0
-      };
-      applyStickyDomState(stickyAnchorRef.current, stickySlotRef.current, stickyHeader, appliedStickyDomRef.current);
-    } finally {
-      inReactCommitRef.current = false;
-    }
-  }, [stickyEnabled, stickyHeader]);
+  const rowsMoving = disclosureTransitioning || orderTransitionPinnedIds.length > 0;
+  const stuckPackageId = rowsMoving
+    ? resolveStickyPackageHeader(stickySpans, scrollportRef.current?.scrollTop ?? viewport.scrollTop)?.packageId ?? null
+    : null;
+  const stickyGroups = getStickyPackageSpansInRange(stickySpans, startTop, endBottom, model.editingPackageId);
+  const coveringIds = new Set(stickyGroups.map((span) => span.packageId).filter((id) => !rowsMoving || id === stuckPackageId));
 
   useRendererLayoutEffect(() => {
     previousPackageOrderRef.current = packageOrder;
@@ -687,42 +558,17 @@ export function VirtualizedDownloadsBody({ actions, model, state }: { actions: D
   return (
     <div className={`downloads-table-body${orderAnimationsEnabled ? "" : " is-download-motion-disabled"}${disclosureTransitioning ? " is-disclosure-transitioning" : ""}`} data-visual-region="downloads-table-body" ref={bodyRef} role="rowgroup">
       {state}
-      {stickyEnabled ? (
-        <div
-          aria-hidden={!stickyHeader}
-          className={`downloads-sticky-package-anchor${stickyHeader ? " is-visible" : " is-hidden"}`}
-          data-sticky-package-id={stickyHeader ? stickyHeader.packageId : undefined}
-          ref={stickyAnchorRef}
-        >
-          <div className="downloads-sticky-package-clip">
-            <div className="downloads-sticky-package-slot" ref={stickySlotRef}>
-              {stickyHeader ? (
-                <PackageCard
-                  actions={stickyActions}
-                  columnOrder={model.columnOrder}
-                  editing={model.editingPackageId === stickyHeader.packageId}
-                  editingName={model.editingName}
-                  gridTemplate={model.gridTemplate}
-                  packageSpeedBps={model.packageSpeedBps[stickyHeader.packageId] ?? 0}
-                  row={stickyHeader.packageRow}
-                  selectedIds={model.selectedIds}
-                  selectedVersion={selectedVersion}
-                  sessionRunning={model.running}
-                />
-              ) : null}
-            </div>
-          </div>
-        </div>
-      ) : null}
       {!state ? (
         <div className="downloads-virtual-spacer" ref={spacerRef} style={spacerStyle}>
           {virtualWindow.rows.map((entry) => {
             const isPackage = entry.source.type === "package";
-            const editing = isPackage && model.editingPackageId === entry.source.packageId;
+            const covered = isPackage && coveringIds.has(entry.source.packageId);
+            const editing = isPackage && !covered && model.editingPackageId === entry.source.packageId;
             return (
               <VirtualRowShell
                 actions={actions}
                 columnOrder={model.columnOrder}
+                covered={covered}
                 displayMode={model.displayMode}
                 editing={editing}
                 editingName={editing ? model.editingName : ""}
@@ -738,6 +584,33 @@ export function VirtualizedDownloadsBody({ actions, model, state }: { actions: D
                 source={entry.source}
                 top={entry.top}
               />
+            );
+          })}
+          {stickyGroups.map((span) => {
+            const covering = coveringIds.has(span.packageId);
+            const editing = covering && model.editingPackageId === span.packageId;
+            return (
+              <div
+                className={`downloads-sticky-package-group${covering ? "" : " is-parked"}`}
+                data-sticky-package-id={span.packageId}
+                key={`sticky:${span.packageId}`}
+                style={{ top: span.packageTop, height: span.groupBottom - span.packageTop }}
+              >
+                <div className="downloads-sticky-package-slot">
+                  <PackageCard
+                    actions={stickyActions}
+                    columnOrder={model.columnOrder}
+                    editing={editing}
+                    editingName={editing ? model.editingName : ""}
+                    gridTemplate={model.gridTemplate}
+                    packageSpeedBps={model.packageSpeedBps[span.packageId] ?? 0}
+                    row={span.packageRow}
+                    selectedIds={model.selectedIds}
+                    selectedVersion={selectedVersion}
+                    sessionRunning={model.running}
+                  />
+                </div>
+              </div>
             );
           })}
         </div>

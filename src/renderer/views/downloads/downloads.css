@@ -401,45 +401,45 @@
   contain: style;
 }
 
-.downloads-sticky-package-anchor {
-  position: sticky;
-  top: 41px;
-  z-index: 3;
-  height: 0;
-  overflow: visible;
+.downloads-sticky-package-group {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 2;
   pointer-events: none;
-  contain: style;
 }
 
-.downloads-sticky-package-anchor.is-hidden {
+.downloads-sticky-package-group.is-parked,
+.downloads-virtual-row.is-covered {
   visibility: hidden;
-  pointer-events: none;
-}
-
-.downloads-sticky-package-clip {
-  height: calc(var(--downloads-package-row-height) + 10px);
-  overflow: hidden;
-  pointer-events: none;
 }
 
 .downloads-sticky-package-slot {
+  position: sticky;
+  top: 41px;
   pointer-events: auto;
-  transform: translate3d(0, 0, 0);
-  will-change: transform;
-  backface-visibility: hidden;
-  background: var(--ui-surface);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
+  background: var(--ui-canvas);
+  container-type: scroll-state;
 }
 
-.downloads-sticky-package-anchor.is-hidden .downloads-sticky-package-slot {
+.downloads-sticky-package-slot::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
   pointer-events: none;
+  transition: box-shadow 120ms linear;
+}
+
+@container scroll-state(stuck: top) {
+  .downloads-sticky-package-slot::after {
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
+  }
 }
 
 .downloads-sticky-package-slot > .downloads-package-card {
   height: var(--downloads-package-row-height);
   overflow: hidden;
-  border-bottom: 1px solid var(--ui-border);
-  background: var(--ui-surface);
 }
 
 .downloads-virtual-spacer {

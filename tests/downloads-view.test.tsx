@@ -2077,16 +2077,31 @@ describe("downloads App integration", () => {
     expect(source).not.toContain("{false && (");
   });
 
+  it("lets the browser pin every open package without waiting for a scroll handler", () => {
+    const html = renderToStaticMarkup(<DownloadsContent actions={createActions()} model={withRuntime(createLargeInput(3, 4))} />);
+    const css = readFileSync(new URL("../src/renderer/views/downloads/downloads.css", import.meta.url), "utf8");
+    const groups = [...html.matchAll(/class="downloads-sticky-package-group" data-sticky-package-id="([^"]+)" style="top:(\d+)(?:px)?;height:(\d+)px"/g)]
+      .map(([, id, top, height]) => ({ id, top: Number(top), height: Number(height) }));
+
+    expect(groups).toEqual([
+      { id: "p-0", top: 0, height: 192 },
+      { id: "p-1", top: 192, height: 192 },
+      { id: "p-2", top: 384, height: 192 }
+    ]);
+    expect(html.match(/downloads-virtual-row is-covered/g)).toHaveLength(3);
+    expect(css).toMatch(/\.downloads-sticky-package-slot\s*\{[^}]*position:\s*sticky;[^}]*top:\s*41px;/s);
+  });
+
   it("pins the inline rename row outside the initial viewport without rendering the whole queue", () => {
     const model = withRuntime(createLargeInput(340, 1), {
       editingPackageId: "p-339",
       editingName: "Pinned Rename"
     });
     const html = renderToStaticMarkup(<DownloadsContent actions={createActions()} model={model} />);
-    const renderedRows = html.match(/data-download-row-id=/g) ?? [];
+    const renderedRows = html.match(/data-download-virtual-index=/g) ?? [];
 
     expect(html).toContain('data-download-row-id="p-339"');
-    expect(html).toContain('class="downloads-rename-input"');
+    expect(html.match(/class="downloads-rename-input"/g)).toHaveLength(1);
     expect(renderedRows.length).toBeGreaterThan(0);
     expect(renderedRows.length).toBeLessThan(80);
   });
