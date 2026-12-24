@@ -1,3 +1,4 @@
+import type { ItemStatusInfo, PackageActivity, PackageExtractProgress } from "./status-model";
 export type DownloadStatus =
   | "queued"
   | "validating"
@@ -44,6 +45,12 @@ export interface BandwidthScheduleEntry {
   endHour: number;
   speedLimitKbps: number;
   enabled: boolean;
+}
+
+export interface EffectiveSpeedLimit {
+  kbps: number;
+  source: "manual" | "schedule" | "off";
+  ruleId?: string;
 }
 
 export interface StatisticsProviderBucket {
@@ -537,6 +544,8 @@ export interface DownloadItem {
   archiveRecoveryRedownloads?: number;
   lastError: string;
   fullStatus: string;
+  statusInfo?: ItemStatusInfo;
+  completedAt?: number;
   createdAt: number;
   updatedAt: number;
   onlineStatus?: "online" | "offline" | "checking";
@@ -641,6 +650,9 @@ export interface PackageEntry {
   enabled: boolean;
   priority?: PackagePriority;
   postProcessLabel?: string;
+  postProcess?: PackageActivity;
+  extractProgress?: PackageExtractProgress;
+  extractedArchives?: Record<string, number>;
   audioStripSummary?: AudioStripSummary;
   cleanedCompletedItemCount?: number;
   cleanedExtractedItemCount?: number;
@@ -754,6 +766,7 @@ export interface UiSnapshot {
   canPause: boolean;
   clipboardActive: boolean;
   reconnectSeconds: number;
+  effectiveSpeedLimit?: EffectiveSpeedLimit;
   packageSpeedBps: Record<string, number>;
   runRemainingBytes?: number;
   runRemainingUnknownItems?: number;
@@ -812,6 +825,11 @@ export interface StartConflictEntry {
 export interface StartConflictResolutionResult {
   skipped: boolean;
   overwritten: boolean;
+}
+
+export interface ExtractionRequestResult {
+  started: boolean;
+  reason?: string;
 }
 
 export interface UpdateCheckResult {

@@ -11,10 +11,15 @@ export interface ExternalDownloadWritesSnapshot {
   waiting: number;
 }
 
+export type DownloadsWritingState = "unknown" | "writing" | "idle";
+
 const EXTRACTION_ACTIVE_DOWNLOAD_WRITES_CAP = 2;
+const BUSY_DISK_REMUX_LIMIT = 1;
+const QUIET_DISK_REMUX_LIMIT = 2;
+const DOWNLOADS_WRITING_END_DELAY_MS = 3_000;
 
 let baseDownloadWrites = 3;
-const limits: ProcessingBudgetLimits = { downloadWrites: baseDownloadWrites, remux: 1 };
+const limits: ProcessingBudgetLimits = { downloadWrites: baseDownloadWrites, remux: BUSY_DISK_REMUX_LIMIT };
 const queues = {
   downloadWrites: new ExtractionLimiter("aborted", 32),
   remux: new ExtractionLimiter("aborted", 4)
@@ -25,12 +30,29 @@ const diskExtractionCountListeners = new Set<(activeExtractions: number) => void
 let explicitDiskExtractionCount = 0;
 let backgroundDiskWorkCount = 0;
 let lastNotifiedExtractionCount = 0;
+let remuxLimitSetOnPurpose = false;
+let downloadsWritingState: DownloadsWritingState = "unknown";
+let downloadsWritingEndTimer: NodeJS.Timeout | null = null;
+const downloadsWritingListeners = new Set<(active: boolean) => void>();
 
-function computeActiveDiskExtractionCount(): number {
+function activeExtractionCountWithoutRemux(): number {
   return explicitDiskExtractionCount
     + extractionLimiter.snapshot().active
-    + queues.remux.snapshot().active
     + backgroundDiskWorkCount;
+}
+
+function computeActiveDiskExtractionCount(): number {
+  return activeExtractionCountWithoutRemux() + queues.remux.snapshot().active;
+}
+
+function adaptRemuxLimit(): boolean {
+  if (remuxLimitSetOnPurpose) return false;
+  const next = downloadsWritingState === "idle" && activeExtractionCountWithoutRemux() === 0
+    ? QUIET_DISK_REMUX_LIMIT
+    : BUSY_DISK_REMUX_LIMIT;
+  if (next === limits.remux) return false;
+  limits.remux = next;
+  return true;
 }
 
 function notifyBudgetListeners(): void {
@@ -45,12 +67,12 @@ function syncDiskExtractionActivity(): void {
   const nextDownloadWrites = activeCount > 0
     ? Math.min(baseDownloadWrites, EXTRACTION_ACTIVE_DOWNLOAD_WRITES_CAP)
     : baseDownloadWrites;
-  const limitChanged = nextDownloadWrites !== limits.downloadWrites;
-  if (limitChanged) {
-    limits.downloadWrites = nextDownloadWrites;
-    queues.downloadWrites.updateLimit(limits.downloadWrites);
-    notifyBudgetListeners();
-  }
+  const downloadWritesChanged = nextDownloadWrites !== limits.downloadWrites;
+  limits.downloadWrites = nextDownloadWrites;
+  const remuxChanged = adaptRemuxLimit();
+  if (downloadWritesChanged) queues.downloadWrites.updateLimit(limits.downloadWrites);
+  if (remuxChanged) queues.remux.updateLimit(limits.remux);
+  if (downloadWritesChanged || remuxChanged) notifyBudgetListeners();
   if (activeCount !== lastNotifiedExtractionCount) {
     lastNotifiedExtractionCount = activeCount;
     for (const listener of [...diskExtractionCountListeners]) {
@@ -69,6 +91,55 @@ queues.remux.onChange(() => {
 
 export function getActiveDiskExtractionCount(): number {
   return computeActiveDiskExtractionCount();
+}
+
+function applyDownloadsWritingState(next: DownloadsWritingState): void {
+  if (next === downloadsWritingState) return;
+  downloadsWritingState = next;
+  syncDiskExtractionActivity();
+  for (const listener of [...downloadsWritingListeners]) {
+    try { listener(next === "writing"); } catch {}
+  }
+}
+
+function cancelDownloadsWritingEnd(): void {
+  if (!downloadsWritingEndTimer) return;
+  clearTimeout(downloadsWritingEndTimer);
+  downloadsWritingEndTimer = null;
+}
+
+export function setDownloadsWriting(active: boolean): void {
+  if (active) {
+    cancelDownloadsWritingEnd();
+    applyDownloadsWritingState("writing");
+    return;
+  }
+  if (downloadsWritingState === "idle" || downloadsWritingEndTimer) return;
+  downloadsWritingEndTimer = setTimeout(() => {
+    downloadsWritingEndTimer = null;
+    applyDownloadsWritingState("idle");
+  }, DOWNLOADS_WRITING_END_DELAY_MS);
+  downloadsWritingEndTimer.unref();
+}
+
+export function areDownloadsWriting(): boolean {
+  return downloadsWritingState === "writing";
+}
+
+export function getDownloadsWritingState(): DownloadsWritingState {
+  return downloadsWritingState;
+}
+
+export function isDiskBusyBesides(ownExtractions: number): boolean {
+  const writes = getProcessingBudget().downloadWrites;
+  return downloadsWritingState === "writing"
+    || writes.active + writes.waiting > 0
+    || computeActiveDiskExtractionCount() > ownExtractions;
+}
+
+export function onDownloadsWritingChange(listener: (active: boolean) => void): () => void {
+  downloadsWritingListeners.add(listener);
+  return () => downloadsWritingListeners.delete(listener);
 }
 
 export function setExplicitDiskExtractionCount(count: number): number {
@@ -111,7 +182,8 @@ export function getProcessingBudget() {
     downloadWrites: {
       active: localDownloadWrites.active + (externalDownloadWrites?.active || 0),
       waiting: localDownloadWrites.waiting + (externalDownloadWrites?.waiting || 0),
-      limit: limits.downloadWrites
+      limit: limits.downloadWrites,
+      baseLimit: baseDownloadWrites
     },
     remux: { ...queues.remux.snapshot(), limit: limits.remux }
   };
@@ -131,6 +203,7 @@ export function setProcessingBudget(patch: Partial<ProcessingBudgetLimits>) {
       : baseDownloadWrites;
   }
   if (patch.remux !== undefined) {
+    remuxLimitSetOnPurpose = true;
     limits.remux = patch.remux;
   }
   queues.downloadWrites.updateLimit(limits.downloadWrites);

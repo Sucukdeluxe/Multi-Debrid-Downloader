@@ -199,7 +199,7 @@ export async function sendNotification(
 ): Promise<boolean> {
   if (!isNotifyUrlValid(url)) {
     if (String(url || "").trim()) {
-      logger.warn(`Benachrichtigung nicht gesendet: ungueltige Webhook-URL (muss mit http(s):// beginnen): ${payload.title}`);
+      logger.warn(`Benachrichtigung nicht gesendet: ungültige Webhook-URL (muss mit http(s):// beginnen): ${payload.title}`);
     }
     return false;
   }

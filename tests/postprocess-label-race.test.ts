@@ -113,7 +113,7 @@ function addTestPackage(
 }
 
 describe("postProcessLabel hybrid/deferred visibility and delta dirty sync", () => {
-  it("marks package dirty immediately on setPackagePostProcessLabel so delta snapshot emits label changes", () => {
+  it("marks package dirty immediately on a new post-processing step so delta snapshot emits label changes", () => {
     const { internals, session, downloadsRoot, extractRoot } = createTestContext();
     const pkg = addTestPackage(session, downloadsRoot, extractRoot, "Delta.Label.S01", [
       { id: "i1", fileName: "Delta.Label.S01E01.rar", status: "completed" }
@@ -123,11 +123,12 @@ describe("postProcessLabel hybrid/deferred visibility and delta dirty sync", () 
     internals.getSnapshotForEmit(true);
     internals.lastDeltaSweepAt = Date.now();
 
-    internals.setPackagePostProcessLabel(pkg.id, pkg, "Tonspur-Bereinigung 2/6");
+    internals.showPostProcessActivity(pkg.id, pkg, { phase: "audio", current: 2, currentTotal: 6 });
 
     const delta = internals.getSnapshotForEmit(false);
     expect(delta.payloadKind).toBe("delta");
-    expect(delta.session.packages[pkg.id]?.postProcessLabel).toBe("Tonspur-Bereinigung 2/6");
+    expect(delta.session.packages[pkg.id]?.postProcess).toEqual({ phase: "audio", current: 2, currentTotal: 6 });
+    expect(delta.session.packages[pkg.id]?.postProcessLabel).toBe("Tonspur (2/6)");
   });
 
   it("carries active hybrid audio-strip queue and progress labels into deferred post-extraction without falling back to Nachbearbeitung", async () => {
@@ -144,7 +145,7 @@ describe("postProcessLabel hybrid/deferred visibility and delta dirty sync", () 
     });
     internals.packageHybridPostProcessTasks.set(pkg.id, new Set([hybridGate]));
 
-    internals.setHybridPostProcessPhaseLabel(pkg.id, pkg, hybridController, "Tonspur-Bereinigung (Warteschlange)");
+    internals.setHybridPostProcessActivity(pkg.id, pkg, hybridController, { phase: "audio_queued" });
     expect(pkg.postProcessLabel).toBeUndefined();
 
     session.items.h2.status = "completed";
@@ -153,12 +154,12 @@ describe("postProcessLabel hybrid/deferred visibility and delta dirty sync", () 
     pkg.status = "completed";
 
     const deferredTask = internals.runDeferredPostExtraction(pkg.id, pkg, 2, 0, true, 2);
-    expect(pkg.postProcessLabel).toBe("Tonspur-Bereinigung (Warteschlange)");
+    expect(pkg.postProcess).toEqual({ phase: "audio_queued" });
 
-    internals.setHybridPostProcessPhaseLabel(pkg.id, pkg, hybridController, "Tonspur-Bereinigung 1/2");
-    expect(pkg.postProcessLabel).toBe("Tonspur-Bereinigung 1/2");
+    internals.setHybridPostProcessActivity(pkg.id, pkg, hybridController, { phase: "audio", current: 1, currentTotal: 2 });
+    expect(pkg.postProcess).toEqual({ phase: "audio", current: 1, currentTotal: 2 });
 
-    internals.setHybridPostProcessPhaseLabel(pkg.id, pkg, hybridController, undefined);
+    internals.setHybridPostProcessActivity(pkg.id, pkg, hybridController, undefined);
     internals.packageHybridPostProcessTasks.delete(pkg.id);
     releaseHybrid();
 
@@ -204,9 +205,9 @@ describe("postProcessLabel hybrid/deferred visibility and delta dirty sync", () 
     pkg.postProcessLabel = "Entpacken 45% (1/1)";
 
     const hybridController = new AbortController();
-    internals.setHybridPostProcessPhaseLabel(pkg.id, pkg, hybridController, "Tonspur-Bereinigung 1/1");
+    internals.setHybridPostProcessActivity(pkg.id, pkg, hybridController, { phase: "audio", current: 1, currentTotal: 1 });
     expect(pkg.postProcessLabel).toBe("Entpacken 45% (1/1)");
-    expect(internals.getActiveHybridPostProcessLabel(pkg.id)).toBe("Tonspur-Bereinigung 1/1");
+    expect(internals.getActiveHybridPostProcessActivity(pkg.id)).toEqual({ phase: "audio", current: 1, currentTotal: 1 });
   });
 
   it("clears pkg.postProcessLabel when the last hybrid task ends without pending deferred work so hideExtractedItems and sidebar counts stay accurate", () => {
@@ -217,10 +218,10 @@ describe("postProcessLabel hybrid/deferred visibility and delta dirty sync", () 
     pkg.status = "completed";
 
     const hybridController = new AbortController();
-    internals.setHybridPostProcessPhaseLabel(pkg.id, pkg, hybridController, "Videos verschieben");
+    internals.setHybridPostProcessActivity(pkg.id, pkg, hybridController, { phase: "move" });
     expect(pkg.postProcessLabel).toBe("Videos verschieben");
 
-    internals.setHybridPostProcessPhaseLabel(pkg.id, pkg, hybridController, undefined);
+    internals.setHybridPostProcessActivity(pkg.id, pkg, hybridController, undefined);
     expect(pkg.postProcessLabel).toBeUndefined();
 
     const vm = buildDownloadsViewModel({

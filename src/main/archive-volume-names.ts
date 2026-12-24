@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { volumeCopyNumber, volumeCopyRank, withoutVolumeCopyNumber } from "../shared/archive-copy-number";
 
 export interface RarVolumeAlias {
   sourceName: string;
@@ -43,17 +44,31 @@ export function isMultipartSeparatorDriftOnly(currentName: string, incomingName:
   return currentCanon.length > 0 && currentCanon === incomingCanon;
 }
 
+function pickNumberedCopies(names: readonly string[], entryCopyNumber: string): string[] {
+  const picked = new Map<string, string>();
+  for (const name of names) {
+    const key = withoutVolumeCopyNumber(name).toLowerCase();
+    const current = picked.get(key);
+    if (current === undefined || volumeCopyRank(volumeCopyNumber(name), entryCopyNumber) < volumeCopyRank(volumeCopyNumber(current), entryCopyNumber)) {
+      picked.set(key, name);
+    }
+  }
+  return [...picked.values()];
+}
+
 export function planRarVolumeAliases(firstName: string, names: string[]): RarVolumeAlias[] {
-  const first = firstName.match(/^(.*)\.part(0*1)\.rar$/i);
+  const first = withoutVolumeCopyNumber(firstName).match(/^(.*)\.part(0*1)\.rar$/i);
   if (!first || path.basename(firstName) !== firstName) return [];
   const tail = (stem: string): string | undefined => stem.match(/(?:^|[._ -])(s\d{1,3}e\d{1,3}[._ -].*)$/i)?.[1].toLowerCase();
   const firstStem = first[1].toLowerCase();
   const firstCanon = canonicalizeArchiveStem(first[1]);
   const firstTail = tail(first[1]);
   if (!firstCanon && !firstTail) return [];
-  const candidates = names.flatMap(name => {
+  const entryCopyNumber = volumeCopyNumber(firstName);
+  const copySuffix = entryCopyNumber ? ` (${entryCopyNumber})` : "";
+  const candidates = pickNumberedCopies(names, entryCopyNumber).flatMap(name => {
     if (path.basename(name) !== name) return [];
-    const match = name.match(/^(.*)\.part(\d+)\.rar$/i);
+    const match = withoutVolumeCopyNumber(name).match(/^(.*)\.part(\d+)\.rar$/i);
     if (!match) return [];
     const stem = match[1].toLowerCase();
     const canon = canonicalizeArchiveStem(match[1]);
@@ -74,13 +89,13 @@ export function planRarVolumeAliases(firstName: string, names: string[]): RarVol
   if (candidates.some((candidate, index) => candidate.index !== index + 1)) return [];
   const aliases = candidates.map(candidate => ({
     sourceName: candidate.sourceName,
-    aliasName: `${first[1]}.part${String(candidate.index).padStart(first[2].length, "0")}.rar`
+    aliasName: `${first[1]}.part${String(candidate.index).padStart(first[2].length, "0")}${copySuffix}.rar`
   }));
   return aliases.some(alias => alias.sourceName.toLowerCase() !== alias.aliasName.toLowerCase()) ? aliases : [];
 }
 
 export async function withRarVolumeAliases<T>(archivePath: string, operation: (archivePath: string) => Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!/\.part0*1\.rar$/i.test(archivePath)) return operation(archivePath);
+  if (!/\.part0*1\.rar$/i.test(withoutVolumeCopyNumber(archivePath))) return operation(archivePath);
   const directory = path.dirname(archivePath);
   const entries = await fs.readdir(directory, { withFileTypes: true });
   const aliases = planRarVolumeAliases(path.basename(archivePath), entries.filter(entry => entry.isFile()).map(entry => entry.name));

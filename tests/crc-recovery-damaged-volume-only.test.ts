@@ -201,11 +201,11 @@ describe("CRC recovery of multi-volume archives", () => {
     const result = await runRecovery(new Map([[2, damagePayload(createVolume(2))]]), hybridExtract);
     expect(result.keptFiles).toEqual([names[0], names[1], names[3]]);
     expect(result.afterFailure.map((entry) => entry.status)).toEqual(["completed", "completed", "queued", "completed"]);
-    for (const index of [0, 1, 3]) expect(result.afterFailure[index].label).toMatch(/^Fertig \(/);
+    for (const index of [0, 1, 3]) expect(result.afterFailure[index].label).toBe("Warte auf Parts (3/4)");
     expect(result.requests).toEqual(hybridExtract ? ["notes.txt", names[2]] : [names[2]]);
     expect(result.session.packages[result.packageId].status).toBe("completed");
     expect(fs.readFileSync(path.join(result.extractDir, "show.mkv"), "utf8")).toBe("verified-payload");
-    for (const name of names) expect(result.session.items[name].fullStatus).toMatch(/^Entpackt - Done/);
+    for (const name of names) expect(result.session.items[name].statusInfo).toEqual({ phase: "extracted", durationMs: expect.any(Number) });
   }, 30_000);
 
   it.runIf(process.platform === "win32")("also downloads volumes again whose checksum cannot be verified", async () => {

@@ -1,11 +1,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { SAMPLE_VIDEO_EXTENSIONS } from "./constants";
+import { SAMPLE_DIR_NAMES, SAMPLE_TOKEN_RE, SAMPLE_VIDEO_EXTENSIONS } from "./constants";
 import { toWindowsLongPathIfNeeded } from "./fs-retry";
 import { planMatroskaStream, restoreTrailingMatroskaTags } from "./matroska-metadata";
 import { execFileHosted, spawnHostedPipeline, type HostedChildProcess, type HostedPipelineCommand, type HostedPipelineOptions, type HostedPipelineTransfer } from "./process-host";
-import { beginBackgroundDiskWork } from "./processing-budget";
 import {
   buildFfmpegRemuxArgs,
   hasDualLangMarker,
@@ -21,8 +20,11 @@ import {
 
 const PROBE_HEAD_BYTES = 8 * 1024 * 1024;
 const STREAM_PIPELINE_HIGH_WATER_MARK = 1024 * 1024;
-const PROBE_TIMEOUT_MS = 60_000;
-const LIST_TIMEOUT_MS = 60_000;
+const STEP_BASE_TIMEOUT_MS = 60_000;
+const STEP_TIMEOUT_PER_GIB_MS = 15_000;
+const STEP_MAX_TIMEOUT_MS = 600_000;
+const VERIFY_ATTEMPTS = 2;
+const GIBIBYTE = 1024 ** 3;
 const LIST_MAX_BYTES = 16 * 1024 * 1024;
 const CLOSE_GRACE_MS = 10_000;
 const OUTPUT_TEXT_LIMIT = 16 * 1024;
@@ -55,6 +57,7 @@ export interface StreamedExtractionRequest {
   command: string;
   switches: string[];
   archivePath: string;
+  archiveBytes: number;
   outputDir: string;
   relativeRoot: string;
   passwords: string[];
@@ -63,9 +66,10 @@ export interface StreamedExtractionRequest {
   signal?: AbortSignal;
   cpuPriority?: string;
   isUnencrypted: () => Promise<boolean>;
-  prioritize: (child: HostedChildProcess) => void;
+  existingOutputSize?: (relativePath: string) => Promise<number | null>;
   terminate: (child: HostedChildProcess) => void;
   onExtractorOutput: (text: string) => void;
+  onPhase?: (phase: "audio_tracks" | "extracting" | "verify_output") => void;
   onLog: (level: "INFO" | "WARN", message: string) => void;
   beginAttempt: (password: string) => (outcome: StreamedExtractionOutcome) => void;
 }
@@ -116,11 +120,47 @@ function passwordSwitch(password: string): string {
   return password ? `-p${password}` : "-p-";
 }
 
-async function listArchive(request: StreamedExtractionRequest, password: string): Promise<RarListingEntry[] | null> {
+export function streamedCleanupStepTimeoutMs(archiveBytes: number): number {
+  const gibibytes = Math.max(0, Number(archiveBytes) || 0) / GIBIBYTE;
+  return Math.min(STEP_MAX_TIMEOUT_MS, STEP_BASE_TIMEOUT_MS + Math.ceil(gibibytes * STEP_TIMEOUT_PER_GIB_MS));
+}
+
+function isSampleVideo(name: string): boolean {
+  const { base, name: stem, dir } = path.win32.parse(name);
+  return SAMPLE_TOKEN_RE.test(base)
+    || /[._\-]s$/i.test(stem)
+    || SAMPLE_DIR_NAMES.has(path.win32.basename(dir).toLowerCase());
+}
+
+type StepTimings = { listMs: number; probeMs: number; streamMs: number; verifyMs: number };
+
+async function measureStep<T>(timings: StepTimings, step: keyof StepTimings, action: () => Promise<T>): Promise<T> {
+  const startedAt = performance.now();
+  try {
+    return await action();
+  } finally {
+    timings[step] += Math.round(performance.now() - startedAt);
+  }
+}
+
+function describeTimings(timings: StepTimings): string {
+  return Object.entries(timings).map(([step, duration]) => `${step}=${duration}`).join(", ");
+}
+
+export function describeSkippedAudioCleanup(archivePath: string, reason: string): string {
+  return `Tonspur-Bereinigung beim Entpacken nicht genutzt: archive=${path.basename(archivePath)}, Grund=${reason}`;
+}
+
+type ArchiveListing = { entries: RarListingEntry[] | null; timedOut: boolean };
+
+async function listArchive(request: StreamedExtractionRequest, password: string): Promise<ArchiveListing> {
   const args = ["lt", "-v", "-scFr", "-cfg-", passwordSwitch(password), "-y", "-@", "--", request.archivePath];
+  const timeout = streamedCleanupStepTimeoutMs(request.archiveBytes);
   return await new Promise((resolve) => {
-    execFileHosted(request.command, args, { windowsHide: true, timeout: LIST_TIMEOUT_MS, maxBuffer: LIST_MAX_BYTES, encoding: "utf8" }, (error, stdout) => {
-      resolve(error ? null : parseRarListing(stdout));
+    execFileHosted(request.command, args, {
+      windowsHide: true, timeout, maxBuffer: LIST_MAX_BYTES, encoding: "utf8", signal: request.signal, cpuPriority: request.cpuPriority
+    }, (error, stdout) => {
+      resolve({ entries: error ? null : parseRarListing(stdout), timedOut: error?.killed === true });
     });
   });
 }
@@ -170,7 +210,6 @@ async function runPipeline(
     graceTimer ??= setTimeout(releaseGrace, CLOSE_GRACE_MS);
   };
   const closed = (child: HostedChildProcess, onClosed: (code: number | null) => void): Promise<number | null> => new Promise((resolve) => {
-    child.once("spawn", () => request.prioritize(child));
     child.once("close", (code: number | null) => {
       onClosed(code);
       resolve(code);
@@ -216,10 +255,13 @@ function lastMessage(text: string): string {
 }
 
 async function verifyOutput(ffprobe: string, filePath: string, expectedSeconds: number, request: StreamedExtractionRequest): Promise<string> {
-  const probe = await runVideoProcess(ffprobe, [
+  const probeOutput = () => runVideoProcess(ffprobe, [
     "-v", "error", "-show_entries", "stream=codec_type:format=duration", "-of", "json", filePath
-  ], { signal: request.signal, timeoutMs: PROBE_TIMEOUT_MS, cpuPriority: request.cpuPriority });
+  ], { signal: request.signal, timeoutMs: streamedCleanupStepTimeoutMs(request.archiveBytes), cpuPriority: request.cpuPriority });
+  let probe = await probeOutput();
+  for (let attempt = 1; probe.timedOut && attempt < VERIFY_ATTEMPTS; attempt += 1) probe = await probeOutput();
   if (probe.aborted) throw new Error("aborted:extract");
+  if (probe.timedOut) return "Prüfung der Ausgabe nicht rechtzeitig fertig";
   if (!probe.ok) return `Ausgabe nicht lesbar: ${lastMessage(probe.stderr)}`;
   const types = ((JSON.parse(probe.stdout) as { streams?: Array<{ codec_type?: string }> }).streams || []).map(stream => stream.codec_type);
   if (types.join(",") !== "video,audio") return `unerwartete Spuren in der Ausgabe: ${types.join(",")}`;
@@ -245,35 +287,51 @@ type StreamSelection = {
 function printArguments(request: StreamedExtractionRequest, password: string, name: string): HostedPipelineCommand {
   return {
     command: request.command,
+    cpuPriority: request.cpuPriority,
     args: ["p", "-ierr", "-scFr", "-cfg-", passwordSwitch(password), "-y", ...request.switches, "-@", "--", request.archivePath, name]
   };
 }
 
-async function selectStream(request: StreamedExtractionRequest, ffprobe: string): Promise<StreamSelection | null> {
-  const archiveName = path.basename(request.archivePath);
+async function selectStream(request: StreamedExtractionRequest, ffprobe: string, timings: StepTimings): Promise<StreamSelection | null> {
   const keepPreviousWay = (reason: string): null => {
-    request.onLog("INFO", `Tonspur-Bereinigung beim Entpacken nicht genutzt: archive=${archiveName}, Grund=${reason}`);
+    request.onLog("INFO", `${describeSkippedAudioCleanup(request.archivePath, reason)}, ${describeTimings(timings)}`);
+    return null;
+  };
+  const nothingToClean = (reason: string): null => {
+    request.onLog("INFO", `Tonspur-Bereinigung beim Entpacken nicht nötig: archive=${path.basename(request.archivePath)}, Grund=${reason}, ${describeTimings(timings)}`);
     return null;
   };
   let entries: RarListingEntry[] | null = null;
   for (const password of request.passwords) {
-    entries ??= await listArchive(request, password);
-    if (request.signal?.aborted) throw new Error("aborted:extract");
+    if (!entries) {
+      const listing = await measureStep(timings, "listMs", () => listArchive(request, password));
+      if (request.signal?.aborted) throw new Error("aborted:extract");
+      if (listing.timedOut) return keepPreviousWay("Archivliste nicht rechtzeitig lesbar");
+      entries = listing.entries;
+    }
     if (!entries) {
       if (await request.isUnencrypted()) return keepPreviousWay("Archivliste nicht lesbar");
       continue;
     }
-    const videos = entries.filter(entry => SAMPLE_VIDEO_EXTENSIONS.has(path.extname(entry.name).toLowerCase()));
+    const videos = entries.filter(entry => SAMPLE_VIDEO_EXTENSIONS.has(path.extname(entry.name).toLowerCase()) && !isSampleVideo(entry.name));
+    if (videos.length === 0) return nothingToClean("kein Video im Archiv");
+    const relativePaths = videos.map(entry => path.join(request.relativeRoot, entry.name));
+    const finalNames = videos.map((entry, index) => request.cleanup.resolveFinalName(relativePaths[index], entry.size));
+    if (!finalNames.some(name => name && isRemuxableVideoFile(name) && hasDualLangMarker(name))) return nothingToClean("Zielname ohne .DL.-Kennung");
+    if (videos.length > 1) return keepPreviousWay(`${videos.length} Videos im Archiv`);
     const video = videos[0];
-    if (videos.length !== 1 || path.extname(video.name).toLowerCase() !== ".mkv" || video.size <= 0) return null;
-    const finalName = request.cleanup.resolveFinalName(path.join(request.relativeRoot, video.name), video.size);
-    if (!finalName || !isRemuxableVideoFile(finalName) || !hasDualLangMarker(finalName)) return null;
+    const finalName = String(finalNames[0]);
+    const container = path.extname(video.name).toLowerCase();
+    if (container !== ".mkv") return keepPreviousWay(`Container ${container} nicht unterstützt`);
+    if (video.size <= 0) return keepPreviousWay("Videogröße im Archiv unbekannt");
     if (!isSafeArchiveName(video.name)) return keepPreviousWay("Dateiname im Archiv nicht unterstützt");
+    if (await request.existingOutputSize?.(relativePaths[0]) === video.size) return keepPreviousWay("unbereinigte Ausgabe bereits vorhanden");
 
-    const probe = await runPipeline(request, printArguments(request, password, video.name), {
+    const probe = await measureStep(timings, "probeMs", () => runPipeline(request, printArguments(request, password, video.name), {
       command: ffprobe,
+      cpuPriority: request.cpuPriority,
       args: ["-v", "error", "-select_streams", "a", "-show_entries", "stream=index:stream_tags=language,title:format=duration", "-of", "json", "-i", "pipe:0"]
-    }, { headBytes: PROBE_HEAD_BYTES, stopSourceWithTarget: true, highWaterMark: STREAM_PIPELINE_HIGH_WATER_MARK }, PROBE_TIMEOUT_MS);
+    }, { headBytes: PROBE_HEAD_BYTES, stopSourceWithTarget: true, highWaterMark: STREAM_PIPELINE_HIGH_WATER_MARK }, streamedCleanupStepTimeoutMs(request.archiveBytes)));
     if (probe.timedOut) return keepPreviousWay("Tonspuren nicht rechtzeitig lesbar");
     const streams = probe.targetCode === 0 ? parseFfprobeAudioStreams(probe.targetOutput) : [];
     if (streams.length === 0) {
@@ -281,7 +339,7 @@ async function selectStream(request: StreamedExtractionRequest, ffprobe: string)
       continue;
     }
     const decision = pickAudioTrack(streams, request.cleanup.mode, looksLikeGermanRelease(finalName));
-    if (decision.action !== "remux") return keepPreviousWay(decision.reason);
+    if (decision.action !== "remux") return nothingToClean(decision.reason);
     const plan = planMatroskaStream(probe.transfer.head, video.size);
     if (!plan.ok) return keepPreviousWay(plan.reason);
     return {
@@ -299,33 +357,38 @@ async function selectStream(request: StreamedExtractionRequest, ffprobe: string)
 
 export async function extractVideoWithSingleAudioTrack(request: StreamedExtractionRequest): Promise<StreamedExtractionResult | null> {
   const tooling = await resolveVideoTooling();
-  if (!tooling) return null;
-  const selection = await selectStream(request, tooling.ffprobe);
+  if (!tooling) {
+    request.onLog("INFO", describeSkippedAudioCleanup(request.archivePath, "ffmpeg nicht gefunden"));
+    return null;
+  }
+  const timings: StepTimings = { listMs: 0, probeMs: 0, streamMs: 0, verifyMs: 0 };
+  request.onPhase?.("audio_tracks");
+  const selection = await selectStream(request, tooling.ffprobe, timings);
   if (!selection) return null;
   const { video, password } = selection;
   const archiveName = path.basename(request.archivePath);
-  const startedAt = Date.now();
   const finishAttempt = request.beginAttempt(password);
-  const releaseDiskWork = beginBackgroundDiskWork();
+  request.onPhase?.("extracting");
   let outcome: StreamedExtractionOutcome = "error";
   const failed = (reason: string): null => {
-    request.onLog("WARN", `Tonspur-Bereinigung beim Entpacken fehlgeschlagen, Archiv wird normal entpackt: archive=${archiveName}, Grund=${reason}`);
+    request.onLog("WARN", `Tonspur-Bereinigung beim Entpacken fehlgeschlagen, Archiv wird normal entpackt: archive=${archiveName}, Grund=${reason}, ${describeTimings(timings)}`);
     return null;
   };
   try {
     if (selection.entries.length > 1) {
-      const others = await runVideoProcess(request.command, [
+      const others = await measureStep(timings, "streamMs", () => runVideoProcess(request.command, [
         "x", "-o+", "-scFr", "-cfg-", passwordSwitch(password), "-y", ...request.switches, "-@", `-x${video.name}`, "--", request.archivePath, `${request.outputDir}${path.sep}`
-      ], { signal: request.signal, timeoutMs: request.timeoutMs, cpuPriority: request.cpuPriority });
+      ], { signal: request.signal, timeoutMs: request.timeoutMs, cpuPriority: request.cpuPriority }));
       if (others.aborted) throw new Error("aborted:extract");
       if (!others.ok) return failed(`übrige Dateien: Code ${String(others.exitCode)} ${lastMessage(others.stderr)}`);
     }
 
     const temporaryPath = path.join(request.outputDir, `~rd${process.pid.toString(36)}${crypto.randomBytes(3).toString("hex")}.mkv`);
-    const run = await runPipeline(request, printArguments(request, password, video.name), {
+    const run = await measureStep(timings, "streamMs", () => runPipeline(request, printArguments(request, password, video.name), {
       command: tooling.ffmpeg,
+      cpuPriority: request.cpuPriority,
       args: ["-v", "error", ...buildFfmpegRemuxArgs({ input: "pipe:0", output: temporaryPath, audioRelIndex: selection.audioRelIndex, reproducible: true })]
-    }, { tailBytes: selection.tailBytes, highWaterMark: STREAM_PIPELINE_HIGH_WATER_MARK }, request.timeoutMs, request.onExtractorOutput);
+    }, { tailBytes: selection.tailBytes, highWaterMark: STREAM_PIPELINE_HIGH_WATER_MARK }, request.timeoutMs, request.onExtractorOutput));
     if (run.timedOut) {
       outcome = "timeout";
       return failed("Zeitüberschreitung");
@@ -338,10 +401,11 @@ export async function extractVideoWithSingleAudioTrack(request: StreamedExtracti
     if (run.transfer.bytes !== video.size || run.transfer.delivered !== video.size) {
       return failed(`${run.transfer.delivered} von ${video.size} Bytes verarbeitet`);
     }
+    request.onPhase?.("verify_output");
     if (selection.tailBytes > 0) {
       await restoreTrailingMatroskaTags(temporaryPath, selection.head, run.transfer.tail, selection.audioRelIndex);
     }
-    const problem = await verifyOutput(tooling.ffprobe, temporaryPath, selection.seconds, request);
+    const problem = await measureStep(timings, "verifyMs", () => verifyOutput(tooling.ffprobe, temporaryPath, selection.seconds, request));
     if (problem) return failed(problem);
 
     const outputPath = path.join(request.outputDir, video.name);
@@ -352,7 +416,7 @@ export async function extractVideoWithSingleAudioTrack(request: StreamedExtracti
     }
     const stat = await fs.stat(toWindowsLongPathIfNeeded(outputPath), { bigint: true });
     outcome = "success";
-    request.onLog("INFO", `Tonspur beim Entpacken bereinigt: archive=${archiveName}, Datei=${path.basename(video.name)}, Spur=${selection.audioRelIndex}, Spuren=${selection.audioLanguages.join(",")}, Archivinhalt=${video.size}, geschrieben=${stat.size}, ms=${Date.now() - startedAt}`);
+    request.onLog("INFO", `Tonspur beim Entpacken bereinigt: archive=${archiveName}, Datei=${path.basename(video.name)}, Spur=${selection.audioRelIndex}, Spuren=${selection.audioLanguages.join(",")}, Archivinhalt=${video.size}, geschrieben=${stat.size}, ${describeTimings(timings)}`);
     return {
       password,
       outputPath,
@@ -373,7 +437,6 @@ export async function extractVideoWithSingleAudioTrack(request: StreamedExtracti
     }
     return failed(String((error as Error)?.message || error));
   } finally {
-    releaseDiskWork();
     finishAttempt(outcome);
   }
 }

@@ -1,5 +1,6 @@
 import type { DebridProvider, HistoryEntry } from "../../../shared/types";
 import { formatSpeed } from "../../../shared/speed-format";
+import { EMPTY_VALUE } from "../../empty-value";
 
 export type HistoryFilter = "all" | "today" | "week" | "older" | "completed" | "partial" | "failed" | "cancelled" | "deleted";
 export type HistoryViewStatus = HistoryEntry["status"] | "failed";
@@ -223,7 +224,7 @@ export function formatHistoryDuration(durationSeconds: number): string {
 
 function formatTimestamp(timestamp: number | undefined, language: HistoryLanguage): string {
   const safe = Math.max(0, Number.isFinite(timestamp) ? Number(timestamp) : 0);
-  return safe > 0 ? dateFormatters[language].format(new Date(safe)) : "—";
+  return safe > 0 ? dateFormatters[language].format(new Date(safe)) : EMPTY_VALUE;
 }
 
 function failurePhaseLabel(entry: HistoryViewEntry, language: HistoryLanguage): string {
@@ -232,7 +233,7 @@ function failurePhaseLabel(entry: HistoryViewEntry, language: HistoryLanguage): 
   if (entry.failurePhase === "remux") return "Remux";
   if (entry.failurePhase === "cleanup") return language === "de" ? "Aufräumen" : "Cleanup";
   if (entry.failurePhase === "postprocess") return language === "de" ? "Nachbearbeitung" : "Post-processing";
-  return "—";
+  return EMPTY_VALUE;
 }
 
 function failureCountsLabel(entry: HistoryViewEntry, language: HistoryLanguage): string {
@@ -245,7 +246,7 @@ function failureCountsLabel(entry: HistoryViewEntry, language: HistoryLanguage):
     entry.postProcessFailures
   ];
   return values.every((value) => value === undefined)
-    ? "—"
+    ? EMPTY_VALUE
     : values.map((value) => formatHistoryInteger(Math.max(0, Number(value) || 0), language)).join(" / ");
 }
 
@@ -259,8 +260,8 @@ function createHistoryPage(source: HistoryPageSource, requestedPage: number): Hi
   const rangeLabel = totalItems === 0
     ? source.language === "de" ? "0 von 0" : "0 of 0"
     : source.language === "de"
-      ? `${formatHistoryInteger(startIndex + 1, source.language)}–${formatHistoryInteger(endIndex, source.language)} von ${formatHistoryInteger(totalItems, source.language)}`
-      : `${formatHistoryInteger(startIndex + 1, source.language)}–${formatHistoryInteger(endIndex, source.language)} of ${formatHistoryInteger(totalItems, source.language)}`;
+      ? `${formatHistoryInteger(startIndex + 1, source.language)}-${formatHistoryInteger(endIndex, source.language)} von ${formatHistoryInteger(totalItems, source.language)}`
+      : `${formatHistoryInteger(startIndex + 1, source.language)}-${formatHistoryInteger(endIndex, source.language)} of ${formatHistoryInteger(totalItems, source.language)}`;
 
   return {
     rows: source.entries.slice(startIndex, endIndex).map((entry) => toHistoryRow(entry, source.language)),
@@ -351,7 +352,7 @@ const historyRowCache = new WeakMap<HistoryViewEntry, { de?: HistoryRow; en?: Hi
 const historySearchTextCache = new WeakMap<HistoryViewEntry, { de?: string; en?: string }>();
 
 export function deriveHistoryHoster(urls: string[] | undefined): string {
-  if (!urls || urls.length === 0) return "\u2014";
+  if (!urls || urls.length === 0) return EMPTY_VALUE;
   const cached = historyHosterCache.get(urls);
   if (cached !== undefined) return cached;
   const hostnames: string[] = [];
@@ -379,7 +380,7 @@ export function deriveHistoryHoster(urls: string[] | undefined): string {
     seen.add(hostname);
     hostnames.push(hostname);
   }
-  const result = hostnames.length > 0 ? hostnames.join(", ") : "\u2014";
+  const result = hostnames.length > 0 ? hostnames.join(", ") : EMPTY_VALUE;
   historyHosterCache.set(urls, result);
   return result;
 }
@@ -401,7 +402,7 @@ function toHistoryRow(entry: HistoryViewEntry, language: HistoryLanguage): Histo
     if (cached) return cached;
   }
   const hoster = deriveHistoryHoster(entry.urls);
-  const providerLabel = entry.provider ? providerLabels[entry.provider] : "\u2014";
+  const providerLabel = entry.provider ? providerLabels[entry.provider] : EMPTY_VALUE;
   const startAt = deriveHistoryStartAt(entry);
   const downloadDurationSeconds = Math.max(0, entry.downloadDurationSeconds ?? entry.durationSeconds ?? 0);
   const averageBytesPerSecond = downloadDurationSeconds > 0 ? entry.downloadedBytes / downloadDurationSeconds : 0;
@@ -419,7 +420,7 @@ function toHistoryRow(entry: HistoryViewEntry, language: HistoryLanguage): Histo
     startedLabel: formatTimestamp(startAt, language),
     completedLabel: formatTimestamp(entry.completedAt, language),
     durationLabel: formatHistoryDuration(downloadDurationSeconds),
-    averageSpeedLabel: downloadDurationSeconds > 0 ? formatSpeed(averageBytesPerSecond, language === "en" ? "en-US" : "de-DE") : "\u2014",
+    averageSpeedLabel: downloadDurationSeconds > 0 ? formatSpeed(averageBytesPerSecond, language === "en" ? "en-US" : "de-DE") : EMPTY_VALUE,
     statusLabel: statusLabels[language][entry.status],
     hasStructuredLifecycle,
     downloadEndedLabel: formatTimestamp(entry.downloadEndedAt, language),
@@ -488,10 +489,7 @@ function getHistorySearchText(entry: HistoryViewEntry, language: HistoryLanguage
     if (cached !== undefined) return cached;
   }
   const provider = entry.provider ? providerLabels[entry.provider] : "";
-  const urls = entry.urls;
-  const raw = urls && urls.length > 0
-    ? `${entry.name}\n${entry.outputDir}\n${provider}\n${urls.join("\n")}`
-    : `${entry.name}\n${entry.outputDir}\n${provider}`;
+  const raw = [entry.name, entry.outputDir, provider, ...(entry.urls ?? [])].join("\n");
   const text = raw.toLocaleLowerCase(locales[language]);
   if (!byLang) {
     byLang = {};

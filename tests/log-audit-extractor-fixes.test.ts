@@ -49,6 +49,11 @@ function createTempWorkspace(prefix: string): { root: string; packageDir: string
   return { root, packageDir, targetDir };
 }
 
+function createLongTargetWorkspace(prefix: string): { root: string; packageDir: string; targetDir: string } {
+  const workspace = createTempWorkspace(prefix);
+  return { ...workspace, targetDir: path.join(workspace.root, "langer-zielordner-".repeat(6), "out") };
+}
+
 function createFakeChild(): EventEmitter & { stdout: PassThrough; stderr: PassThrough; stdin: PassThrough; kill: () => boolean } {
   return Object.assign(new EventEmitter(), {
     stdout: new PassThrough(),
@@ -494,7 +499,7 @@ describe("log-audit extractor fixes", () => {
       };
 
       for (let i = 0; i < 2; i++) {
-        const { packageDir, targetDir } = createTempWorkspace(`mdd-bug-m9-retry-${i}-`);
+        const { packageDir, targetDir } = createLongTargetWorkspace(`mdd-bug-m9-retry-${i}-`);
         fs.writeFileSync(path.join(packageDir, "ep.rar"), buildRar4Archive());
         const res = await extractPackageArchives({
           packageDir,
@@ -557,7 +562,7 @@ describe("log-audit extractor fixes", () => {
       };
 
       for (let i = 0; i < 2; i++) {
-        const { packageDir, targetDir } = createTempWorkspace(`mdd-bug-m9-gone-${i}-`);
+        const { packageDir, targetDir } = createLongTargetWorkspace(`mdd-bug-m9-gone-${i}-`);
         fs.writeFileSync(path.join(packageDir, "ep.rar"), buildRar4Archive());
         const res = await extractPackageArchives({
           packageDir,
@@ -622,7 +627,7 @@ describe("log-audit extractor fixes", () => {
       };
 
       const runOne = async (tag: string) => {
-        const { packageDir, targetDir } = createTempWorkspace(`mdd-bug-m9-stale-${tag}-`);
+        const { packageDir, targetDir } = createLongTargetWorkspace(`mdd-bug-m9-stale-${tag}-`);
         fs.writeFileSync(path.join(packageDir, "ep.rar"), buildRar4Archive());
         const res = await extractPackageArchives({
           packageDir,
@@ -703,7 +708,7 @@ describe("log-audit extractor fixes", () => {
         return child;
       };
 
-      const first = createTempWorkspace("mdd-bug-m9-dangling-");
+      const first = createLongTargetWorkspace("mdd-bug-m9-dangling-");
       fs.writeFileSync(path.join(first.packageDir, "ep.rar"), buildRar4Archive());
       const firstLogs: string[] = [];
       await extractPackageArchives({
@@ -723,7 +728,7 @@ describe("log-audit extractor fixes", () => {
       createAttempts.length = 0;
       failListing = true;
       failYCreate = true;
-      const second = createTempWorkspace("mdd-bug-m9-fallback-");
+      const second = createLongTargetWorkspace("mdd-bug-m9-fallback-");
       fs.writeFileSync(path.join(second.packageDir, "ep.rar"), buildRar4Archive());
       const secondLogs: string[] = [];
       await extractPackageArchives({

@@ -3,11 +3,11 @@ import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
-import { performance } from "node:perf_hooks";
 import { pathToFileURL } from "node:url";
 import { HttpsProxyAgent } from "https-proxy-agent";
-import { resolveDefaultExtractWriteCapBps, sharedDiskWritePacer } from "./disk-write-pacer";
-import { setDownloadWorkerDiskPacing, type WorkerDownloadHandle, type WorkerDownloadHeaders, type WorkerStreamOptions, type WorkerStreamProgress } from "./download-worker-host";
+import { diskWriteBudget, type DiskWriterStats } from "./disk-write-budget";
+import { resolveExtractWriteCapOverrideBps, sharedDiskLatencyMeter, sharedDiskWritePacer } from "./disk-write-pacer";
+import { type WorkerDownloadHandle, type WorkerDownloadHeaders, type WorkerStreamOptions, type WorkerStreamProgress } from "./download-worker-host";
 import {
   getActiveDiskExtractionCount,
   getProcessingBudget,
@@ -36,6 +36,7 @@ import {
   type ProxyTransferSnapshot
 } from "./proxy-segmented-download";
 import { markFileSparse } from "./sparse-file";
+import { limitedBatchBytes, normalizeBytesPerSecond, TransferSpeedLimits, type TransferSpeedLimitValues, type TransferSpeedSession } from "./transfer-speed-limits";
 
 export type ProxyWorkerMode = "utility-process" | "child-process" | "inline";
 export type ProxyWorkerPidHook = (pid: number) => void;
@@ -51,10 +52,18 @@ export interface ProxyWorkerDiskPacingState {
   downloadWritesLimit: number;
 }
 
+export interface DiskPacingDirectories {
+  downloadDirs: readonly string[];
+  extractDirs: readonly string[];
+}
+
+export type ProxyWorkerSpeedLimits = TransferSpeedLimitValues;
+
 export interface ProxyWorkerConfiguration {
   totalConnectionLimit?: number;
   downloadWrites?: number;
   speedLimitBps?: number;
+  perDownloadSpeedLimitBps?: number;
   paused?: boolean;
   progressIntervalMs?: number;
   diskPacing?: ProxyWorkerDiskPacingConfig;
@@ -115,6 +124,7 @@ interface WorkerSnapshotPayload extends ProxyTransferSnapshot {
   activeSingleDownloads: number;
   downloadWrites: { active: number; waiting: number; limit: number };
   diskPacing?: { activeExtractions: number; maxWriteBps: number };
+  diskWriter?: DiskWriterStats;
   writeBufferPool: { pooled: number; allocated: number; reused: number; inUse: number };
   tlsSessionCache: { size: number; hits: number; stores: number };
   connectionPool: { entries: number; destroyedAgents: number };
@@ -158,6 +168,7 @@ interface WorkerOutboundMessage {
   finalDeltaBytes?: number;
   speedBps?: number;
   diskBusy?: boolean;
+  diskPaced?: boolean;
   waitingForData?: boolean;
   idleForMs?: number;
 }
@@ -213,6 +224,8 @@ interface PendingSingleSession {
 const CANCEL_FALLBACK_TIMEOUT_MS = 5_000;
 const SHUTDOWN_GRACE_TIMEOUT_MS = 3_000;
 const DEFAULT_PROGRESS_INTERVAL_MS = 200;
+const DISK_PACING_RELEASE_DELAY_MS = 1_500;
+const MAIN_WRITER_REPORT_INTERVAL_MS = 500;
 const MAX_INLINE_REDIRECTS = 10;
 const MAX_INLINE_ERROR_BODY_BYTES = 8192;
 const SPARSE_PREALLOC_THRESHOLD_BYTES = 16 * 1024 * 1024;
@@ -224,40 +237,88 @@ let nextRequestId = 0;
 const pendingSegmented = new Map<number, PendingSegmentedSession>();
 const pendingSingle = new Map<number, PendingSingleSession>();
 const pidHooks = new Set<ProxyWorkerPidHook>();
-const perDownloadSpeedLimits = new Map<string, number>();
 const perDownloadPaused = new Map<string, boolean>();
 let configuredTotalConnectionLimit: number | undefined;
 let configuredProgressIntervalMs = DEFAULT_PROGRESS_INTERVAL_MS;
-let globalSpeedLimitBps = 0;
+let workerSpeedLimits: ProxyWorkerSpeedLimits = { globalBps: 0, perDownloadBps: 0 };
+const inlineSpeedLimits = new TransferSpeedLimits();
 let globalPaused = false;
 let configuredDiskPacingMaxWriteBps: number | undefined;
-let inlinePauseWaiters = new Set<() => void>();
-let inlineNextAvailableMs = 0;
-let inlineRateWakeups = new Set<() => void>();
+let extractionOnSeparateVolume = false;
+let proxyWriteShareBps = 0;
+let syncingDiskPacing = false;
+let diskPacingReleaseTimer: ReturnType<typeof setTimeout> | null = null;
+let mainProcessDiskWriters = 0;
+let mainWriterReportTimer: ReturnType<typeof setInterval> | null = null;
+const inlinePauseWaiters = new Set<() => void>();
 
-function resolveEffectiveDiskWriteCapBps(activeExtractions: number): number {
-  if (activeExtractions <= 0) return 0;
-  if (configuredDiskPacingMaxWriteBps !== undefined) {
-    return configuredDiskPacingMaxWriteBps;
+diskWriteBudget.registerWriter("main", (maxWriteBps) => {
+  sharedDiskWritePacer.setLimitBps(maxWriteBps);
+  syncMainWriterReports();
+});
+diskWriteBudget.registerWriter("proxy", (maxWriteBps) => {
+  proxyWriteShareBps = maxWriteBps;
+  if (!syncingDiskPacing) sendDiskPacing();
+});
+
+function syncMainWriterReports(): void {
+  const needed = mainProcessDiskWriters > 0 && sharedDiskWritePacer.getLimitBps() > 0;
+  if (needed === (mainWriterReportTimer !== null)) return;
+  if (mainWriterReportTimer) {
+    clearInterval(mainWriterReportTimer);
+    mainWriterReportTimer = null;
+    return;
   }
-  return resolveDefaultExtractWriteCapBps();
+  mainWriterReportTimer = setInterval(() => {
+    diskWriteBudget.report("main", { ...sharedDiskWritePacer.getStats(), latency: sharedDiskLatencyMeter.getStats() });
+  }, MAIN_WRITER_REPORT_INTERVAL_MS);
+  mainWriterReportTimer.unref?.();
+}
+
+function sendDiskPacing(): void {
+  if (!activeWorker || activeWorker.exited) return;
+  activeWorker.send({
+    type: "set-disk-pacing",
+    activeExtractions: getActiveDiskExtractionCount(),
+    maxWriteBps: proxyWriteShareBps,
+    downloadWrites: getProcessingBudget().downloadWrites.limit
+  });
+}
+
+function resolveDiskWriteCap(activeExtractions: number): number | "adaptive" {
+  if (activeExtractions <= 0 || extractionOnSeparateVolume) return 0;
+  return configuredDiskPacingMaxWriteBps ?? resolveExtractWriteCapOverrideBps() ?? "adaptive";
+}
+
+function clearDiskPacingRelease(): void {
+  if (!diskPacingReleaseTimer) return;
+  clearTimeout(diskPacingReleaseTimer);
+  diskPacingReleaseTimer = null;
 }
 
 function syncDiskPacingState(): ProxyWorkerDiskPacingState {
-  const activeExtractions = getActiveDiskExtractionCount();
-  const maxWriteBps = resolveEffectiveDiskWriteCapBps(activeExtractions);
-  const downloadWritesLimit = getProcessingBudget().downloadWrites.limit;
-  sharedDiskWritePacer.setLimitBps(maxWriteBps);
-  setDownloadWorkerDiskPacing({ activeExtractions, maxWriteBps });
-  if (activeWorker && !activeWorker.exited) {
-    activeWorker.send({
-      type: "set-disk-pacing",
-      activeExtractions,
-      maxWriteBps,
-      downloadWrites: downloadWritesLimit
-    });
+  syncingDiskPacing = true;
+  try {
+    diskWriteBudget.setCap(resolveDiskWriteCap(getActiveDiskExtractionCount()));
+  } finally {
+    syncingDiskPacing = false;
   }
-  return { activeExtractions, maxWriteBps, downloadWritesLimit };
+  sendDiskPacing();
+  return getProxyWorkerDiskPacingState();
+}
+
+function handleExtractionCountChange(activeExtractions: number): void {
+  clearDiskPacingRelease();
+  if (activeExtractions > 0 || diskWriteBudget.getCapBps() <= 0) {
+    syncDiskPacingState();
+    return;
+  }
+  sendDiskPacing();
+  diskPacingReleaseTimer = setTimeout(() => {
+    diskPacingReleaseTimer = null;
+    syncDiskPacingState();
+  }, DISK_PACING_RELEASE_DELAY_MS);
+  diskPacingReleaseTimer.unref?.();
 }
 
 export function setProxyWorkerDiskPacing(config: ProxyWorkerDiskPacingConfig): ProxyWorkerDiskPacingState {
@@ -272,15 +333,60 @@ export function setProxyWorkerDiskPacing(config: ProxyWorkerDiskPacingConfig): P
     configuredDiskPacingMaxWriteBps = undefined;
   }
   setExplicitDiskExtractionCount(normalizedActive);
+  clearDiskPacingRelease();
   return syncDiskPacingState();
 }
 
+function volumeRoot(directory: string): string {
+  return path.parse(path.resolve(directory)).root.toLowerCase();
+}
+
+export function setDiskPacingDirectories(directories: DiskPacingDirectories): void {
+  const downloadRoots = new Set(directories.downloadDirs.filter(Boolean).map(volumeRoot));
+  const extractRoots = directories.extractDirs.filter(Boolean).map(volumeRoot);
+  const separate = downloadRoots.size > 0 && extractRoots.length > 0 && extractRoots.every((root) => !downloadRoots.has(root));
+  if (separate === extractionOnSeparateVolume) return;
+  extractionOnSeparateVolume = separate;
+  if (!diskPacingReleaseTimer) syncDiskPacingState();
+}
+
+export function beginMainProcessDiskWrites(): () => void {
+  mainProcessDiskWriters += 1;
+  diskWriteBudget.setWriterActive("main", true);
+  syncMainWriterReports();
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    mainProcessDiskWriters -= 1;
+    if (mainProcessDiskWriters > 0) return;
+    diskWriteBudget.setWriterActive("main", false);
+    syncMainWriterReports();
+  };
+}
+
 export function getProxyWorkerDiskPacingState(): ProxyWorkerDiskPacingState {
+  return {
+    activeExtractions: getActiveDiskExtractionCount(),
+    maxWriteBps: diskWriteBudget.getCapBps(),
+    downloadWritesLimit: getProcessingBudget().downloadWrites.limit
+  };
+}
+
+export function getDiskPacingPerformance() {
   const activeExtractions = getActiveDiskExtractionCount();
+  const { downloadWrites } = getProcessingBudget();
   return {
     activeExtractions,
-    maxWriteBps: resolveEffectiveDiskWriteCapBps(activeExtractions),
-    downloadWritesLimit: getProcessingBudget().downloadWrites.limit
+    releasePending: diskPacingReleaseTimer !== null,
+    separateVolumes: extractionOnSeparateVolume,
+    ...diskWriteBudget.getSnapshot(),
+    downloadWrites: {
+      active: downloadWrites.active,
+      waiting: downloadWrites.waiting,
+      effectiveLimit: downloadWrites.limit,
+      baseLimit: downloadWrites.baseLimit
+    }
   };
 }
 
@@ -323,9 +429,7 @@ onProcessingBudgetChange((limits) => {
   }
 });
 
-onDiskExtractionCountChange(() => {
-  syncDiskPacingState();
-});
+onDiskExtractionCountChange(handleExtractionCountChange);
 
 export function proxyDownloadWorkerEnabled(): boolean {
   return process.env.MDD_PROXY_WORKER !== "inline";
@@ -422,6 +526,7 @@ function resolveTsxExecArgv(): string[] {
 }
 
 function updateWorkerRefState(): void {
+  diskWriteBudget.setWriterActive("proxy", pendingSegmented.size + pendingSingle.size > 0);
   if (!activeWorker || activeWorker.exited) return;
   activeWorker.setActiveRef(pendingSegmented.size + pendingSingle.size > 0);
 }
@@ -470,9 +575,11 @@ function failWorkerInstance(instance: WorkerProcessInstance, reason: string, cod
         active: 0,
         waiting: 0
       },
+      diskWriter: undefined,
       updatedAt: Date.now()
     };
   }
+  diskWriteBudget.resetWriterStats("proxy");
   const error = Object.assign(new Error(reason), { code });
   for (const [id, session] of [...pendingSegmented.entries()]) {
     if (session.worker !== instance) continue;
@@ -505,6 +612,7 @@ function handleWorkerMessage(instance: WorkerProcessInstance, raw: unknown): voi
   if (msg.type === "snapshot" && msg.snapshot) {
     if (activeWorker === instance) {
       cachedWorkerSnapshot = msg.snapshot;
+      if (msg.snapshot.diskWriter) diskWriteBudget.report("proxy", msg.snapshot.diskWriter);
     }
     return;
   }
@@ -531,6 +639,14 @@ function handleWorkerMessage(instance: WorkerProcessInstance, raw: unknown): voi
     const session = pendingSegmented.get(msg.id);
     if (session && !session.closed) {
       try { session.options.onDiskActivity?.(Boolean(msg.active)); } catch {}
+    }
+    return;
+  }
+
+  if (msg.type === "seg-disk-pacing" && typeof msg.id === "number") {
+    const session = pendingSegmented.get(msg.id);
+    if (session && !session.closed) {
+      try { session.options.onDiskPacing?.(Boolean(msg.active)); } catch {}
     }
     return;
   }
@@ -628,6 +744,7 @@ function handleWorkerMessage(instance: WorkerProcessInstance, raw: unknown): voi
       deltaBytes: Number(msg.deltaBytes || 0),
       speedBps: Number(msg.speedBps || 0),
       diskBusy: Boolean(msg.diskBusy),
+      diskPaced: Boolean(msg.diskPaced),
       waitingForData: Boolean(msg.waitingForData),
       idleForMs: Number(msg.idleForMs || 0)
     });
@@ -701,20 +818,21 @@ function handleWorkerMessage(instance: WorkerProcessInstance, raw: unknown): voi
   }
 }
 
-function replayWorkerConfiguration(instance: WorkerProcessInstance): void {
-  const diskPacing = getProxyWorkerDiskPacingState();
+function sendWorkerConfiguration(instance: WorkerProcessInstance): void {
   instance.send({
     type: "configure",
     totalConnectionLimit: configuredTotalConnectionLimit,
-    downloadWrites: diskPacing.downloadWritesLimit,
-    speedLimitBps: globalSpeedLimitBps,
+    downloadWrites: getProcessingBudget().downloadWrites.limit,
+    speedLimitBps: workerSpeedLimits.globalBps,
+    perDownloadSpeedLimitBps: workerSpeedLimits.perDownloadBps,
     paused: globalPaused,
-    activeExtractions: diskPacing.activeExtractions,
-    maxWriteBps: diskPacing.maxWriteBps
+    activeExtractions: getActiveDiskExtractionCount(),
+    maxWriteBps: proxyWriteShareBps
   });
-  for (const [downloadId, bps] of perDownloadSpeedLimits) {
-    instance.send({ type: "set-speed-limit", bytesPerSecond: bps, downloadId });
-  }
+}
+
+function replayWorkerConfiguration(instance: WorkerProcessInstance): void {
+  sendWorkerConfiguration(instance);
   for (const [downloadId, paused] of perDownloadPaused) {
     instance.send({ type: "set-paused", paused, downloadId });
   }
@@ -857,8 +975,11 @@ export function configureProxyWorker(config: ProxyWorkerConfiguration): void {
   if (typeof config.downloadWrites === "number" && Number.isInteger(config.downloadWrites)) {
     setProcessingBudget({ downloadWrites: config.downloadWrites });
   }
-  if (typeof config.speedLimitBps === "number") {
-    setProxyWorkerSpeedLimit(config.speedLimitBps);
+  if (config.speedLimitBps !== undefined || config.perDownloadSpeedLimitBps !== undefined) {
+    storeSpeedLimits({
+      globalBps: config.speedLimitBps ?? workerSpeedLimits.globalBps,
+      perDownloadBps: config.perDownloadSpeedLimitBps ?? workerSpeedLimits.perDownloadBps
+    });
   }
   if (typeof config.paused === "boolean") {
     setProxyWorkerDownloadPaused(config.paused);
@@ -870,36 +991,24 @@ export function configureProxyWorker(config: ProxyWorkerConfiguration): void {
     setProxyWorkerDiskPacing(config.diskPacing);
   }
   if (activeWorker && !activeWorker.exited) {
-    const diskPacing = getProxyWorkerDiskPacingState();
-    activeWorker.send({
-      type: "configure",
-      totalConnectionLimit: configuredTotalConnectionLimit,
-      downloadWrites: diskPacing.downloadWritesLimit,
-      speedLimitBps: globalSpeedLimitBps,
-      paused: globalPaused,
-      activeExtractions: diskPacing.activeExtractions,
-      maxWriteBps: diskPacing.maxWriteBps
-    });
+    sendWorkerConfiguration(activeWorker);
   }
 }
 
-export function setProxyWorkerSpeedLimit(bytesPerSecond: number, downloadId?: string): void {
-  const normalized = Number.isFinite(bytesPerSecond) && bytesPerSecond > 0 ? Math.floor(bytesPerSecond) : 0;
-  if (downloadId) {
-    if (normalized > 0) perDownloadSpeedLimits.set(downloadId, normalized);
-    else perDownloadSpeedLimits.delete(downloadId);
-  } else {
-    globalSpeedLimitBps = normalized;
-    inlineNextAvailableMs = 0;
-    for (const wake of [...inlineRateWakeups]) wake();
-  }
-  if (activeWorker && !activeWorker.exited) {
-    activeWorker.send({
-      type: "set-speed-limit",
-      bytesPerSecond: normalized,
-      ...(downloadId ? { downloadId } : {})
-    });
-  }
+export function setProxyWorkerSpeedLimits(limits: ProxyWorkerSpeedLimits): void {
+  if (!storeSpeedLimits(limits) || !activeWorker || activeWorker.exited) return;
+  activeWorker.send({ type: "set-speed-limits", ...workerSpeedLimits });
+}
+
+function storeSpeedLimits(limits: ProxyWorkerSpeedLimits): boolean {
+  const next = {
+    globalBps: normalizeBytesPerSecond(limits.globalBps),
+    perDownloadBps: normalizeBytesPerSecond(limits.perDownloadBps)
+  };
+  if (next.globalBps === workerSpeedLimits.globalBps && next.perDownloadBps === workerSpeedLimits.perDownloadBps) return false;
+  workerSpeedLimits = next;
+  inlineSpeedLimits.setLimits(next);
+  return true;
 }
 
 export function setProxyWorkerDownloadPaused(paused: boolean, downloadId?: string): void {
@@ -955,7 +1064,7 @@ export function getProxyWorkerTransferSnapshot(): ProxyWorkerTransferSnapshot {
       sparseAllocations: { ...cachedWorkerSnapshot.sparseAllocations },
       representationChanges: cachedWorkerSnapshot.representationChanges.map((entry) => ({ ...entry })),
       downloadWrites: { ...cachedWorkerSnapshot.downloadWrites },
-      diskPacing: cachedWorkerSnapshot.diskPacing
+      diskPacing: running && cachedWorkerSnapshot.diskPacing
         ? { ...cachedWorkerSnapshot.diskPacing }
         : { activeExtractions: hostDiskPacing.activeExtractions, maxWriteBps: hostDiskPacing.maxWriteBps },
       writeBufferPool: { ...cachedWorkerSnapshot.writeBufferPool },
@@ -1035,38 +1144,6 @@ async function waitInlinePaused(downloadId: string, signal: AbortSignal): Promis
   }
 }
 
-async function throttleInline(bytes: number, downloadId: string, initialLimitBps: number, signal: AbortSignal): Promise<void> {
-  const limits = [globalSpeedLimitBps, perDownloadSpeedLimits.get(downloadId) || 0, initialLimitBps].filter((v) => v > 0);
-  if (limits.length === 0 || bytes <= 0) return;
-  const rate = Math.min(...limits);
-  const now = performance.now();
-  inlineNextAvailableMs = Math.max(inlineNextAvailableMs, now) + (bytes * 1000) / rate;
-  const remaining = Math.ceil(inlineNextAvailableMs - now);
-  if (remaining <= 0) return;
-  await new Promise<void>((resolve, reject) => {
-    if (signal.aborted) {
-      reject(new Error("aborted:proxy_download"));
-      return;
-    }
-    let settled = false;
-    const finish = (err?: Error): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal.removeEventListener("abort", onAbort);
-      inlineRateWakeups.delete(onWake);
-      if (err) reject(err);
-      else resolve();
-    };
-    const onAbort = (): void => finish(new Error("aborted:proxy_download"));
-    const onWake = (): void => finish();
-    const timer = setTimeout(() => finish(), remaining);
-    timer.unref?.();
-    signal.addEventListener("abort", onAbort, { once: true });
-    inlineRateWakeups.add(onWake);
-  });
-}
-
 export async function downloadWithProxySegmentsInWorker(
   options: ProxySegmentedWorkerDownloadOptions
 ): Promise<ProxySegmentedDownloadResult> {
@@ -1080,16 +1157,23 @@ export async function downloadWithProxySegmentsInWorker(
     if (typeof options.paused === "boolean") {
       setProxyWorkerDownloadPaused(options.paused, downloadId);
     }
+    const speed = inlineSpeedLimits.open(downloadId, initialLimitBps);
+    const closeSpeed = (): void => speed.close();
+    options.signal.addEventListener("abort", closeSpeed, { once: true });
+    const endDiskWrites = beginMainProcessDiskWrites();
     try {
       return await downloadWithProxySegments({
         ...options,
         waitWhilePaused: options.waitWhilePaused ?? (() => waitInlinePaused(downloadId, options.signal)),
-        isSpeedLimited: options.isSpeedLimited ?? (() => (
-          globalSpeedLimitBps > 0 || (perDownloadSpeedLimits.get(downloadId) || 0) > 0 || initialLimitBps > 0
-        )),
-        throttle: options.throttle ?? ((bytes) => throttleInline(bytes, downloadId, initialLimitBps, options.signal))
+        isSpeedLimited: options.isSpeedLimited ?? (() => speed.isLimited()),
+        getLimitedBatchBytes: options.getLimitedBatchBytes
+          ?? ((connections) => speed.isLimited() ? limitedBatchBytes(speed.getShareBps(), connections) : 0),
+        throttle: options.throttle ?? (async (bytes) => { await speed.reserve(bytes); })
       });
     } finally {
+      endDiskWrites();
+      options.signal.removeEventListener("abort", closeSpeed);
+      speed.close();
       if (typeof options.paused === "boolean") {
         perDownloadPaused.delete(downloadId);
       }
@@ -1217,7 +1301,8 @@ async function openInlineSingleProxyDownload(options: ProxySingleOpenOptions): P
   let activeRes: http.IncomingMessage | null = null;
   let activeReq: http.ClientRequest | null = null;
   let paused = false;
-  let speedLimitBps = 0;
+  let speedCapBps = 0;
+  let speed: TransferSpeedSession | null = null;
   let cancelled = false;
   let cancelReason = "aborted";
   const closeAbort = new AbortController();
@@ -1351,12 +1436,14 @@ async function openInlineSingleProxyDownload(options: ProxySingleOpenOptions): P
       activeRes?.resume();
     },
     setSpeedLimit: (bps: number) => {
-      speedLimitBps = Math.max(0, Math.floor(bps || 0));
+      speedCapBps = bps;
+      speed?.setCap(bps);
     },
     cancel: (reason = "aborted") => {
       cancelled = true;
       cancelReason = reason;
       closeAbort.abort(reason);
+      speed?.close();
       try { activeRes?.destroy(); } catch {}
       try { activeReq?.destroy(); } catch {}
       agent.destroy();
@@ -1367,7 +1454,7 @@ async function openInlineSingleProxyDownload(options: ProxySingleOpenOptions): P
         agent.destroy();
         throw new Error("Download-Session bereits geschlossen");
       }
-      speedLimitBps = Number(streamOpts.speedLimitBps || 0);
+      speedCapBps = Number(streamOpts.speedLimitBps || 0);
       await fs.promises.mkdir(path.dirname(streamOpts.targetPath), { recursive: true });
       let fh: fs.promises.FileHandle;
       let preAllocated = false;
@@ -1392,9 +1479,13 @@ async function openInlineSingleProxyDownload(options: ProxySingleOpenOptions): P
         cancelled = true;
         cancelReason = String(streamOpts.signal?.reason || "aborted");
         closeAbort.abort(cancelReason);
+        speed?.close();
         try { res.destroy(); } catch {}
       };
       streamOpts.signal?.addEventListener("abort", onStreamAbort, { once: true });
+      const activeSpeed = inlineSpeedLimits.open(options.downloadId || streamOpts.targetPath, speedCapBps);
+      speed = activeSpeed;
+      const endDiskWrites = beginMainProcessDiskWrites();
       try {
         res.resume();
         for await (const rawChunk of res) {
@@ -1414,18 +1505,11 @@ async function openInlineSingleProxyDownload(options: ProxySingleOpenOptions): P
           }
           if (buf.length > 0) {
             const pos = written;
+            await sharedDiskWritePacer.consume(buf.length, closeAbort.signal);
             await withProcessingBudget("downloadWrites", closeAbort.signal, async () => {
               let off = 0;
               while (off < buf.length) {
-                const remaining = buf.length - off;
-                const paceLimit = sharedDiskWritePacer.getLimitBps();
-                const step = paceLimit > 0
-                  ? Math.min(remaining, sharedDiskWritePacer.getChunkSizeBytes(remaining))
-                  : remaining;
-                if (paceLimit > 0) {
-                  await sharedDiskWritePacer.consume(step, closeAbort.signal);
-                }
-                const w = await fh.write(buf, off, step, pos + off);
+                const w = await fh.write(buf, off, buf.length - off, pos + off);
                 if (w.bytesWritten <= 0) throw new Error("proxy_disk_write_zero");
                 off += w.bytesWritten;
               }
@@ -1440,9 +1524,7 @@ async function openInlineSingleProxyDownload(options: ProxySingleOpenOptions): P
               waitingForData: false,
               idleForMs: 0
             });
-            if (speedLimitBps > 0) {
-              await throttleInline(buf.length, options.downloadId || "", speedLimitBps, closeAbort.signal);
-            }
+            await activeSpeed.reserve(buf.length);
             if (paused || globalPaused) {
               await waitInlinePaused(options.downloadId || "", closeAbort.signal);
             }
@@ -1469,6 +1551,9 @@ async function openInlineSingleProxyDownload(options: ProxySingleOpenOptions): P
         agent.destroy();
         throw err;
       } finally {
+        endDiskWrites();
+        activeSpeed.close();
+        speed = null;
         streamOpts.signal?.removeEventListener("abort", onStreamAbort);
       }
     }

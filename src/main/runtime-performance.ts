@@ -15,6 +15,13 @@ interface OperationSummary {
   failures: number;
   totalMs: number;
   maxMs: number;
+  shortCount: number;
+  shortMs: number;
+}
+
+export interface ShortOperations {
+  coveredMs: number;
+  operations: Array<{ operation: RuntimeOperation; count: number; totalMs: number }>;
 }
 
 interface OperationSample {
@@ -36,6 +43,8 @@ interface LoopSample {
   cpuPercent: number;
   rssBytes: number;
 }
+
+const LONG_OPERATION_MS = 100;
 
 const rounded = (value: number) => Math.round(value * 100) / 100;
 
@@ -62,9 +71,11 @@ export class RuntimePerformance {
   private operations = new Map<RuntimeOperation, OperationSummary>();
   private active = new Map<number, { operation: RuntimeOperation; startedAt: number; clock: number }>();
   private sequence = 0;
+  private syncDepth = 0;
+  private shortCoveredMs = 0;
   private gcObserver: PerformanceObserver | null = null;
 
-  public start(onDelay?: (sample: LoopSample) => void, intervalMs = 5000): void {
+  public start(onDelay?: (sample: LoopSample, short: ShortOperations) => void, intervalMs = 5000): void {
     if (this.timer) return;
     const interval = Math.max(50, intervalMs);
     const histogram = monitorEventLoopDelay({ resolution: 20 });
@@ -96,8 +107,9 @@ export class RuntimePerformance {
       this.loopSamples.push(sample);
       if (this.loopSamples.length > 120) this.loopSamples.shift();
       if (sample.maxDelayMs >= 1000) {
-        try { onDelay?.(sample); } catch {}
+        try { onDelay?.(sample, this.shortOperations()); } catch {}
       }
+      this.resetShortOperations();
     }, interval);
     this.timer.unref();
     try {
@@ -124,15 +136,36 @@ export class RuntimePerformance {
     this.histogram = null;
   }
 
+  private shortOperations(): ShortOperations {
+    const operations: ShortOperations["operations"] = [];
+    for (const [operation, summary] of this.operations) {
+      if (summary.shortCount > 0) operations.push({ operation, count: summary.shortCount, totalMs: rounded(summary.shortMs) });
+    }
+    return { coveredMs: rounded(this.shortCoveredMs), operations: operations.sort((a, b) => b.totalMs - a.totalMs) };
+  }
+
+  private resetShortOperations(): void {
+    this.shortCoveredMs = 0;
+    for (const summary of this.operations.values()) {
+      summary.shortCount = 0;
+      summary.shortMs = 0;
+    }
+  }
+
   private finish(operation: RuntimeOperation, startedAt: number, clock: number, synchronous: boolean, failed: boolean, callSite?: () => string[]): void {
     const durationMs = performance.now() - clock;
-    const entry = this.operations.get(operation) ?? { count: 0, failures: 0, totalMs: 0, maxMs: 0 };
+    const entry = this.operations.get(operation) ?? { count: 0, failures: 0, totalMs: 0, maxMs: 0, shortCount: 0, shortMs: 0 };
     entry.count += 1;
     entry.failures += Number(failed);
     entry.totalMs += durationMs;
     entry.maxMs = Math.max(entry.maxMs, durationMs);
     this.operations.set(operation, entry);
-    if (durationMs >= 100) {
+    if (synchronous && durationMs < LONG_OPERATION_MS) {
+      entry.shortCount += 1;
+      entry.shortMs += durationMs;
+      if (callSite && this.syncDepth === 0) this.shortCoveredMs += durationMs;
+    }
+    if (durationMs >= LONG_OPERATION_MS) {
       const sample: OperationSample = { operation, startedAt, durationMs: rounded(durationMs), synchronous, failed };
       if (synchronous && callSite) sample.callSite = callSite();
       this.slowOperations.push(sample);
@@ -149,11 +182,13 @@ export class RuntimePerformance {
     const startedAt = Date.now();
     const clock = performance.now();
     let failed = true;
+    this.syncDepth += 1;
     try {
       const result = action();
       failed = false;
       return result;
     } finally {
+      this.syncDepth -= 1;
       this.finish(operation, startedAt, clock, true, failed, captureCallSite);
     }
   }

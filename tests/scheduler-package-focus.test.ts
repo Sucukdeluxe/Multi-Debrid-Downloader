@@ -236,7 +236,7 @@ describe("scheduler package focus, cooldown protection, and stall recovery", () 
 
     const retryAt = internal.retryAfterByItem.get("p1") as number;
     expect(retryAt - Date.now()).toBeGreaterThan(25 * 60_000);
-    expect(session.items.p1.fullStatus).toContain("Provider-Cooldown");
+    expect(session.items.p1.statusInfo).toEqual(expect.objectContaining({ phase: "cooldown", park: "cooldown", provider: "Real-Debrid" }));
   });
 
   it("releases a damped batch of Fair-Use parked items from highest-progress started packages on Real-Debrid recovery", () => {
@@ -342,7 +342,7 @@ describe("scheduler package focus, cooldown protection, and stall recovery", () 
     expect(fs.existsSync(filePath)).toBe(true);
     expect(fs.statSync(filePath).size).toBe(768 * 1024);
     expect(session.items.p1.downloadedBytes).toBe(768 * 1024);
-    expect(session.items.p1.fullStatus).toContain("Resume");
+    expect(session.items.p1.statusInfo).toEqual(expect.objectContaining({ phase: "retry", reason: "network" }));
     expect((internal.retryAfterByItem.get("p1") as number) - Date.now()).toBeGreaterThanOrEqual(1500);
   });
 

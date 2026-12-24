@@ -13,7 +13,7 @@ interface DailyStartSnapshot {
 
 interface DailyStartController {
   getSnapshot(): DailyStartSnapshot;
-  updateSettings(partial: Partial<DailyStartSettings>): unknown;
+  saveDailyStartState(partial: Partial<DailyStartSettings>): Promise<void>;
   start(): Promise<void>;
 }
 
@@ -127,6 +127,7 @@ export class DailyStartScheduler {
   private reconcileInFlight: Promise<DailyStartOutcome | null> | null = null;
   private reconcileTimer: ReturnType<typeof setInterval> | null = null;
   private lifecycleGeneration = 0;
+  private stateBeforeUnusedReceipt: Partial<DailyStartSettings> | null = null;
 
   public constructor(
     private readonly controller: DailyStartController,
@@ -162,15 +163,33 @@ export class DailyStartScheduler {
       clearInterval(this.reconcileTimer);
       this.reconcileTimer = null;
     }
+    const unused = this.stateBeforeUnusedReceipt;
+    this.stateBeforeUnusedReceipt = null;
+    if (unused) void this.controller.saveDailyStartState(unused).catch(() => {});
   }
 
-  private finish(localDate: string, outcome: DailyStartOutcome): DailyStartOutcome {
-    this.controller.updateSettings({
+  private async finish(localDate: string, outcome: DailyStartOutcome): Promise<DailyStartOutcome> {
+    await this.controller.saveDailyStartState({
       dailyStartLastHandledLocalDate: localDate,
       dailyStartPendingLocalDate: "",
       dailyStartLastOutcome: outcome
     });
     return outcome;
+  }
+
+  private async saveReceipt(localDate: string, previous: DailyStartSettings): Promise<void> {
+    this.stateBeforeUnusedReceipt = {
+      dailyStartPendingLocalDate: previous.dailyStartPendingLocalDate,
+      dailyStartLastOutcome: previous.dailyStartLastOutcome
+    };
+    try {
+      await this.controller.saveDailyStartState({
+        dailyStartPendingLocalDate: localDate,
+        dailyStartLastOutcome: "start_failed"
+      });
+    } finally {
+      this.stateBeforeUnusedReceipt = null;
+    }
   }
 
   private async reconcileOnce(generation: number): Promise<DailyStartOutcome | null> {
@@ -194,7 +213,7 @@ export class DailyStartScheduler {
     if (isValidLocalDate(settings.dailyStartPendingLocalDate) && settings.dailyStartPendingLocalDate < today) {
       const missedDate = settings.dailyStartPendingLocalDate;
       const lastHandledLocalDate = handledDate > missedDate ? handledDate : missedDate;
-      this.controller.updateSettings({
+      await this.controller.saveDailyStartState({
         dailyStartLastHandledLocalDate: lastHandledLocalDate,
         dailyStartPendingLocalDate: "",
         dailyStartLastOutcome: "missed"
@@ -235,21 +254,28 @@ export class DailyStartScheduler {
       return this.finish(today, "empty_queue");
     }
     if (!snapshot.canStart) {
-      this.controller.updateSettings({ dailyStartLastOutcome: "missing_account" });
+      await this.controller.saveDailyStartState({ dailyStartLastOutcome: "missing_account" });
       return "missing_account";
     }
 
-    this.controller.updateSettings({
-      dailyStartPendingLocalDate: today,
-      dailyStartLastOutcome: "start_failed"
-    });
+    if (generation !== this.lifecycleGeneration) {
+      return null;
+    }
+    await this.saveReceipt(today, settings);
+    if (generation !== this.lifecycleGeneration) {
+      return null;
+    }
+    const { running, paused } = this.controller.getSnapshot().session;
+    if (running || paused) {
+      return this.finish(today, "already_active");
+    }
     try {
       await this.controller.start();
     } catch (error) {
       if (generation !== this.lifecycleGeneration) {
         return null;
       }
-      this.controller.updateSettings({
+      await this.controller.saveDailyStartState({
         dailyStartPendingLocalDate: "",
         dailyStartLastOutcome: "start_failed"
       });

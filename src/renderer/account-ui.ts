@@ -1,4 +1,5 @@
 import type { DebridProvider, RendererSettings, RendererSettingsUpdate } from "../shared/types";
+import { EMPTY_VALUE } from "./empty-value";
 
 const proxyOnlyAccountMessages = {
   proxy_list_missing: "Proxy-only ist aktiviert, aber es ist keine Proxy-Liste hinterlegt. Hinterlege sie unter Einstellungen → Geschwindigkeit & Proxy.",
@@ -170,7 +171,7 @@ export function isAccountRowSelectionKey(key: string, originatedOnRow: boolean):
 }
 
 export function resolveAccountUsername(storedUsername: string, checkedEmail?: string): string {
-  return checkedEmail?.trim() || storedUsername.trim() || "—";
+  return checkedEmail?.trim() || storedUsername.trim() || EMPTY_VALUE;
 }
 
 export function resolveAccountStatusState(

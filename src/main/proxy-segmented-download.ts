@@ -1,7 +1,7 @@
 import { setMaxListeners } from "node:events";
 import fs from "node:fs";
 import { withProcessingBudget } from "./processing-budget";
-import { sharedDiskWritePacer } from "./disk-write-pacer";
+import { DiskLatencyProbe, sharedDiskLatencyMeter, sharedDiskWritePacer } from "./disk-write-pacer";
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
@@ -115,6 +115,9 @@ const SEGMENT_WRITE_FLUSH_INTERVAL_MS = 2_000;
 const SEGMENT_WRITE_STALE_FLUSH_INTERVAL_MS = 10_000;
 const TRAFFIC_BATCH_BYTES = 2 * 1024 * 1024;
 const TRAFFIC_BATCH_INTERVAL_MS = 500;
+const LIMITED_TRAFFIC_BATCH_INTERVAL_MS = 100;
+const THROTTLED_TRANSFER_SHARE = 0.25;
+const THROTTLED_DROP_MIN_WAIT_MS = 5_000;
 const SHORT_ERROR_DRAIN_MAX_BYTES = 16 * 1024;
 const SHORT_ERROR_DRAIN_TIMEOUT_MS = 1_000;
 const MAX_TLS_SESSION_CACHE_ENTRIES = 64;
@@ -192,11 +195,13 @@ export interface ProxySegmentedDownloadOptions {
   waitWhilePaused?: () => Promise<void>;
   throttle?: (bytes: number) => Promise<void>;
   isSpeedLimited?: () => boolean;
+  getLimitedBatchBytes?: (connections: number) => number;
   onTrafficBytes?: (bytes: number) => void;
   onProgress?: (deltaBytes: number, downloadedBytes: number, totalBytes: number) => void;
   onValidationRetry?: (event: ProxySegmentValidationRetry) => void;
   onRepresentationRetry?: (sizes?: ProxyRepresentationSizes) => void;
   onDiskActivity?: (active: boolean) => void;
+  onDiskPacing?: (active: boolean) => void;
   onWaitingOnOriginBackoff?: (waiting: boolean) => void;
   verifyDiskReadback?: boolean;
   slowSegmentGraceMs?: number;
@@ -302,6 +307,7 @@ interface ProxyLeaseOutcome {
   succeeded: boolean;
   transferredBytes?: number;
   durationMs?: number;
+  throttled?: boolean;
   reason?: string;
 }
 
@@ -689,27 +695,16 @@ export class SharedProxyCoordinator {
           }
           const previous = this.performance.get(key);
           if ((outcome.transferredBytes || 0) > 0 && (outcome.durationMs || 0) > 0) {
-            const sample = ((outcome.transferredBytes || 0) * 1_000) / Math.max(1, outcome.durationMs || 1);
-            const nextEwma = previous && previous.samples > 0
-              ? (previous.ewmaBytesPerSecond * 0.7) + (sample * 0.3)
-              : sample;
-            this.performance.set(key, {
-              ewmaBytesPerSecond: nextEwma,
-              failures: Math.max(0, (previous?.failures || 0) - 1),
-              consecutiveFailures: 0,
-              samples: (previous?.samples || 0) + 1
-            });
-            if ((outcome.transferredBytes || 0) >= SLOW_PROXY_SAMPLE_MIN_BYTES && sample < SLOW_PROXY_BPS_THRESHOLD) {
-              let fastPeers = 0;
-              for (const [peerKey, peerMetric] of this.performance) {
-                if (peerKey !== key && peerMetric.consecutiveFailures === 0 && peerMetric.ewmaBytesPerSecond >= SLOW_PROXY_FAST_POOL_BPS) {
-                  fastPeers += 1;
-                  if (fastPeers >= SLOW_PROXY_FAST_POOL_MIN_COUNT) break;
-                }
+            if (outcome.throttled) {
+              if (previous) {
+                this.performance.set(key, {
+                  ...previous,
+                  failures: Math.max(0, previous.failures - 1),
+                  consecutiveFailures: 0
+                });
               }
-              if (fastPeers >= SLOW_PROXY_FAST_POOL_MIN_COUNT) {
-                this.cooldownUntil.set(key, Date.now() + SLOW_PROXY_COOLDOWN_MS);
-              }
+            } else {
+              this.rateTransfer(key, previous, outcome.transferredBytes || 0, outcome.durationMs || 1);
             }
             this.restoreAdaptiveCapacity(groupOrigin);
           } else if (previous && previous.consecutiveFailures > 0) {
@@ -736,6 +731,28 @@ export class SharedProxyCoordinator {
         this.drain();
       }
     };
+  }
+
+  private rateTransfer(key: string, previous: ProxyPerformance | undefined, transferredBytes: number, durationMs: number): void {
+    const sample = (transferredBytes * 1_000) / Math.max(1, durationMs);
+    this.performance.set(key, {
+      ewmaBytesPerSecond: previous && previous.samples > 0
+        ? (previous.ewmaBytesPerSecond * 0.7) + (sample * 0.3)
+        : sample,
+      failures: Math.max(0, (previous?.failures || 0) - 1),
+      consecutiveFailures: 0,
+      samples: (previous?.samples || 0) + 1
+    });
+    if (transferredBytes < SLOW_PROXY_SAMPLE_MIN_BYTES || sample >= SLOW_PROXY_BPS_THRESHOLD) return;
+    let fastPeers = 0;
+    for (const [peerKey, peerMetric] of this.performance) {
+      if (peerKey === key || peerMetric.consecutiveFailures > 0 || peerMetric.ewmaBytesPerSecond < SLOW_PROXY_FAST_POOL_BPS) continue;
+      fastPeers += 1;
+      if (fastPeers >= SLOW_PROXY_FAST_POOL_MIN_COUNT) {
+        this.cooldownUntil.set(key, Date.now() + SLOW_PROXY_COOLDOWN_MS);
+        return;
+      }
+    }
   }
 
   private activeForOrigin(origin: string): number {
@@ -1612,15 +1629,7 @@ async function writeBufferAt(
     if (signal?.aborted) {
       throw abortError();
     }
-    const remaining = buffer.length - offset;
-    const paceLimit = sharedDiskWritePacer.getLimitBps();
-    const sliceLength = paceLimit > 0
-      ? Math.min(remaining, sharedDiskWritePacer.getChunkSizeBytes(remaining))
-      : remaining;
-    if (paceLimit > 0) {
-      await sharedDiskWritePacer.consume(sliceLength, signal);
-    }
-    const result = await handle.write(buffer, offset, sliceLength, position + offset);
+    const result = await handle.write(buffer, offset, buffer.length - offset, position + offset);
     if (result.bytesWritten <= 0) {
       throw new Error("proxy_disk_write_zero");
     }
@@ -1797,7 +1806,13 @@ async function downloadSegmentOnce(
   proxy: ProxyEndpoint,
   signal: AbortSignal,
   options: Required<Pick<ProxySegmentedDownloadOptions, "skipTlsVerify" | "connectTimeoutMs" | "idleTimeoutMs" | "verifyDiskReadback">>,
-  callbacks: Pick<ProxySegmentedDownloadOptions, "waitWhilePaused" | "throttle" | "isSpeedLimited" | "onTrafficBytes" | "onProgress"> & { onTransferWritten?: () => void; withDiskActivity: DiskOperation },
+  callbacks: Pick<ProxySegmentedDownloadOptions, "waitWhilePaused" | "throttle" | "isSpeedLimited" | "onTrafficBytes" | "onProgress"> & {
+    onTransferWritten?: () => void;
+    withDiskActivity: DiskOperation;
+    withDiskPacing: DiskOperation;
+    getLimitedBatchBytes?: () => number;
+    latencyProbe?: DiskLatencyProbe;
+  },
   totalBytes: number,
   currentProgress: () => number,
   liveState?: ActiveSegmentTransfer,
@@ -1852,6 +1867,7 @@ async function downloadSegmentOnce(
   const transferStartedAt = performance.now();
   let lastFlushAt = transferStartedAt;
   let pendingTrafficBytes = 0;
+  let trafficLimited = (callbacks.getLimitedBatchBytes?.() || 0) > 0;
   let lastTrafficAt = lastFlushAt;
   let suspendedMs = 0;
   let suspendedDepth = 0;
@@ -1946,11 +1962,16 @@ async function downloadSegmentOnce(
         suspiciousZeroRanges
       );
     }
+    const position = segment.start + writtenBytes;
     const flushStartedAt = performance.now();
     suspendedDepth += 1;
     const resumeIdle = opened.suspendIdleTimeout();
     try {
-      await callbacks.withDiskActivity(() => withProcessingBudget("downloadWrites", signal, () => runtimePerformance.measure("proxy.write", () => writeBufferAt(handle, block, segment.start + writtenBytes, signal))));
+      if (sharedDiskWritePacer.getLimitBps() > 0) {
+        await callbacks.withDiskPacing(() => sharedDiskWritePacer.consume(block.length, signal));
+      }
+      await callbacks.withDiskActivity(() => withProcessingBudget("downloadWrites", signal, () => runtimePerformance.measure("proxy.write", () => writeBufferAt(handle, block, position, signal))));
+      callbacks.latencyProbe?.afterWrite(block, position);
     } finally {
       const elapsed = performance.now() - flushStartedAt;
       suspendedMs += elapsed;
@@ -1986,9 +2007,13 @@ async function downloadSegmentOnce(
           throw new Error("proxy_segment_overflow");
         }
       }
+      const limitedBatchBytes = callbacks.getLimitedBatchBytes?.() || 0;
+      if (limitedBatchBytes > 0 && !trafficLimited) reportTraffic();
+      trafficLimited = limitedBatchBytes > 0;
       pendingTrafficBytes += chunk.length;
       const chunkNow = performance.now();
-      if (pendingTrafficBytes >= TRAFFIC_BATCH_BYTES || chunkNow - lastTrafficAt >= TRAFFIC_BATCH_INTERVAL_MS) {
+      if (pendingTrafficBytes >= (limitedBatchBytes || TRAFFIC_BATCH_BYTES)
+        || chunkNow - lastTrafficAt >= (limitedBatchBytes > 0 ? LIMITED_TRAFFIC_BATCH_INTERVAL_MS : TRAFFIC_BATCH_INTERVAL_MS)) {
         await settleTraffic();
       }
       if (options.verifyDiskReadback) {
@@ -1998,9 +2023,7 @@ async function downloadSegmentOnce(
       if (liveState) liveState.received = received;
       let offset = 0;
       while (offset < chunk.length) {
-        const flushLimit = sharedDiskWritePacer.getLimitBps() > 0
-          ? Math.min(writeBuffer.length, sharedDiskWritePacer.getChunkSizeBytes(writeBuffer.length))
-          : writeBuffer.length;
+        const flushLimit = sharedDiskWritePacer.getChunkSizeBytes(writeBuffer.length);
         if (bufferedBytes >= flushLimit) {
           await flushBuffered(true);
           continue;
@@ -2065,7 +2088,13 @@ export async function downloadWithProxySegments(options: ProxySegmentedDownloadO
     try { return await operation(); }
     finally { if (--pendingDiskOperations === 0) options.onDiskActivity?.(false); }
   };
-  const result = await downloadWithProxySegmentsOnce(options, withDiskActivity);
+  let pendingPacerWaits = 0;
+  const withDiskPacing: DiskOperation = async (operation) => {
+    if (++pendingPacerWaits === 1) options.onDiskPacing?.(true);
+    try { return await operation(); }
+    finally { if (--pendingPacerWaits === 0) options.onDiskPacing?.(false); }
+  };
+  const result = await downloadWithProxySegmentsOnce(options, withDiskActivity, withDiskPacing);
   if (result.status !== "fallback" || result.errorCode !== "proxy_representation_changed") return result;
   if (options.signal.aborted) throw abortError();
   try { options.onRepresentationRetry?.(result.representation); } catch {}
@@ -2081,10 +2110,10 @@ export async function downloadWithProxySegments(options: ProxySegmentedDownloadO
     && Math.abs(receivedTotal - announced) <= EXACT_REPRESENTATION_ROUNDING_TOLERANCE_BYTES
     ? receivedTotal
     : undefined;
-  return downloadWithProxySegmentsOnce(options, withDiskActivity, placeholderSeen ? announced : undefined, knownExactTotal);
+  return downloadWithProxySegmentsOnce(options, withDiskActivity, withDiskPacing, placeholderSeen ? announced : undefined, knownExactTotal);
 }
 
-async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOptions, withDiskActivity: DiskOperation, placeholderTotal?: number, knownTotalBytes?: number): Promise<ProxySegmentedDownloadResult> {
+async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOptions, withDiskActivity: DiskOperation, withDiskPacing: DiskOperation, placeholderTotal?: number, knownTotalBytes?: number): Promise<ProxySegmentedDownloadResult> {
   const proxyPath = String(options.proxyListPath || "").trim();
   if (!proxyPath) {
     return { status: "fallback", reason: "proxy_file_unavailable" };
@@ -2185,6 +2214,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
   let downloadThrottledSince = 0;
   let tempCreated = false;
   let fileHandle: fs.promises.FileHandle | null = null;
+  const latencyProbe = new DiskLatencyProbe(tempPath, sharedDiskLatencyMeter, () => sharedDiskWritePacer.getLimitBps() > 0);
   const updateProgress = (deltaBytes: number, _downloadedBytes: number, totalBytes: number): void => {
     committedProgress = Math.max(0, Math.min(totalBytes, committedProgress + deltaBytes));
     if (deltaBytes > 0) {
@@ -2213,13 +2243,10 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
     const stats: ProxyTransferStats = { busyAnswers: 0, representationAnswers: 0, zeroRunChecks: 0, zeroRunsConfirmed: 0 };
     const otherRepresentationProxies = new Set<string>();
     const activeTransfers = new Set<ActiveSegmentTransfer>();
-    const isThrottled = (): boolean => {
-      if (options.isSpeedLimited ? options.isSpeedLimited() : Boolean(options.throttle)) {
-        return true;
-      }
-      const diskWriteCapBps = sharedDiskWritePacer.getLimitBps();
-      return diskWriteCapBps > 0 && diskWriteCapBps < connections * SLOW_PROXY_BPS_THRESHOLD * 2;
-    };
+    const isThrottled = (): boolean => options.isSpeedLimited ? options.isSpeedLimited() : Boolean(options.throttle);
+    const getLimitedBatchBytes = options.getLimitedBatchBytes
+      ? (): number => options.getLimitedBatchBytes!(connections)
+      : undefined;
     const hasExplicitSlowGuard = options.slowSegmentGraceMs !== undefined || options.slowSegmentMinBps !== undefined;
     const hasExplicitSlowMinBps = options.slowSegmentMinBps !== undefined;
     const allowSlowGuard = (options.isSpeedLimited ? true : !options.throttle) && (hasExplicitSlowGuard || (segmentProxies.length >= 4 && segmentProxies.length > connections));
@@ -2334,6 +2361,9 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
               throttle: options.throttle,
               isSpeedLimited: options.isSpeedLimited,
               withDiskActivity,
+              withDiskPacing,
+              getLimitedBatchBytes,
+              latencyProbe,
               onTrafficBytes: options.onTrafficBytes,
               onTransferWritten: () => {
                 transferDurationMs = Math.max(1, Date.now() - startedAt);
@@ -2353,10 +2383,12 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
           activeTransfers.delete(activeTransfer);
           downloadThrottledSince = 0;
           downloadLastProgressAt = Date.now();
+          const durationMs = transferDurationMs || Math.max(1, Date.now() - startedAt);
           lease.release({
             succeeded: true,
             transferredBytes: outcome.bytes,
-            durationMs: transferDurationMs || Math.max(1, Date.now() - startedAt)
+            durationMs,
+            throttled: activeTransfer.suspendedMs > durationMs * THROTTLED_TRANSFER_SHARE
           });
           lease = null;
 
@@ -2432,10 +2464,16 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
               otherRepresentationProxies.add(proxyEndpointKey(primaryProxy));
             }
           }
-          lease?.release({ succeeded: originError || representationChanged || signal.aborted, reason: proxyFailureCode(error) });
+          const droppedWhileThrottled = !isSlowStall
+            && !(error instanceof SegmentValidationError)
+            && !isDiskError(error)
+            && activeTransfer.suspendedMs >= THROTTLED_DROP_MIN_WAIT_MS
+            && activeTransfer.suspendedMs > (Date.now() - startedAt) * THROTTLED_TRANSFER_SHARE;
+          lease?.release({ succeeded: originError || representationChanged || droppedWhileThrottled || signal.aborted, reason: proxyFailureCode(error) });
           lease = null;
           if (attemptProgress > 0) {
             updateProgress(-attemptProgress, committedProgress - attemptProgress, targetTotalBytes);
+            await latencyProbe.settle();
           }
           if (originError) {
             sharedProxyCoordinator.reportOriginStatus(error.statusCode, overloadKey(target), startedAt);
@@ -2621,6 +2659,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
     if (finalStat.size !== targetTotalBytes) {
       return { status: "fallback", reason: "segment_failed" } as const;
     }
+    await latencyProbe.close();
     await runtimePerformance.measure("proxy.close", () => fileHandle!.close());
     fileHandle = null;
     if (options.signal.aborted) {
@@ -2639,6 +2678,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
     }
     return { status: "fallback", reason: "segment_failed", errorCode: proxyFailureCode(error) };
   } finally {
+    await latencyProbe.close();
     if (fileHandle) {
       await withDiskActivity(() => runtimePerformance.measure("proxy.close", () => fileHandle!.close()));
       fileHandle = null;

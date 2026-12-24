@@ -19,6 +19,7 @@ import { getConversionLogPath } from "./conversion-trace";
 import { getProviderRuntimeSnapshot } from "./debrid";
 import { getWindowsHostDiagnostics } from "./windows-host-diagnostics";
 import type { DownloadManager } from "./download-manager";
+import { resolveItemStatus, resolvePackageActivity } from "../shared/status-format";
 import type { DownloadItem, PackageEntry, UiSnapshot } from "../shared/types";
 
 const DEFAULT_PORT = 9868;
@@ -469,6 +470,8 @@ function summarizeItem(item: DownloadItem): Record<string, unknown> {
     fileName: item.fileName,
     status: item.status,
     fullStatus: item.fullStatus,
+    statusInfo: resolveItemStatus(item),
+    completedAt: item.completedAt ?? null,
     provider: item.provider,
     providerLabel: item.providerLabel || "",
     progress: item.progressPercent,
@@ -498,6 +501,8 @@ function summarizePackage(snapshot: UiSnapshot, pkg: PackageEntry, includeItems:
     outputDir: pkg.outputDir,
     extractDir: pkg.extractDir,
     postProcessLabel: pkg.postProcessLabel || "",
+    postProcess: resolvePackageActivity(pkg) ?? null,
+    extractProgress: pkg.extractProgress ?? null,
     itemCount: pkg.itemIds.length,
     itemCounts: byStatus,
     updatedAt: pkg.updatedAt,

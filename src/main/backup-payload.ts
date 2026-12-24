@@ -116,7 +116,7 @@ export function planBackupImport(parsed: unknown): ImportPlan {
     valid: true,
     restoreDownloads: hasSession,
     message: hasSession
-      ? "Backup wiederhergestellt – App startet automatisch neu…"
+      ? "Backup wiederhergestellt - App startet automatisch neu…"
       : "Einstellungen wiederhergestellt"
   };
 }

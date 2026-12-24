@@ -243,11 +243,11 @@ function buildVerification(
     level = "ERROR";
   }
   if (!samePath && facts.targetExists && !sourceGone) {
-    problems.push("Quelldatei existiert noch (moeglicher halb-fertiger Verschiebevorgang)");
+    problems.push("Quelldatei existiert noch (möglicher halb-fertiger Verschiebevorgang)");
     level = "ERROR";
   }
   if (level === "INFO" && dirReadFailed) {
-    problems.push("Zielverzeichnis nicht lesbar — Schreibweise nicht verifiziert");
+    problems.push("Zielverzeichnis nicht lesbar - Schreibweise nicht verifiziert");
     level = "WARN";
   }
 

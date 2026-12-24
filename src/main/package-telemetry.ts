@@ -1,5 +1,9 @@
+import { resolveItemStatus } from "../shared/status-format";
+import { isDiskSpaceErrorText } from "./disk-space-error";
+import type { ItemStatusInfo, ItemStatusReason } from "../shared/status-model";
 import type {
   ArchiveOperationMetric,
+  DownloadItem,
   FailurePhase,
   PackageResult,
   PackageResultStatus,
@@ -93,7 +97,7 @@ export function projectPackageFailureCategory(failurePhase: FailurePhase, detail
   if (/\boffline\b|not[\s_-]*found|nicht[\s_-]*gefunden|dead[\s_-]*link|http\s*404/.test(normalized)) {
     return "Offline";
   }
-  if (/\benospc\b|disk[\s_-]*full|no[\s_-]+space[\s_-]+left|not[\s_-]+enough[\s_-]+(?:disk[\s_-]+)?space|insufficient[\s_-]+(?:disk[\s_-]+)?space|speicherplatz|datenträger[^\n]*voll/.test(normalized)) {
+  if (isDiskSpaceErrorText(normalized) || /\benospc\b|disk[\s_-]*full|no[\s_-]+space[\s_-]+left|not[\s_-]+enough[\s_-]+(?:disk[\s_-]+)?space|insufficient[\s_-]+(?:disk[\s_-]+)?space|speicherplatz|datenträger[^\n]*voll/.test(normalized)) {
     return "Speicherplatz";
   }
   if (/\beacces\b|\beperm\b|permission|access[\s_-]*denied|zugriff[^\n]*verweigert|berechtigung/.test(normalized)) {
@@ -108,6 +112,27 @@ export function projectPackageFailureCategory(failurePhase: FailurePhase, detail
   if (failurePhase === "cleanup") return "Cleanup";
   if (failurePhase === "postprocess") return "Nachbearbeitung";
   return "Unbekannt";
+}
+
+const downloadReasonCategories: Partial<Record<ItemStatusReason, PackageFailureCategory>> = {
+  connection: "Netzwerk",
+  network: "Netzwerk",
+  no_data: "Netzwerk",
+  timeout: "Timeout",
+  offline_part: "Offline",
+  offline_package: "Offline",
+  offline_related: "Offline"
+};
+
+function typedDownloadCategory(info: ItemStatusInfo): PackageFailureCategory | undefined {
+  if (info.phase === "offline" || info.http === 404 || info.http === 410) return "Offline";
+  if (info.phase === "waiting_disk_space") return "Speicherplatz";
+  return info.reason ? downloadReasonCategories[info.reason] : undefined;
+}
+
+function downloadFailureCategory(item: DownloadItem): PackageFailureCategory {
+  return typedDownloadCategory(resolveItemStatus(item))
+    ?? projectPackageFailureCategory("download", item.lastError || item.fullStatus);
 }
 
 function classifyStatus(
@@ -177,9 +202,7 @@ export function finalizePackageResult(telemetry: PackageTelemetry): PackageResul
   const remuxFailures = Math.max(failedRemuxOperations, audioStripFailures);
   const cleanupErrorCategory = String(telemetry.cleanupErrorCategory ?? packageEntry.cleanupErrorCategory ?? "").trim();
   const postProcessErrorCategory = String(telemetry.postProcessErrorCategory ?? packageEntry.postProcessErrorCategory ?? "").trim();
-  const downloadFailureCategories = failedDownloads.map((item) =>
-    projectPackageFailureCategory("download", item.lastError || item.fullStatus)
-  );
+  const downloadFailureCategories = failedDownloads.map(downloadFailureCategory);
   const offlineFailures = downloadFailureCategories.filter((category) => category === "Offline").length;
   const cleanupFailures = cleanupErrorCategory ? 1 : 0;
   const postProcessFailures = postProcessErrorCategory ? 1 : 0;
@@ -208,7 +231,7 @@ export function finalizePackageResult(telemetry: PackageTelemetry): PackageResul
     remuxOperations,
     audioStripFailures,
     archiveOperations,
-    failedDownloads.map((item) => item.lastError || item.fullStatus)
+    failedDownloads.map((item, index) => item.lastError || item.fullStatus ? downloadFailureCategories[index] : "")
   );
 
   return {

@@ -154,13 +154,13 @@ function pushHints(diagnostics: WindowsHostDiagnostics): void {
     diagnostics.assessmentHints.push("Kernel-Power 41 mit BugcheckCode 0 deutet eher auf Freeze, Watchdog oder harten Reset als auf einen sauber erfassten klassischen BSOD hin.");
   }
   if (diagnostics.recentWerKernel.some((entry) => /watchdog/i.test(entry.message))) {
-    diagnostics.assessmentHints.push("WER-Kernel meldet WATCHDOG-Live-Dumps. Das spricht eher fuer Kernel-, Treiber- oder Hardware-Stalls als fuer einen normalen User-Mode-App-Crash.");
+    diagnostics.assessmentHints.push("WER-Kernel meldet WATCHDOG-Live-Dumps. Das spricht eher für Kernel-, Treiber- oder Hardware-Stalls als für einen normalen User-Mode-App-Crash.");
   }
   if (diagnostics.recentAppCrashes.length === 0) {
-    diagnostics.assessmentHints.push("Keine passenden Application-Error- oder Windows-Error-Reporting-Eintraege fuer den Downloader/Electron in den letzten Tagen gefunden.");
+    diagnostics.assessmentHints.push("Keine passenden Application-Error- oder Windows-Error-Reporting-Einträge für den Downloader/Electron in den letzten Tagen gefunden.");
   }
   if (diagnostics.recentMinidumps.length === 0) {
-    diagnostics.assessmentHints.push("Keine aktuellen Minidumps gefunden. Falls der Server erneut abstuerzt, sollte geprueft werden, ob Windows den Dump wirklich schreiben darf.");
+    diagnostics.assessmentHints.push("Keine aktuellen Minidumps gefunden. Falls der Server erneut abstürzt, sollte geprüft werden, ob Windows den Dump wirklich schreiben darf.");
   }
 }
 
@@ -303,7 +303,7 @@ export function getWindowsHostDiagnostics(forceRefresh = false): WindowsHostDiag
 
   const diagnostics = createEmptyDiagnostics();
   if (process.platform !== "win32") {
-    diagnostics.assessmentHints.push("Windows-Host-Diagnose ist nur unter Windows verfuegbar.");
+    diagnostics.assessmentHints.push("Windows-Host-Diagnose ist nur unter Windows verfügbar.");
     cachedAt = Date.now();
     cachedValue = diagnostics;
     return diagnostics;
@@ -316,7 +316,7 @@ export function getWindowsHostDiagnostics(forceRefresh = false): WindowsHostDiag
     return loaded;
   } catch (error) {
     diagnostics.errors.push(String(error instanceof Error ? error.message : error));
-    diagnostics.assessmentHints.push("Host-Diagnose konnte nicht vollstaendig geladen werden.");
+    diagnostics.assessmentHints.push("Host-Diagnose konnte nicht vollständig geladen werden.");
     cachedAt = Date.now();
     cachedValue = diagnostics;
     return diagnostics;
@@ -337,7 +337,7 @@ export function getWindowsHostDiagnosticsAsync(forceRefresh = false): Promise<Wi
       .then(fromRaw, (error) => {
         const diagnostics = createEmptyDiagnostics();
         diagnostics.errors.push(String(error instanceof Error ? error.message : error));
-        diagnostics.assessmentHints.push("Host-Diagnose konnte nicht vollstaendig geladen werden.");
+        diagnostics.assessmentHints.push("Host-Diagnose konnte nicht vollständig geladen werden.");
         return diagnostics;
       })
       .then((diagnostics) => {

@@ -1,6 +1,7 @@
-import type { AudioStripSummary, DebridProvider } from "../shared/types";
+import type { AppLanguage, AudioStripSummary, DebridProvider } from "../shared/types";
 import { extractHosterFromUrl } from "../shared/hoster";
 import { hosterIconSources } from "./hoster-icons";
+import { withPlainDashes } from "./message-text";
 
 export const providerLabels: Record<DebridProvider, string> = {
   realdebrid: "Real-Debrid",
@@ -73,16 +74,33 @@ export function formatHosterLabel(hoster: string): { compact: string; title: str
   return { compact: hoster, title: hoster };
 }
 
-export function formatAudioStripSummary(summary: AudioStripSummary): { text: string; tooltip: string; attention: boolean } {
+const AUDIO_ACTION_LABELS: Record<string, [string, string]> = {
+  remuxed: ["eine Tonspur behalten", "one audio track kept"],
+  "kept-single": ["nur eine Tonspur vorhanden", "only one audio track"],
+  "skipped-no-german": ["keine deutsche Tonspur erkannt", "no German audio track found"],
+  "skipped-no-audio": ["keine Tonspur gefunden", "no audio track found"],
+  "skipped-no-space": ["zu wenig freier Speicher", "not enough free disk space"],
+  "skipped-no-tool": ["ffmpeg fehlt", "ffmpeg missing"],
+  error: ["Fehler", "error"],
+  aborted: ["abgebrochen", "cancelled"]
+};
+
+export function formatAudioStripSummary(summary: AudioStripSummary, language: AppLanguage = "de"): { text: string; tooltip: string; attention: boolean } {
+  const t = (german: string, english: string): string => language === "en" ? english : german;
   const parts: string[] = [];
   const ok = summary.remuxed + summary.keptSingle;
   if (ok > 0) parts.push(`${ok} OK`);
-  if (summary.skippedNoGerman > 0) parts.push(`${summary.skippedNoGerman} ohne DE-Tag`);
-  if (summary.skippedNoTool > 0) parts.push("ffmpeg fehlt");
-  if (summary.failed > 0) parts.push(`${summary.failed} Fehler`);
+  if (summary.skippedNoGerman > 0) parts.push(t(`${summary.skippedNoGerman} ohne DE-Tag`, `${summary.skippedNoGerman} without DE tag`));
+  if (summary.skippedNoTool > 0) parts.push(t("ffmpeg fehlt", "ffmpeg missing"));
+  if (summary.failed > 0) parts.push(t(`${summary.failed} Fehler`, `${summary.failed} ${summary.failed === 1 ? "error" : "errors"}`));
+  const fileLine = (entry: AudioStripSummary["files"][number]): string => {
+    const action = AUDIO_ACTION_LABELS[entry.action];
+    const details = [withPlainDashes(entry.reason), entry.languages ? `${t("Spuren", "tracks")}: ${entry.languages}` : ""].filter(Boolean).join(", ");
+    return `${entry.name}: ${action ? t(action[0], action[1]) : entry.action}${details ? ` (${details})` : ""}`;
+  };
   return {
-    text: `Tonspur: ${parts.join(" · ") || "—"}`,
-    tooltip: summary.files.map((entry) => `${entry.name}: ${entry.action} (${entry.reason}${entry.languages ? `, Spuren: ${entry.languages}` : ""})`).join("\n"),
+    text: `${t("Tonspur", "Audio")}: ${parts.join(" · ") || t("keine Datei bearbeitet", "no file processed")}`,
+    tooltip: summary.files.map(fileLine).join("\n"),
     attention: summary.skippedNoGerman > 0 || summary.skippedNoTool > 0 || summary.failed > 0
   };
 }

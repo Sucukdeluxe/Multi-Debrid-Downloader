@@ -166,7 +166,7 @@ describe("deferred post-processing archive cleanup and remux concurrency", () =>
     mockedProcess.mockImplementation(async () => {
       active += 1;
       peakActive = Math.max(peakActive, active);
-      if (Object.values(session.packages).some((pkg: any) => pkg.postProcessLabel === "Tonspur-Bereinigung (Warteschlange)")) {
+      if (Object.values(session.packages).some((pkg: any) => pkg.postProcess?.phase === "audio_queued")) {
         sawQueuedLabel = true;
       }
       await new Promise((resolve) => setTimeout(resolve, 60));
@@ -266,7 +266,7 @@ describe("deferred post-processing archive cleanup and remux concurrency", () =>
 
     expect(spy).toHaveBeenCalledWith("wait1");
     expect(internals.packageDiskRetryAfterByPackage.has("wait1")).toBe(false);
-    expect(session.items.w1.fullStatus).toBe("Entpacken - Ausstehend");
+    expect(session.items.w1.statusInfo).toEqual({ phase: "extract_queued" });
   });
 
   it("checks disk reserve before calling debrid unrestrict", async () => {
@@ -353,7 +353,7 @@ describe("deferred post-processing archive cleanup and remux concurrency", () =>
     await internals.processItem(active);
 
     expect(unrestrictSpy).not.toHaveBeenCalled();
-    expect(session.items.f1.fullStatus).toBe("Warte auf Festplatte");
+    expect(session.items.f1.statusInfo).toEqual(expect.objectContaining({ phase: "waiting_disk_space" }));
   });
 
   it("retries transient disk capacity errors during audio cleanup instead of failing immediately", async () => {
@@ -520,8 +520,11 @@ describe("deferred post-processing archive cleanup and remux concurrency", () =>
     fs.utimesSync(freshTemp, future, future);
 
     const staleRecovery = fs.mkdtempSync(path.join(os.tmpdir(), "mdd-rar-recovery-stale-"));
-    roots.push(staleRecovery);
-    fs.utimesSync(staleRecovery, past, past);
+    const recentRecovery = fs.mkdtempSync(path.join(os.tmpdir(), "mdd-rar-recovery-recent-"));
+    roots.push(staleRecovery, recentRecovery);
+    const beforeYesterday = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    fs.utimesSync(staleRecovery, beforeYesterday, beforeYesterday);
+    fs.utimesSync(recentRecovery, past, past);
 
     const session = emptySession();
     const manager = new DownloadManager(
@@ -544,6 +547,7 @@ describe("deferred post-processing archive cleanup and remux concurrency", () =>
     expect(fs.existsSync(staleTemp)).toBe(false);
     expect(fs.existsSync(freshTemp)).toBe(true);
     expect(fs.existsSync(staleRecovery)).toBe(false);
+    expect(fs.existsSync(recentRecovery)).toBe(true);
   });
 
   it("pauses new post-process extraction slots while 6 or more packages wait for audio cleanup", async () => {

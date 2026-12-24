@@ -1,10 +1,10 @@
 import { memo, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactElement } from "react";
-import type { DownloadItem } from "../../../shared/types";
+import type { PackageStatusSummary } from "../../../shared/status-format";
+import type { AppLanguage, AudioStripSummary, DownloadItem } from "../../../shared/types";
 import {
   compactProviderLabels,
   compactDownloadServiceLabel,
   extractHoster,
-  formatAudioStripSummary,
   formatDateTime,
   formatHosterLabel,
   formatSpeedMbps,
@@ -12,7 +12,11 @@ import {
   normalizeDownloadServiceLabel,
   providerLabels
 } from "../../download-format";
+import { useStatusLanguage } from "../../status-language";
+import { combinePackageProgress, measurePackageDownload } from "../../package-progress";
 import type { DownloadPackageRow } from "./downloads-model";
+import { buildPackageStatusSummary } from "./package-status";
+import { getPackageStatusView, ItemStatusCell, PackageProgressCell, StatusCell, type StatusView } from "./StatusCell";
 
 export type DownloadSortColumn = "name" | "size" | "hoster" | "progress" | "service" | "availability";
 
@@ -35,8 +39,6 @@ type HosterLabel = ReturnType<typeof formatHosterLabel>;
 const CACHE_ENTRY_LIMIT = 4_000;
 const hosterLabelCache = new Map<string, HosterLabel>();
 const singleHosterLabelsCache = new Map<string, HosterLabel[]>();
-const compactStatusCache = new Map<string, string>();
-const statusTitleCache = new Map<string, string>();
 const serviceLabelCache = new Map<string, { full: string; compact: string }>();
 const dateTimeMinuteCache = new Map<number, string>();
 const gridTemplateOrderCache = new WeakMap<readonly string[], string>();
@@ -46,32 +48,6 @@ const METER_PROGRESS_STYLES: readonly CSSProperties[] = Array.from(
   { length: 101 },
   (_, value) => ({ "--downloads-progress": `${value}%` } as CSSProperties)
 );
-
-const DISPLAYED_STATUS_KEEP_RE = /^(?:Entpacken|Entpackt|Entpack-Fehler|Fertig)\b/i;
-const RUNTIME_WAIT_RE = /^(Starte\.\.\.|Starting\.\.\.|Warte auf Daten|Waiting for data|Warte auf Festplatte|Waiting for disk)(?:\s+\([^)]*\))?$/i;
-const LINK_CONVERT_RE = /Link wird umgewandelt/i;
-const DOWNLOAD_RUNNING_DE_RE = /Download läuft\b/i;
-const DOWNLOAD_RUNNING_EN_RE = /Download running\b/i;
-const PASSWORD_FOUND_DE_RE = /^Passwort gefunden\b/i;
-const PASSWORD_FOUND_EN_RE = /^Password found\b/i;
-const PASSWORD_CRACKING_RE = /^(Passwort knacken|Cracking password):?\s*(\d+)%\s*(?:\((\d+\/\d+)\))?/i;
-const EXTRACT_ERR_DELETED_RE = /^Entpack-Fehler - gelöscht\b/i;
-const EXTRACT_ERR_DE_RE = /^Entpack-Fehler\b/i;
-const EXTRACT_ERR_EN_RE = /^Extraction error\b/i;
-const EXTRACT_PENDING_RE = /^(Entpacken|Extracting)\s*-\s*(Ausstehend|Pending|Warten auf Parts|Waiting for parts)/i;
-const EXTRACTING_DE_RE = /Entpacken\s+(\d+)%(?:\s*(\(\d+\/\d+(?:\s*·\s*\d+%)?\)))?/i;
-const EXTRACTING_EN_RE = /Extracting\s+(\d+)%(?:\s*(\(\d+\/\d+(?:\s*·\s*\d+%)?\)))?/i;
-const FINALIZING_RE = /^(Finalisieren|Finalizing)\b/i;
-const FINALIZING_FRACTION_RE = /\(([^)]*)\)/;
-const FINALIZING_PERCENT_RE = /-\s*(-?\d+(?:\.\d+)?)%/;
-const TITLE_DURATION_RE = /\s*·\s*\d+\s*s(?=\s*(?:·|$))/g;
-const TITLE_FRACTION_RE = /\s*\(\d+\/\d+\)/g;
-const TITLE_PERCENT_RE = /\s*[-:]?\s*-?\d+(?:[.,]\d+)?\s*%/g;
-const TITLE_MULTI_SPACE_RE = /[ \t]{2,}/g;
-const EXTRACT_PROGRESS_PREFIX_RE = /^Entpacken(?:\s*-\s*|\s+)(\d+)%/;
-const EXTRACT_ARCHIVE_PATH_RE = /(?:^|[\\/])[^\\/]+\.(?:rar|zip|7z|tar|gz|bz2|xz)(?:\.\d+)?$/i;
-const EXTRACT_PENDING_DE_RE = /^Entpacken\s*-\s*Ausstehend\b/i;
-const EXTRACT_PERCENT_RE = /Entpacken(?:\s*-\s*|\s+)\d+%/i;
 
 function cachedFormatHosterLabel(hoster: string): HosterLabel {
   const cached = hosterLabelCache.get(hoster);
@@ -254,69 +230,8 @@ export interface DownloadColumnPointerInput {
   preventDefault: () => void;
 }
 
-function displayedStatus(item: DownloadItem, sessionRunning: boolean): string {
-  const value = item.fullStatus.trim();
-  if (value === "" || value === "Wartet") return "";
-  if (sessionRunning) return value;
-  if (item.status !== "queued" && item.status !== "reconnect_wait") return value;
-  if (value === "Paket gestoppt") return value;
-  if (DISPLAYED_STATUS_KEEP_RE.test(value)) return value;
-  return "";
-}
-
 function progress(value: number): number {
   return Math.max(0, Math.min(100, Math.round(value || 0)));
-}
-
-function computeCompactDownloadStatus(status: string): string {
-  const runtimeWait = status.match(RUNTIME_WAIT_RE);
-  if (runtimeWait) return runtimeWait[1];
-  if (LINK_CONVERT_RE.test(status)) return "Umwandeln";
-  if (DOWNLOAD_RUNNING_DE_RE.test(status)) return "Download läuft";
-  if (DOWNLOAD_RUNNING_EN_RE.test(status)) return "Download running";
-  if (PASSWORD_FOUND_DE_RE.test(status)) return "Passwort gefunden";
-  if (PASSWORD_FOUND_EN_RE.test(status)) return "Password found";
-  const passwordCracking = status.match(PASSWORD_CRACKING_RE);
-  if (passwordCracking) {
-    return `${passwordCracking[1]}: ${passwordCracking[2]}%${passwordCracking[3] ? ` (${passwordCracking[3]})` : ""}`;
-  }
-  if (EXTRACT_ERR_DELETED_RE.test(status)) return "Entpack-Fehler - gelöscht";
-  if (EXTRACT_ERR_DE_RE.test(status)) return "Entpack-Fehler";
-  if (EXTRACT_ERR_EN_RE.test(status)) return "Extraction error";
-  const extractionPending = status.match(EXTRACT_PENDING_RE);
-  if (extractionPending) return `${extractionPending[1]} - ${extractionPending[2]}`;
-  const extracting = status.match(EXTRACTING_DE_RE);
-  if (extracting) return `Entpacken - ${extracting[1]}%${extracting[2] ? ` ${extracting[2]}` : ""}`;
-  const extractingEnglish = status.match(EXTRACTING_EN_RE);
-  if (extractingEnglish) return `Extracting - ${extractingEnglish[1]}%${extractingEnglish[2] ? ` ${extractingEnglish[2]}` : ""}`;
-  const finalizing = status.match(FINALIZING_RE);
-  if (finalizing) {
-    const fraction = status.match(FINALIZING_FRACTION_RE);
-    if (fraction) {
-      const values = fraction[1].split("/");
-      if (values.length !== 2 || values.some((part) => !part.trim())) return finalizing[1];
-      const current = Number(values[0]);
-      const total = Number(values[1]);
-      if (Number.isFinite(current) && Number.isFinite(total) && total > 0) return `${finalizing[1]} - ${progress((current / total) * 100)}%`;
-      return finalizing[1];
-    }
-    const percentage = status.match(FINALIZING_PERCENT_RE);
-    if (percentage) return `${finalizing[1]} - ${progress(Number(percentage[1]))}%`;
-    return finalizing[1];
-  }
-  return status;
-}
-
-export function compactDownloadStatus(value: string): string {
-  if (!value) return "";
-  const status = value.trim();
-  if (!status) return "";
-  const cached = compactStatusCache.get(status);
-  if (cached !== undefined) return cached;
-  const computed = computeCompactDownloadStatus(status);
-  if (compactStatusCache.size >= CACHE_ENTRY_LIMIT) compactStatusCache.clear();
-  compactStatusCache.set(status, computed);
-  return computed;
 }
 
 function DownloadMeter({ value, text }: { value: number; text: string }): ReactElement {
@@ -341,39 +256,6 @@ function DownloadMeter({ value, text }: { value: number; text: string }): ReactE
       <span className="downloads-meter-fill" />
       <b aria-hidden="true" className="downloads-meter-label is-track">{text}</b>
       <span aria-hidden="true" className="downloads-meter-filled-clip"><b className="downloads-meter-label is-filled">{text}</b></span>
-    </span>
-  );
-}
-
-export function downloadStatusTitle(status: string, title?: string): string {
-  const source = FINALIZING_RE.test(status) ? compactDownloadStatus(status) : title || status;
-  if (!source) return "";
-  const cached = statusTitleCache.get(source);
-  if (cached !== undefined) return cached;
-  const computed = source.includes("\n")
-    ? source.split("\n").map((line) => line
-      .replace(TITLE_DURATION_RE, "")
-      .replace(TITLE_FRACTION_RE, "")
-      .replace(TITLE_PERCENT_RE, "")
-      .replace(TITLE_MULTI_SPACE_RE, " ")
-      .trim()).join("\n")
-    : source
-      .replace(TITLE_DURATION_RE, "")
-      .replace(TITLE_FRACTION_RE, "")
-      .replace(TITLE_PERCENT_RE, "")
-      .replace(TITLE_MULTI_SPACE_RE, " ")
-      .trim();
-  if (statusTitleCache.size >= CACHE_ENTRY_LIMIT) statusTitleCache.clear();
-  statusTitleCache.set(source, computed);
-  return computed;
-}
-
-function DownloadStatusCell({ status, title }: { status: string; title?: string }): ReactElement {
-  const visibleStatus = compactDownloadStatus(status);
-  const statusTitle = downloadStatusTitle(status, title);
-  return (
-    <span aria-label={visibleStatus} className="downloads-cell downloads-status-cell" title={statusTitle}>
-      <span aria-hidden="true" className="downloads-status-full">{visibleStatus}</span>
     </span>
   );
 }
@@ -419,15 +301,7 @@ function itemCell(item: DownloadItem, column: string, sessionRunning: boolean): 
     return <DownloadServiceCell label={full} />;
   }
   if (column === "prio") return <span className="downloads-cell" />;
-  if (column === "status") {
-    const displayStatus = displayedStatus(item, sessionRunning);
-    const retrySuffix = item.retries > 0 ? ` (R${item.retries})` : "";
-    const error = item.lastError.trim();
-    const statusTitle = displayStatus
-      ? error && error !== displayStatus && !displayStatus.includes(error) ? `${displayStatus}${retrySuffix}\n${error}` : `${displayStatus}${retrySuffix}`
-      : error;
-    return <DownloadStatusCell status={displayStatus} title={statusTitle} />;
-  }
+  if (column === "status") return <ItemStatusCell item={item} sessionRunning={sessionRunning} />;
   if (column === "speed") return <span className="downloads-cell">{item.speedBps > 0 ? formatSpeedMbps(item.speedBps) : ""}</span>;
   if (column === "availability") {
     const effectiveStatus = effectiveItemOnlineStatus(item);
@@ -477,11 +351,37 @@ export function ItemRowContent({ item, selected, sessionRunning = true, columnOr
   );
 }
 
+function sameFields(a: object | undefined, b: object | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  if (keys.length !== Object.keys(right).length) return false;
+  return keys.every((key) => {
+    const value = left[key];
+    const other = right[key];
+    if (Array.isArray(value) && Array.isArray(other)) return value.length === other.length && value.every((entry, index) => entry === other[index]);
+    return value === other;
+  });
+}
+
+function sameAudioStripSummary(a: AudioStripSummary | undefined, b: AudioStripSummary | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.at === b.at
+    && a.remuxed === b.remuxed
+    && a.keptSingle === b.keptSingle
+    && a.skippedNoGerman === b.skippedNoGerman
+    && a.skippedNoTool === b.skippedNoTool
+    && a.failed === b.failed
+    && a.files.length === b.files.length;
+}
+
 function areItemsVisuallyEqual(a: DownloadItem, b: DownloadItem): boolean {
   if (a === b) return true;
   return a.id === b.id
     && a.packageId === b.packageId
-    && a.updatedAt === b.updatedAt
     && a.status === b.status
     && a.fileName === b.fileName
     && a.url === b.url
@@ -490,6 +390,7 @@ function areItemsVisuallyEqual(a: DownloadItem, b: DownloadItem): boolean {
     && a.providerAccountId === b.providerAccountId
     && a.providerAccountLabel === b.providerAccountLabel
     && a.fullStatus === b.fullStatus
+    && sameFields(a.statusInfo, b.statusInfo)
     && a.lastError === b.lastError
     && a.onlineStatus === b.onlineStatus
     && a.progressPercent === b.progressPercent
@@ -511,238 +412,45 @@ export function areItemRowPropsEqual(previous: ItemRowProps, next: ItemRowProps)
 
 export const ItemRow = memo(ItemRowContent, areItemRowPropsEqual);
 
-export function getPackageProgress(
-  row: DownloadPackageRow,
-  precomputedSizeProgress?: { downloaded: number; total: number; value: number }
-): { done: number; failed: number; offline: number; cancelled: number; total: number; value: number } {
-  let done = Math.max(0, Number(row.package.cleanedCompletedItemCount || 0));
-  let failed = 0;
-  let offline = 0;
-  let cancelled = 0;
-  let extracted = Math.max(0, Number(row.package.cleanedExtractedItemCount || 0));
-  let extracting = false;
-  let activeProgress = 0;
-  let extractingProgress = 0;
-  for (const item of row.allItems) {
-    if (item.status === "completed") done += 1;
-    else if (item.status === "failed") {
-      failed += 1;
-      if (item.onlineStatus === "offline") offline += 1;
-    } else if (item.status === "cancelled") cancelled += 1;
-    const fullStatus = item.fullStatus || "";
-    if (fullStatus.startsWith("Entpackt")) {
-      extracted += 1;
-    } else if (fullStatus.startsWith("Entpacken")) {
-      extracting = true;
-      const match = fullStatus.match(/^Entpacken(?:\s*-\s*|\s+)(\d+)%/);
-      if (match) extractingProgress += Number(match[1]) / 100;
-    }
-    if (item.status === "downloading" || (item.status === "queued" && (item.progressPercent || 0) > 0)) {
-      activeProgress += (item.progressPercent || 0) / 100;
-    }
-  }
-  const total = Math.max(1, Math.max(0, Number(row.package.cleanedCompletedItemCount || 0)) + row.allItems.length);
-  const allDownloaded = done + failed + cancelled >= total;
-  const allExtracted = extracted >= total;
-  const useExtractSplit = extracting || row.package.status === "extracting" || (allDownloaded && !allExtracted && done > 0 && extracted > 0 && failed === 0 && cancelled === 0);
-  const sizeProgress = precomputedSizeProgress ?? getPackageSizeProgress(row);
-  const downloadRatio = sizeProgress.total > 0
-    ? Math.max(0, Math.min(1, sizeProgress.downloaded / sizeProgress.total))
-    : Math.max(0, Math.min(1, (done + activeProgress) / total));
-  const downloadProgress = Math.min(useExtractSplit ? 50 : 100, Math.floor(downloadRatio * (useExtractSplit ? 50 : 100)));
-  const extractionProgress = Math.min(50, Math.floor(((extracted + extractingProgress) / total) * 50));
-  const value = Math.min(100, useExtractSplit ? downloadProgress + extractionProgress : downloadProgress);
-  return { done, failed: failed - offline, offline, cancelled, total, value };
-}
-
-export function getPackageSizeProgress(row: DownloadPackageRow): { downloaded: number; total: number; value: number } {
-  let downloaded = Math.max(0, Number(row.package.cleanedDownloadedBytes || 0));
-  let total = Math.max(0, Number(row.package.cleanedTotalBytes || 0));
-  for (const item of row.allItems) {
-    downloaded += item.downloadedBytes;
-    total += item.totalBytes || item.downloadedBytes || 0;
-  }
-  return { downloaded, total, value: total > 0 ? progress((downloaded / total) * 100) : 0 };
-}
-
 interface PackageDerivedData {
-  sizeProgress: { downloaded: number; total: number; value: number };
-  stats: { done: number; failed: number; offline: number; cancelled: number; total: number; value: number };
+  downloadedBytes: number;
+  totalBytes: number;
+  downloadPercent: number;
+  progressPercent: number;
   availability: AvailabilitySummary;
   hasCheckingOnline: boolean;
   hosterLabels: HosterLabel[];
   serviceLabel: string;
-  status: string;
-  statusTitle: string;
+  statusSummary: PackageStatusSummary;
 }
 
 const packageDerivedDataCache = new WeakMap<DownloadPackageRow, PackageDerivedData>();
+const packageStatusViewCache = new WeakMap<DownloadPackageRow, Partial<Record<AppLanguage, StatusView>>>();
 
 function computePackageDerivedData(row: DownloadPackageRow): PackageDerivedData {
   const entry = row.package;
   const allItems = row.allItems;
-  const visibleItems = row.items;
-  const sameItems = visibleItems === allItems;
-
-  let downloaded = Math.max(0, Number(entry.cleanedDownloadedBytes || 0));
-  let totalBytes = Math.max(0, Number(entry.cleanedTotalBytes || 0));
-  let done = Math.max(0, Number(entry.cleanedCompletedItemCount || 0));
-  let failed = 0;
-  let offline = 0;
-  let cancelled = 0;
-  let extracted = Math.max(0, Number(entry.cleanedExtractedItemCount || 0));
-  let extracting = false;
-  let activeProgress = 0;
-  let extractingProgress = 0;
-  let onlineCount = 0;
-  let offlineOnlineCount = 0;
-  let hasCheckingOnline = false;
-  let extractFailure: DownloadItem | undefined;
-  let allExtractFailuresDeleted = true;
-  let waitsForDisk = false;
-  let allItemsFinished = allItems.length > 0;
-  let hasWaitingExtractionItem = false;
-  let hasActiveDownloadItems = false;
-
-  const hosterSet = new Set<string>();
-  const providerList: string[] = [];
-
-  for (let i = 0; i < allItems.length; i += 1) {
-    const item = allItems[i];
-    downloaded += item.downloadedBytes;
-    totalBytes += item.totalBytes || item.downloadedBytes || 0;
-
-    const itemStatus = item.status;
-    if (itemStatus === "completed") {
-      done += 1;
-    } else if (itemStatus === "failed") {
-      failed += 1;
-      if (item.onlineStatus === "offline") offline += 1;
-    } else if (itemStatus === "cancelled") {
-      cancelled += 1;
-    } else {
-      allItemsFinished = false;
-    }
-
-    const fullStatus = item.fullStatus || "";
-    if (fullStatus.startsWith("Entpackt")) {
-      extracted += 1;
-    } else if (fullStatus.startsWith("Entpacken")) {
-      extracting = true;
-      const match = fullStatus.match(EXTRACT_PROGRESS_PREFIX_RE);
-      if (match) extractingProgress += Number(match[1]) / 100;
-    }
-
-    if (itemStatus === "downloading" || (itemStatus === "queued" && (item.progressPercent || 0) > 0)) {
-      activeProgress += (item.progressPercent || 0) / 100;
-    }
-
-    const effOnline = effectiveItemOnlineStatus(item);
-    if (effOnline === "online") onlineCount += 1;
-    else if (effOnline === "offline") offlineOnlineCount += 1;
-    if (!hasCheckingOnline && item.onlineStatus === "checking") hasCheckingOnline = true;
-
-    if (EXTRACT_ERR_DE_RE.test(fullStatus)) {
-      if (!extractFailure) extractFailure = item;
-      if (allExtractFailuresDeleted && !EXTRACT_ERR_DELETED_RE.test(fullStatus)) {
-        allExtractFailuresDeleted = false;
-      }
-    }
-    if (!waitsForDisk && fullStatus && compactDownloadStatus(fullStatus) === "Warte auf Festplatte") {
-      waitsForDisk = true;
-    }
-    if (!hasWaitingExtractionItem && itemStatus === "completed" && EXTRACT_PENDING_DE_RE.test(fullStatus)) {
-      hasWaitingExtractionItem = true;
-    }
-
-    if (sameItems) {
-      if (!hasActiveDownloadItems && (itemStatus === "downloading" || itemStatus === "validating")) {
-        hasActiveDownloadItems = true;
-      }
-      const hoster = extractHoster(item.url);
-      if (hoster) hosterSet.add(hoster);
-      const providerLabel = item.providerLabel || (item.provider ? providerLabels[item.provider] : "");
-      if (providerLabel) providerList.push(providerLabel);
-    }
+  const hosters = new Set<string>();
+  const providers = new Set<string>();
+  for (const item of allItems) {
+    const hoster = extractHoster(item.url);
+    if (hoster) hosters.add(hoster);
+    const providerLabel = item.providerLabel || (item.provider ? providerLabels[item.provider] : "");
+    if (providerLabel) providers.add(providerLabel);
   }
-
-  if (!sameItems) {
-    for (let i = 0; i < visibleItems.length; i += 1) {
-      const item = visibleItems[i];
-      if (!hasActiveDownloadItems && (item.status === "downloading" || item.status === "validating")) {
-        hasActiveDownloadItems = true;
-      }
-      const hoster = extractHoster(item.url);
-      if (hoster) hosterSet.add(hoster);
-      const providerLabel = item.providerLabel || (item.provider ? providerLabels[item.provider] : "");
-      if (providerLabel) providerList.push(providerLabel);
-    }
-  }
-
-  const sizeProgress = { downloaded, total: totalBytes, value: totalBytes > 0 ? progress((downloaded / totalBytes) * 100) : 0 };
-  const totalCount = Math.max(1, Math.max(0, Number(entry.cleanedCompletedItemCount || 0)) + allItems.length);
-  const allDownloaded = done + failed + cancelled >= totalCount;
-  const allExtracted = extracted >= totalCount;
-  const useExtractSplit = extracting || entry.status === "extracting" || (allDownloaded && !allExtracted && done > 0 && extracted > 0 && failed === 0 && cancelled === 0);
-  const downloadRatio = sizeProgress.total > 0
-    ? Math.max(0, Math.min(1, sizeProgress.downloaded / sizeProgress.total))
-    : Math.max(0, Math.min(1, (done + activeProgress) / totalCount));
-  const downloadProgress = Math.min(useExtractSplit ? 50 : 100, Math.floor(downloadRatio * (useExtractSplit ? 50 : 100)));
-  const extractionProgress = Math.min(50, Math.floor(((extracted + extractingProgress) / totalCount) * 50));
-  const value = Math.min(100, useExtractSplit ? downloadProgress + extractionProgress : downloadProgress);
-  const stats = { done, failed: failed - offline, offline, cancelled, total: totalCount, value };
-
-  const availTotal = allItems.length;
-  const availState: AvailabilityState = availTotal > 0 && onlineCount === availTotal
-    ? "online"
-    : availTotal > 0 && offlineOnlineCount === availTotal
-      ? "offline"
-      : onlineCount > 0 && offlineOnlineCount > 0
-        ? "partial"
-        : "checking";
-  const availability: AvailabilitySummary = {
-    online: onlineCount,
-    offline: offlineOnlineCount,
-    total: availTotal,
-    state: availState
-  };
-
-  let hosterLabels: HosterLabel[];
-  if (hosterSet.size === 1) {
-    hosterLabels = cachedSingleHosterLabels(hosterSet.values().next().value as string);
-  } else {
-    hosterLabels = [];
-    for (const hoster of hosterSet) hosterLabels.push(cachedFormatHosterLabel(hoster));
-  }
-  const serviceLabel = providerList.length > 0 ? compactProviderLabels(providerList) : "";
-
-  const audio = entry.audioStripSummary ? formatAudioStripSummary(entry.audioStripSummary) : null;
-  const rawPostProcessLabel = entry.postProcessLabel?.trim() || "";
-  const compactPostProcessLabel = compactDownloadStatus(rawPostProcessLabel);
-  const postProcessLabel = entry.status === "extracting" && compactPostProcessLabel === rawPostProcessLabel && EXTRACT_ARCHIVE_PATH_RE.test(rawPostProcessLabel)
-    ? "Entpacken - Ausstehend"
-    : compactPostProcessLabel;
-  const details = `${stats.done}/${stats.total}${stats.failed > 0 ? ` · ${stats.failed} Fehler` : ""}${stats.cancelled > 0 ? ` · ${stats.cancelled} abgebrochen` : ""}${postProcessLabel ? ` · ${postProcessLabel}` : ""}${extractFailure ? " · Entpack-Fehler" : ""}${audio ? ` · ${audio.text}` : ""}`;
-  const waitsForExtractionQueue = allItemsFinished && !extractFailure && !waitsForDisk && hasWaitingExtractionItem;
-  const downloading = !allItemsFinished && (entry.status === "downloading" || entry.status === "validating" || hasActiveDownloadItems);
-  const status = postProcessLabel && (EXTRACT_PERCENT_RE.test(postProcessLabel) || entry.status === "extracting" || entry.status === "completed" || allItemsFinished)
-    ? postProcessLabel
-    : extractFailure ? (allExtractFailuresDeleted ? "Entpack-Fehler - gelöscht" : "Entpack-Fehler")
-      : waitsForDisk ? "Warte auf Festplatte"
-        : waitsForExtractionQueue ? "Entpacken (Warteschlange)"
-          : downloading ? "Download läuft" : details;
-  const statusDetails = extractFailure ? `${details}\n${extractFailure.fullStatus}` : details;
-  const statusTitle = audio?.tooltip ? `${statusDetails}\n${audio.tooltip}` : statusDetails;
-
+  const download = measurePackageDownload(entry, allItems);
   return {
-    sizeProgress,
-    stats,
-    availability,
-    hasCheckingOnline,
-    hosterLabels,
-    serviceLabel,
-    status,
-    statusTitle
+    downloadedBytes: download.downloadedBytes,
+    totalBytes: download.totalBytes,
+    downloadPercent: Math.floor(download.percent),
+    progressPercent: combinePackageProgress(download.percent, entry.extractProgress),
+    availability: getAvailabilitySummary(allItems),
+    hasCheckingOnline: allItems.some((item) => item.onlineStatus === "checking"),
+    hosterLabels: hosters.size === 1
+      ? cachedSingleHosterLabels(hosters.values().next().value as string)
+      : Array.from(hosters, cachedFormatHosterLabel),
+    serviceLabel: providers.size > 0 ? compactProviderLabels([...providers]) : "",
+    statusSummary: buildPackageStatusSummary(entry, allItems, download.percent)
   };
 }
 
@@ -752,6 +460,19 @@ function getPackageDerivedData(row: DownloadPackageRow): PackageDerivedData {
   const computed = computePackageDerivedData(row);
   packageDerivedDataCache.set(row, computed);
   return computed;
+}
+
+function getCachedPackageStatusView(row: DownloadPackageRow, language: AppLanguage): StatusView {
+  const cached = packageStatusViewCache.get(row) ?? {};
+  const known = cached[language];
+  if (known) return known;
+  const view = getPackageStatusView(getPackageDerivedData(row).statusSummary, row.package.audioStripSummary, language);
+  packageStatusViewCache.set(row, { ...cached, [language]: view });
+  return view;
+}
+
+function PackageStatusCell({ row }: { row: DownloadPackageRow }): ReactElement {
+  return <StatusCell view={getCachedPackageStatusView(row, useStatusLanguage())} />;
 }
 
 function packageCell(
@@ -785,16 +506,16 @@ function packageCell(
     );
   }
   if (column === "size") {
-    const { downloaded, total, value } = derived.sizeProgress;
-    if (total <= 0) return <span className="downloads-cell downloads-size-cell" />;
-    const text = `${humanSize(downloaded)} / ${humanSize(total)}`;
-    return <span className="downloads-cell downloads-size-cell"><DownloadMeter text={text} value={value} /></span>;
+    const { downloadedBytes, totalBytes, downloadPercent } = derived;
+    if (totalBytes <= 0) return <span className="downloads-cell downloads-size-cell" />;
+    const text = `${humanSize(downloadedBytes)} / ${humanSize(totalBytes)}`;
+    return <span className="downloads-cell downloads-size-cell"><DownloadMeter text={text} value={downloadPercent} /></span>;
   }
-  if (column === "progress") return <span className="downloads-cell downloads-progress-cell"><DownloadMeter text={`${derived.stats.value}%`} value={derived.stats.value} /></span>;
+  if (column === "progress") return <PackageProgressCell key={entry.id} summary={derived.statusSummary}><DownloadMeter text={`${derived.progressPercent}%`} value={derived.progressPercent} /></PackageProgressCell>;
   if (column === "hoster") return <HosterLabels labels={derived.hosterLabels} />;
   if (column === "account") return <DownloadServiceCell label={derived.serviceLabel} />;
   if (column === "prio") return <span className="downloads-cell">{entry.priority === "high" ? "Hoch" : entry.priority === "low" ? "Niedrig" : ""}</span>;
-  if (column === "status") return <DownloadStatusCell status={derived.status} title={derived.statusTitle} />;
+  if (column === "status") return <PackageStatusCell key={entry.id} row={row} />;
   if (column === "speed") return <span className="downloads-cell">{packageSpeedBps > 0 ? formatSpeedMbps(packageSpeedBps) : ""}</span>;
   if (column === "availability") {
     const availability = derived.availability;
@@ -893,16 +614,16 @@ export function arePackageCardPropsEqual(previous: PackageCardProps, next: Packa
   if (
     previous.row.collapsed !== next.row.collapsed
     || a.id !== b.id
-    || a.updatedAt !== b.updatedAt
     || a.status !== b.status
     || a.enabled !== b.enabled
     || a.name !== b.name
     || a.priority !== b.priority
     || a.createdAt !== b.createdAt
     || a.postProcessLabel !== b.postProcessLabel
-    || a.audioStripSummary !== b.audioStripSummary
+    || !sameFields(a.postProcess, b.postProcess)
+    || !sameFields(a.extractProgress, b.extractProgress)
+    || !sameAudioStripSummary(a.audioStripSummary, b.audioStripSummary)
     || a.cleanedCompletedItemCount !== b.cleanedCompletedItemCount
-    || a.cleanedExtractedItemCount !== b.cleanedExtractedItemCount
     || a.cleanedDownloadedBytes !== b.cleanedDownloadedBytes
     || a.cleanedTotalBytes !== b.cleanedTotalBytes
   ) return false;

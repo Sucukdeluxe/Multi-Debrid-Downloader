@@ -2,16 +2,17 @@ import { EventEmitter } from "node:events";
 import path from "node:path";
 import { spawn, execFile } from "node:child_process";
 import { Worker } from "node:worker_threads";
-import { applyProcessIoAndPagePriority, type WinIoPriority, type WinIoPriorityOptions } from "./win-io-priority";
+import { releaseRunningTool, trackRunningTool, type ToolPriorityRequest } from "./tool-priority";
+import type { WinIoPriority } from "./win-io-priority";
 
 type SerializedError = { message: string; code?: string | number; errno?: number; syscall?: string; path?: string; killed?: boolean; signal?: string };
 type HostMessage = { type: string; id: number; pid?: number; data?: string; code?: number | null; signal?: NodeJS.Signals | null; error?: SerializedError | null; stdout?: string; stderr?: string; bytes?: number; delivered?: number; head?: Uint8Array; tail?: Uint8Array };
 
-export type HostedSpawnOptions = { windowsHide?: boolean; stdio?: "pipe" | "ignore" | Array<"pipe" | "ignore">; cwd?: string; env?: NodeJS.ProcessEnv; ioPriority?: WinIoPriority; pagePriority?: number };
-export type HostedExecOptions = { windowsHide?: boolean; timeout?: number; maxBuffer?: number; encoding?: BufferEncoding; cwd?: string; ioPriority?: WinIoPriority; pagePriority?: number };
+export type HostedSpawnOptions = { windowsHide?: boolean; stdio?: "pipe" | "ignore" | Array<"pipe" | "ignore">; cwd?: string; env?: NodeJS.ProcessEnv; cpuPriority?: string; ioPriority?: WinIoPriority; pagePriority?: number };
+export type HostedExecOptions = { windowsHide?: boolean; timeout?: number; maxBuffer?: number; encoding?: BufferEncoding; cwd?: string; signal?: AbortSignal; cpuPriority?: string; ioPriority?: WinIoPriority; pagePriority?: number };
 export type HostedExecCallback = (error: (Error & { code?: string | number | null; killed?: boolean; signal?: string | null }) | null, stdout: string, stderr: string) => void;
 
-export type HostedPipelineCommand = { command: string; args: string[]; ioPriority?: WinIoPriority; pagePriority?: number };
+export type HostedPipelineCommand = { command: string; args: string[]; cpuPriority?: string; ioPriority?: WinIoPriority; pagePriority?: number };
 export type HostedPipelineOptions = { headBytes?: number; tailBytes?: number; stopSourceWithTarget?: boolean; highWaterMark?: number };
 export type HostedPipelineTransfer = { bytes: number; delivered: number; head: Buffer; tail: Buffer };
 export type HostedPipeline = { source: HostedChildProcess; target: HostedChildProcess; transfer: Promise<HostedPipelineTransfer> };
@@ -24,43 +25,8 @@ export interface HostedChildProcess extends EventEmitter {
   kill(signal?: NodeJS.Signals): boolean;
 }
 
-const LOW_IO_TOOL_NAMES = new Set([
-  "unrar.exe",
-  "unrar",
-  "winrar.exe",
-  "winrar",
-  "7z.exe",
-  "7z",
-  "7za.exe",
-  "7za",
-  "ffmpeg.exe",
-  "ffmpeg",
-  "ffprobe.exe",
-  "ffprobe",
-  "java.exe",
-  "java",
-  "javaw.exe",
-  "javaw"
-]);
-
-function resolveToolIoPriority(command: string, args: string[], override?: WinIoPriorityOptions): WinIoPriorityOptions | null {
-  const base = path.basename(String(command || "")).toLowerCase();
-  let defaults: WinIoPriorityOptions | null = null;
-  if (base === "rar.exe" || base === "rar") {
-    const isRecovery = String(args[0] || "").toLowerCase() === "r";
-    defaults = { ioPriority: isRecovery ? "very_low" : "low", pagePriority: 1 };
-  } else if (LOW_IO_TOOL_NAMES.has(base)) {
-    defaults = { ioPriority: "low", pagePriority: 1 };
-  }
-  const ioPriority = override?.ioPriority ?? defaults?.ioPriority;
-  const pagePriority = override?.pagePriority ?? defaults?.pagePriority;
-  if (ioPriority === undefined && pagePriority === undefined) return null;
-  return { ioPriority, pagePriority };
-}
-
 class WorkerChild extends EventEmitter implements HostedChildProcess {
   pid: number | undefined;
-  priorityApplied = false;
   readonly stdout = new EventEmitter();
   readonly stderr = new EventEmitter();
   readonly stdin: { write(data: string): boolean; end(): void };
@@ -68,7 +34,8 @@ class WorkerChild extends EventEmitter implements HostedChildProcess {
   constructor(
     private readonly id: number,
     private readonly send: (message: object) => void,
-    readonly ioPriority: WinIoPriorityOptions | null
+    private readonly command: string,
+    private readonly priority: ToolPriorityRequest
   ) {
     super();
     this.stdin = {
@@ -77,10 +44,9 @@ class WorkerChild extends EventEmitter implements HostedChildProcess {
     };
   }
 
-  applyPriorityIfNeeded(pid: number | undefined): void {
-    if (this.priorityApplied || !this.ioPriority || !pid || pid <= 0) return;
-    this.priorityApplied = true;
-    void applyProcessIoAndPagePriority(pid, this.ioPriority);
+  started(pid: number | undefined): void {
+    this.pid = pid;
+    trackRunningTool(pid, this.command, this.priority);
   }
 
   kill(signal?: NodeJS.Signals): boolean {
@@ -96,7 +62,7 @@ class WorkerChild extends EventEmitter implements HostedChildProcess {
 let worker: Worker | null = null;
 let sequence = 0;
 const children = new Map<number, WorkerChild>();
-const execs = new Map<number, { callback: HostedExecCallback; ioPriority: WinIoPriorityOptions | null }>();
+const execs = new Map<number, { callback: HostedExecCallback; command: string; priority: ToolPriorityRequest; pid?: number }>();
 const transfers = new Map<number, (transfer: HostedPipelineTransfer) => void>();
 const emptyTransfer = (): HostedPipelineTransfer => ({ bytes: 0, delivered: 0, head: Buffer.alloc(0), tail: Buffer.alloc(0) });
 
@@ -119,24 +85,30 @@ function failAll(error: Error): void {
   execs.clear();
   transfers.clear();
   for (const child of pending) {
+    releaseRunningTool(child.pid);
     child.fail(error);
     child.emit("close", null, null);
   }
-  for (const entry of callbacks) entry.callback(error, "", "");
+  for (const entry of callbacks) {
+    releaseRunningTool(entry.pid);
+    entry.callback(error, "", "");
+  }
   for (const finish of openTransfers) finish(emptyTransfer());
 }
 
 function dispatch(message: HostMessage): void {
   if (message.type === "exec-pid") {
     const entry = execs.get(message.id);
-    if (entry?.ioPriority && message.pid && message.pid > 0) {
-      void applyProcessIoAndPagePriority(message.pid, entry.ioPriority);
+    if (entry) {
+      entry.pid = message.pid;
+      trackRunningTool(message.pid, entry.command, entry.priority);
     }
     return;
   }
   if (message.type === "exec") {
     const entry = execs.get(message.id);
     execs.delete(message.id);
+    releaseRunningTool(entry?.pid);
     entry?.callback(message.error ? restoreError(message.error) : null, message.stdout || "", message.stderr || "");
     return;
   }
@@ -154,17 +126,16 @@ function dispatch(message: HostMessage): void {
   const child = children.get(message.id);
   if (!child) return;
   if (message.type === "pid") {
-    child.pid = message.pid;
-    child.applyPriorityIfNeeded(message.pid);
+    child.started(message.pid);
   } else if (message.type === "spawn") {
-    child.pid = message.pid;
-    child.applyPriorityIfNeeded(message.pid);
+    child.started(message.pid);
     child.emit("spawn");
   } else if (message.type === "stdout") child.stdout.emit("data", message.data);
   else if (message.type === "stderr") child.stderr.emit("data", message.data);
   else if (message.type === "error" && message.error) child.fail(restoreError(message.error));
   else if (message.type === "close") {
     children.delete(message.id);
+    releaseRunningTool(child.pid);
     child.emit("exit", message.code ?? null, message.signal ?? null);
     child.emit("close", message.code ?? null, message.signal ?? null);
   }
@@ -192,25 +163,18 @@ export function processHostEnabled(): boolean {
 }
 
 export function spawnHosted(command: string, args: string[], options: HostedSpawnOptions = {}): HostedChildProcess {
-  const { ioPriority, pagePriority, ...spawnOptions } = options;
-  const priority = resolveToolIoPriority(command, args, { ioPriority, pagePriority });
+  const { cpuPriority, ioPriority, pagePriority, ...spawnOptions } = options;
+  const priority: ToolPriorityRequest = { cpuPriority, ioPriority, pagePriority };
   if (!processHostEnabled()) {
     const child = spawn(command, args, spawnOptions);
-    if (priority) {
-      let applied = false;
-      const applyOnce = (): void => {
-        if (applied || !child.pid || child.pid <= 0) return;
-        applied = true;
-        void applyProcessIoAndPagePriority(child.pid, priority);
-      };
-      applyOnce();
-      child.once("spawn", applyOnce);
-    }
+    trackRunningTool(child.pid, command, priority);
+    child.once("spawn", () => trackRunningTool(child.pid, command, priority));
+    child.once("close", () => releaseRunningTool(child.pid));
     return child as unknown as HostedChildProcess;
   }
   const host = hostWorker();
   const id = ++sequence;
-  const child = new WorkerChild(id, message => { if (worker === host) host.postMessage(message); }, priority);
+  const child = new WorkerChild(id, message => { if (worker === host) host.postMessage(message); }, command, priority);
   children.set(id, child);
   host.postMessage({ type: "spawn", id, command, args, options: spawnOptions });
   return child;
@@ -222,10 +186,10 @@ export function spawnHostedPipeline(source: HostedPipelineCommand, target: Hoste
   const id = ++sequence;
   const sourceId = ++sequence;
   const targetId = ++sequence;
-  const sourcePriority = resolveToolIoPriority(source.command, source.args, { ioPriority: source.ioPriority, pagePriority: source.pagePriority });
-  const targetPriority = resolveToolIoPriority(target.command, target.args, { ioPriority: target.ioPriority, pagePriority: target.pagePriority });
-  const sourceChild = new WorkerChild(sourceId, send, sourcePriority);
-  const targetChild = new WorkerChild(targetId, send, targetPriority);
+  const hostedChild = (childId: number, { command, cpuPriority, ioPriority, pagePriority }: HostedPipelineCommand): WorkerChild =>
+    new WorkerChild(childId, send, command, { cpuPriority, ioPriority, pagePriority });
+  const sourceChild = hostedChild(sourceId, source);
+  const targetChild = hostedChild(targetId, target);
   children.set(sourceId, sourceChild);
   children.set(targetId, targetChild);
   const transfer = new Promise<HostedPipelineTransfer>(resolve => transfers.set(id, resolve));
@@ -245,17 +209,33 @@ export function spawnHostedPipeline(source: HostedPipelineCommand, target: Hoste
 }
 
 export function execFileHosted(file: string, args: string[], options: HostedExecOptions, callback: HostedExecCallback): void {
-  const { ioPriority, pagePriority, ...execOptions } = options;
-  const priority = resolveToolIoPriority(file, args, { ioPriority, pagePriority });
+  const { signal, cpuPriority, ioPriority, pagePriority, ...execOptions } = options;
+  const priority: ToolPriorityRequest = { cpuPriority, ioPriority, pagePriority };
+  if (signal?.aborted) {
+    queueMicrotask(() => callback(Object.assign(new Error("aborted"), { code: "ABORT_ERR", killed: true }), "", ""));
+    return;
+  }
+  let stop = (): void => {};
+  const onAbort = (): void => stop();
+  const finish: HostedExecCallback = (error, stdout, stderr) => {
+    signal?.removeEventListener("abort", onAbort);
+    callback(error, stdout, stderr);
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
   if (!processHostEnabled()) {
-    const child = execFile(file, args, execOptions, (error, stdout, stderr) => callback(error, String(stdout ?? ""), String(stderr ?? "")));
-    if (priority && child && child.pid && child.pid > 0) {
-      void applyProcessIoAndPagePriority(child.pid, priority);
-    }
+    let pid: number | undefined;
+    const child = execFile(file, args, execOptions, (error, stdout, stderr) => {
+      releaseRunningTool(pid);
+      finish(error, String(stdout ?? ""), String(stderr ?? ""));
+    });
+    pid = child?.pid;
+    stop = () => { child?.kill(); };
+    trackRunningTool(pid, file, priority);
     return;
   }
   const host = hostWorker();
   const id = ++sequence;
-  execs.set(id, { callback, ioPriority: priority });
+  stop = () => { if (worker === host) host.postMessage({ type: "kill", id }); };
+  execs.set(id, { callback: finish, command: file, priority });
   host.postMessage({ type: "exec", id, file, args, options: execOptions });
 }

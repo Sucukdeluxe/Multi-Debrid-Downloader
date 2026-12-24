@@ -63,12 +63,12 @@ async function extract(packageDir: string, targetDir: string): Promise<{ extract
 
 describe("RAR repair time", () => {
   it("scales the time limits with the archive size and keeps them bounded", () => {
-    expect(rarRecoveryAttemptTimeoutMs(863 * MIB)).toBeGreaterThanOrEqual(150_000);
-    expect(rarRecoveryAttemptTimeoutMs(1_497 * MIB)).toBeGreaterThanOrEqual(230_000);
-    expect(rarRecoveryAttemptTimeoutMs(200 * GIB)).toBe(600_000);
-    expect(rarRecoveryTotalTimeoutMs(0)).toBe(180_000);
+    expect(rarRecoveryAttemptTimeoutMs(950 * MIB)).toBeGreaterThanOrEqual(10 * 175_000);
+    expect(rarRecoveryAttemptTimeoutMs(1_497 * MIB)).toBeGreaterThan(rarRecoveryAttemptTimeoutMs(950 * MIB));
+    expect(rarRecoveryAttemptTimeoutMs(200 * GIB)).toBe(6 * 3_600_000);
+    expect(rarRecoveryTotalTimeoutMs(0)).toBe(20 * 60_000);
     expect(rarRecoveryTotalTimeoutMs(1_497 * MIB)).toBeGreaterThan(rarRecoveryAttemptTimeoutMs(1_497 * MIB));
-    expect(rarRecoveryTotalTimeoutMs(200 * GIB)).toBe(900_000);
+    expect(rarRecoveryTotalTimeoutMs(200 * GIB)).toBe(8 * 3_600_000);
   });
 
   it("warms the source once and does not loop repeatedly", async () => {

@@ -8,6 +8,7 @@ import type {
 import { StatisticsVolumeChart } from "./StatisticsVolumeChart";
 import { SlidingSelection } from "../../ui/SlidingSelection";
 import { formatSpeed } from "../../../shared/speed-format";
+import { EMPTY_VALUE } from "../../empty-value";
 import "./statistics.css";
 
 export interface StatisticsViewActions {
@@ -51,7 +52,7 @@ function formatBytes(bytes: number, maximumUnitIndex = Number.POSITIVE_INFINITY)
 
 function formatMetric(metric: StatisticsMetric, kind: "bytes" | "count" | "percent" | "speed"): string {
   if (!metric.available || metric.value === null) {
-    return "-";
+    return EMPTY_VALUE;
   }
   if (kind === "bytes") {
     return formatBytes(metric.value, 2);
@@ -256,7 +257,7 @@ const StatisticsDetailGrid = memo(function StatisticsDetailGrid({
                   </span>
                   <span className={provider.failed && provider.failed > 0 ? "statistics-provider-errors" : undefined} role="cell">
                     {provider.completed === null || provider.failed === null
-                      ? "-"
+                      ? EMPTY_VALUE
                       : `${numberFormatter.format(provider.completed)} fertig · ${numberFormatter.format(provider.failed)} Fehler`}
                   </span>
                 </div>

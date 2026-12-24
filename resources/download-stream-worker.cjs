@@ -16,22 +16,33 @@ const MAX_REDIRECTS = 10;
 const MAX_ERROR_BODY_BYTES = 8192;
 const MAX_IN_FLIGHT_WRITES = 2;
 const MIN_PACED_CHUNK_BYTES = 32 * 1024;
-const MAX_PACED_CHUNK_BYTES = 1024 * 1024;
-const MAX_PACED_BURST_BYTES = 4 * 1024 * 1024;
+const MAX_PACED_CHUNK_BYTES = 4 * 1024 * 1024;
+const CHUNK_WINDOW_SECONDS = 0.125;
+const BURST_WINDOW_SECONDS = 0.05;
+const PACED_WINDOW_MS = 1000;
+const PACED_ENTER_SHARE = 0.5;
+const PACED_LEAVE_SHARE = 0.25;
 
 function createDiskWritePacer() {
   let rateBps = 0;
-  let maxBurstBytes = MAX_PACED_CHUNK_BYTES;
+  let maxBurstBytes = MIN_PACED_CHUNK_BYTES;
   let tokens = 0;
   let lastRefillMs = performance.now();
-  const queue = [];
   let timer = null;
+  let paidBytes = 0;
+  let waitedMs = 0;
+  let waitingSinceMs = 0;
+  const queue = [];
 
   function getChunkSizeBytes(defaultMaxBytes) {
     const ceiling = Math.max(1, Math.floor(defaultMaxBytes));
     if (rateBps <= 0) return ceiling;
-    const paced = Math.max(MIN_PACED_CHUNK_BYTES, Math.min(MAX_PACED_CHUNK_BYTES, Math.floor(rateBps / 32)));
+    const paced = Math.max(MIN_PACED_CHUNK_BYTES, Math.min(MAX_PACED_CHUNK_BYTES, Math.floor(rateBps * CHUNK_WINDOW_SECONDS)));
     return Math.min(ceiling, paced);
+  }
+
+  function settleWaitingTime() {
+    if (queue.length === 0) waitedMs += Math.max(0, performance.now() - waitingSinceMs);
   }
 
   function refill(now) {
@@ -48,12 +59,17 @@ function createDiskWritePacer() {
     }
   }
 
+  function releaseHead() {
+    const head = queue.shift();
+    settleWaitingTime();
+    head.cleanup();
+    head.resolve();
+  }
+
   function drain() {
     while (queue.length > 0) {
       if (rateBps <= 0) {
-        const entry = queue.shift();
-        entry.cleanup();
-        entry.resolve();
+        releaseHead();
         continue;
       }
       refill(performance.now());
@@ -61,21 +77,17 @@ function createDiskWritePacer() {
       const needed = Math.min(head.remaining, maxBurstBytes);
       if (tokens >= needed) {
         tokens -= needed;
+        paidBytes += needed;
         head.remaining -= needed;
-        if (head.remaining <= 0) {
-          queue.shift();
-          head.cleanup();
-          head.resolve();
-        }
+        if (head.remaining <= 0) releaseHead();
         continue;
       }
       const deficit = needed - tokens;
-      const waitMs = Math.max(1, Math.ceil((deficit * 1000) / rateBps));
       clearDrainTimer();
       timer = setTimeout(() => {
         timer = null;
         drain();
-      }, waitMs);
+      }, Math.max(1, Math.ceil((deficit * 1000) / rateBps)));
       if (timer.unref) timer.unref();
       return;
     }
@@ -85,6 +97,10 @@ function createDiskWritePacer() {
   return {
     getLimitBps: () => rateBps,
     getChunkSizeBytes,
+    getStats() {
+      const ongoingMs = queue.length > 0 ? performance.now() - waitingSinceMs : 0;
+      return { paidBytes, waitedMs: waitedMs + ongoingMs, waiting: queue.length };
+    },
     setLimitBps(bytesPerSecond) {
       const next = Number.isFinite(bytesPerSecond) && bytesPerSecond > 0 ? Math.floor(bytesPerSecond) : 0;
       if (next === rateBps) return;
@@ -97,24 +113,22 @@ function createDiskWritePacer() {
       }
       rateBps = next;
       if (next > 0) {
-        const chunkBytes = getChunkSizeBytes(MAX_PACED_CHUNK_BYTES);
-        maxBurstBytes = Math.max(chunkBytes, Math.min(MAX_PACED_BURST_BYTES, Math.ceil(next * 0.05)));
+        maxBurstBytes = Math.max(getChunkSizeBytes(MAX_PACED_CHUNK_BYTES), Math.ceil(next * BURST_WINDOW_SECONDS));
         tokens = Math.min(tokens, maxBurstBytes);
-      } else {
-        maxBurstBytes = MAX_PACED_CHUNK_BYTES;
-        tokens = 0;
       }
       clearDrainTimer();
       drain();
     },
-    consume(bytes, signal) {
-      if (signal && signal.aborted) return Promise.reject(new Error("aborted"));
-      if (rateBps <= 0 || bytes <= 0) return Promise.resolve();
+    consume(bytes, signal, abortMessage = "aborted") {
+      const createAbortError = () => new Error(typeof abortMessage === "function" ? abortMessage() : abortMessage);
+      if (signal && signal.aborted) return Promise.reject(createAbortError());
+      if (rateBps <= 0 || !(bytes > 0)) return Promise.resolve();
       const requested = Math.floor(bytes);
       if (queue.length === 0) {
         refill(performance.now());
         if (requested <= maxBurstBytes && tokens >= requested) {
           tokens -= requested;
+          paidBytes += requested;
           return Promise.resolve();
         }
       }
@@ -122,21 +136,21 @@ function createDiskWritePacer() {
         const entry = {
           remaining: requested,
           resolve,
-          reject,
           cleanup: () => {
             if (signal) signal.removeEventListener("abort", onAbort);
           }
         };
         const onAbort = () => {
-          const idx = queue.indexOf(entry);
-          if (idx >= 0) {
-            queue.splice(idx, 1);
-            entry.cleanup();
-            reject(new Error("aborted"));
-            drain();
-          }
+          const index = queue.indexOf(entry);
+          if (index < 0) return;
+          queue.splice(index, 1);
+          entry.cleanup();
+          settleWaitingTime();
+          reject(createAbortError());
+          drain();
         };
         if (signal) signal.addEventListener("abort", onAbort, { once: true });
+        if (queue.length === 0) waitingSinceMs = performance.now();
         queue.push(entry);
         drain();
       });
@@ -144,7 +158,101 @@ function createDiskWritePacer() {
   };
 }
 
+function createPacedShareWindow() {
+  let waitingSinceMs = 0;
+  let waitedMs = 0;
+  let windowStartedAt = performance.now();
+  let paced = false;
+  return {
+    begin() {
+      waitingSinceMs = performance.now();
+    },
+    end() {
+      if (waitingSinceMs > 0) waitedMs += performance.now() - waitingSinceMs;
+      waitingSinceMs = 0;
+    },
+    isPaced() {
+      const now = performance.now();
+      const elapsedMs = now - windowStartedAt;
+      if (elapsedMs < PACED_WINDOW_MS) return paced;
+      if (waitingSinceMs > 0) {
+        waitedMs += now - waitingSinceMs;
+        waitingSinceMs = now;
+      }
+      paced = waitedMs / elapsedMs >= (paced ? PACED_LEAVE_SHARE : PACED_ENTER_SHARE);
+      waitedMs = 0;
+      windowStartedAt = now;
+      return paced;
+    }
+  };
+}
+
 const workerDiskWritePacer = createDiskWritePacer();
+const PACING_REPORT_INTERVAL_MS = 500;
+const LATENCY_PROBE_INTERVAL_MS = 1000;
+const LATENCY_PROBE_BYTES = 4096;
+const WRITE_THROUGH_FLAG = process.platform === "win32" ? 0x04000000 : fs.constants.O_DSYNC || 0;
+const LIMIT_CREDIT_MS = 100;
+const LIMIT_MIN_PAUSE_MS = 15;
+const diskLatency = { samples: 0, totalMs: 0 };
+let lastLatencyProbeAt = 0;
+let latencyProbeRunning = false;
+let pacingReportTimer = null;
+
+function setDiskPacing(maxWriteBps) {
+  workerDiskWritePacer.setLimitBps(maxWriteBps);
+  if (workerDiskWritePacer.getLimitBps() <= 0) {
+    if (pacingReportTimer) clearInterval(pacingReportTimer);
+    pacingReportTimer = null;
+    return;
+  }
+  if (pacingReportTimer) return;
+  pacingReportTimer = setInterval(() => {
+    if (sessions.size === 0) return;
+    post({ type: "pacing-stats", stats: { ...workerDiskWritePacer.getStats(), latency: { ...diskLatency } } });
+  }, PACING_REPORT_INTERVAL_MS);
+  pacingReportTimer.unref();
+}
+
+function createLatencyProbe(filePath) {
+  let handle = null;
+  let pending = null;
+  let closed = !filePath;
+
+  async function run(sample, position) {
+    try {
+      if (!handle) handle = await fs.promises.open(filePath, fs.constants.O_RDWR | WRITE_THROUGH_FLAG);
+      const startedAt = performance.now();
+      await handle.write(sample, 0, sample.length, position);
+      diskLatency.samples += 1;
+      diskLatency.totalMs += performance.now() - startedAt;
+    } catch {
+      closed = true;
+    } finally {
+      latencyProbeRunning = false;
+      pending = null;
+    }
+  }
+
+  return {
+    afterWrite(block, position) {
+      const now = performance.now();
+      if (closed || latencyProbeRunning || block.length < LATENCY_PROBE_BYTES || workerDiskWritePacer.getLimitBps() <= 0) return;
+      if (lastLatencyProbeAt > 0 && now - lastLatencyProbeAt < LATENCY_PROBE_INTERVAL_MS) return;
+      lastLatencyProbeAt = now;
+      latencyProbeRunning = true;
+      const sample = Buffer.from(block.subarray(block.length - LATENCY_PROBE_BYTES));
+      pending = run(sample, position + block.length - LATENCY_PROBE_BYTES);
+    },
+    async close() {
+      closed = true;
+      if (pending) await pending;
+      const openHandle = handle;
+      handle = null;
+      if (openHandle) await openHandle.close().catch(() => {});
+    }
+  };
+}
 
 const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 64, keepAliveMsecs: 15000 });
 const httpsAgentStrict = new https.Agent({ keepAlive: true, maxSockets: 64, keepAliveMsecs: 15000, rejectUnauthorized: true });
@@ -530,6 +638,7 @@ async function startStream(msg) {
     highWaterMark: streamHighWaterMark
   });
   session.stream = stream;
+  const latencyProbe = createLatencyProbe(writeMode === "w" ? targetPath : null);
 
   const flushThreshold = Math.floor(writeBufferSize * 0.8);
   const freeBufs = [];
@@ -542,9 +651,12 @@ async function startStream(msg) {
   let currentSpeedBps = 0;
   let throughputWindowStarted = Date.now();
   let throughputWindowBytes = 0;
-  let limitWindowStarted = Date.now();
-  let limitWindowBytes = 0;
-  let blockedOnDiskSince = 0;
+  let suspendedSince = 0;
+  let suspendedInWindowMs = 0;
+  let limitPaidUntilMs = 0;
+  let diskBusySince = 0;
+  let activeDiskWrites = 0;
+  const pacedShare = createPacedShareWindow();
   let inFlightWrites = 0;
   let streamNeedsDrain = false;
   let finishing = false;
@@ -559,12 +671,56 @@ async function startStream(msg) {
   function updateResumeState() {
     if (session.closed || finishing || session.failing || session.cancelling || !session.res) return;
     if (session.pausedByMain || session.pausedByDisk || session.pausedByLimit) {
+      if (!suspendedSince) suspendedSince = Date.now();
       session.res.pause();
-    } else {
-      session.res.resume();
+      return;
     }
+    if (suspendedSince) {
+      const now = Date.now();
+      suspendedInWindowMs += now - suspendedSince;
+      suspendedSince = 0;
+      lastDataAt = now;
+    }
+    session.res.resume();
   }
   session.updateResumeState = updateResumeState;
+
+  function syncLimitPause() {
+    if (session.limitTimer) {
+      clearTimeout(session.limitTimer);
+      session.limitTimer = null;
+    }
+    if (session.closed || finishing || session.failing || session.cancelling) return;
+    const waitMs = session.speedLimitBps > 0 ? limitPaidUntilMs - performance.now() : 0;
+    if (waitMs > (session.pausedByLimit ? 1 : LIMIT_MIN_PAUSE_MS)) {
+      session.limitTimer = setTimeout(syncLimitPause, Math.ceil(waitMs));
+      if (session.pausedByLimit) return;
+      session.pausedByLimit = true;
+    } else {
+      if (!session.pausedByLimit) return;
+      session.pausedByLimit = false;
+    }
+    updateResumeState();
+  }
+
+  function payTransferLimit(bytes) {
+    if (session.speedLimitBps <= 0) return;
+    limitPaidUntilMs = Math.max(limitPaidUntilMs, performance.now() - LIMIT_CREDIT_MS) + (bytes * 1000) / session.speedLimitBps;
+    syncLimitPause();
+  }
+
+  session.applySpeedLimit = (nextBps) => {
+    const previousBps = session.speedLimitBps;
+    if (nextBps === previousBps) return;
+    const now = performance.now();
+    session.speedLimitBps = nextBps;
+    if (nextBps <= 0 || previousBps <= 0) {
+      limitPaidUntilMs = now;
+    } else if (nextBps > previousBps && limitPaidUntilMs > now) {
+      limitPaidUntilMs = now + ((limitPaidUntilMs - now) * previousBps) / nextBps;
+    }
+    syncLimitPause();
+  };
 
   function stopTimersAndSocket() {
     if (session.progressTimer) { clearInterval(session.progressTimer); session.progressTimer = null; }
@@ -577,6 +733,9 @@ async function startStream(msg) {
   }
 
   function closeActiveStream(activeStream, onClosed) {
+    const finishClose = () => {
+      void latencyProbe.close().then(onClosed);
+    };
     if (activeStream && !activeStream.closed) {
       let settled = false;
       let closeTimer = null;
@@ -587,13 +746,13 @@ async function startStream(msg) {
           clearTimeout(closeTimer);
           closeTimer = null;
         }
-        onClosed();
+        finishClose();
       };
       activeStream.once("close", doneClose);
       closeTimer = setTimeout(doneClose, 1500);
       try { activeStream.destroy(); } catch { doneClose(); }
     } else {
-      onClosed();
+      finishClose();
     }
   }
 
@@ -682,24 +841,39 @@ async function startStream(msg) {
     }
   }
 
-  function enterDiskBackpressure() {
-    if (session.pausedByDisk) return;
-    session.pausedByDisk = true;
-    blockedOnDiskSince = Date.now();
-    updateResumeState();
+  function syncDiskBusy() {
+    const busy = session.pausedByDisk && activeDiskWrites > 0 && !finishing;
+    if (busy === (diskBusySince > 0)) return;
     clearDrainTimer();
+    diskBusySince = busy ? Date.now() : 0;
+    if (!busy) return;
     session.drainTimer = setTimeout(() => {
       failStream("write_drain_timeout", "ETIMEDOUT", false);
     }, drainTimeoutMs);
+  }
+
+  function beginDiskWrite() {
+    activeDiskWrites += 1;
+    syncDiskBusy();
+  }
+
+  function endDiskWrite() {
+    activeDiskWrites = Math.max(0, activeDiskWrites - 1);
+    syncDiskBusy();
+  }
+
+  function enterDiskBackpressure() {
+    if (session.pausedByDisk) return;
+    session.pausedByDisk = true;
+    updateResumeState();
+    syncDiskBusy();
   }
 
   function maybeLeaveDiskBackpressure() {
     if (!session.pausedByDisk) return;
     if (streamNeedsDrain || inFlightWrites >= MAX_IN_FLIGHT_WRITES) return;
     session.pausedByDisk = false;
-    blockedOnDiskSince = 0;
-    lastDataAt = Date.now();
-    clearDrainTimer();
+    syncDiskBusy();
     updateResumeState();
   }
 
@@ -722,7 +896,9 @@ async function startStream(msg) {
     const slice = flushBuf.subarray(0, toWrite);
     inFlightWrites += 1;
     if (workerDiskWritePacer.getLimitBps() <= 0 && pendingPacedWrites === 0) {
+      beginDiskWrite();
       const ok = stream.write(slice, (err) => {
+        endDiskWrite();
         inFlightWrites = Math.max(0, inFlightWrites - 1);
         if (freeBufs.length < 4) {
           freeBufs.push(flushBuf);
@@ -752,39 +928,36 @@ async function startStream(msg) {
     }
     pacedWriteChain = pacedWriteChain.then(async () => {
       try {
-        let off = 0;
-        while (off < slice.length) {
-          if (session.closed || session.failing || session.cancelling) {
-            return;
+        if (session.closed || session.failing || session.cancelling) return;
+        if (workerDiskWritePacer.getLimitBps() > 0) {
+          pacedShare.begin();
+          try {
+            await workerDiskWritePacer.consume(slice.length, writeAbort.signal);
+          } finally {
+            pacedShare.end();
           }
-          const rem = slice.length - off;
-          const cap = workerDiskWritePacer.getLimitBps();
-          const step = cap > 0 ? Math.min(rem, workerDiskWritePacer.getChunkSizeBytes(rem)) : rem;
-          if (cap > 0) {
-            await workerDiskWritePacer.consume(step, writeAbort.signal);
-          }
-          if (session.closed || session.failing || session.cancelling) {
-            return;
-          }
-          const part = slice.subarray(off, off + step);
-          await new Promise((resolvePart) => {
-            const ok = stream.write(part, (err) => {
-              if (err && !session.closed) {
-                failStream(err.message || String(err), err.code, false);
-              } else if (!err) {
-                flushedWritten += part.length;
-                session.flushedWritten = flushedWritten;
-              }
-              resolvePart();
-            });
-            if (!ok) {
-              streamNeedsDrain = true;
-              if (!final) enterDiskBackpressure();
-            }
-          });
-          off += step;
         }
-      } catch {
+        if (session.closed || session.failing || session.cancelling) return;
+        await new Promise((resolveWrite) => {
+          beginDiskWrite();
+          const ok = stream.write(slice, (err) => {
+            endDiskWrite();
+            if (err && !session.closed) {
+              failStream(err.message || String(err), err.code, false);
+            } else if (!err) {
+              flushedWritten += slice.length;
+              session.flushedWritten = flushedWritten;
+              latencyProbe.afterWrite(slice, flushedWritten - slice.length);
+            }
+            resolveWrite();
+          });
+          if (!ok) {
+            streamNeedsDrain = true;
+            if (!final && !finishing) enterDiskBackpressure();
+          }
+        });
+      } catch (err) {
+        failStream(err && err.message ? err.message : String(err), err && err.code ? err.code : "", false);
       } finally {
         pendingPacedWrites = Math.max(0, pendingPacedWrites - 1);
         inFlightWrites = Math.max(0, inFlightWrites - 1);
@@ -810,9 +983,15 @@ async function startStream(msg) {
     }
     flushBuffer(true);
     let emittedDone = false;
-    const emitDone = () => {
+    const emitDone = async () => {
       if (emittedDone || session.closed || session.failing || session.cancelling) return;
+      if (flushedWritten !== written) {
+        failStream(`write_incomplete:${flushedWritten}/${written}`, "", false);
+        return;
+      }
       emittedDone = true;
+      await latencyProbe.close();
+      if (session.closed || session.failing || session.cancelling) return;
       const finalDelta = unreportedDeltaBytes;
       unreportedDeltaBytes = 0;
       const finishPost = () => {
@@ -834,12 +1013,12 @@ async function startStream(msg) {
     stream.once("finish", () => {
       streamFinished = true;
       if (stream.closed) {
-        emitDone();
+        void emitDone();
       }
     });
     stream.once("close", () => {
       if (streamFinished) {
-        emitDone();
+        void emitDone();
       }
     });
     if (pendingPacedWrites > 0) {
@@ -910,9 +1089,7 @@ async function startStream(msg) {
     lastDataAt = now;
     const len = buf.length;
     let srcOffset = 0;
-    const effectiveFlushThreshold = workerDiskWritePacer.getLimitBps() > 0
-      ? Math.min(flushThreshold, workerDiskWritePacer.getChunkSizeBytes(writeBufferSize))
-      : flushThreshold;
+    const effectiveFlushThreshold = workerDiskWritePacer.getChunkSizeBytes(flushThreshold);
     while (srcOffset < len) {
       const space = writeBufferSize - bufPos;
       const toCopy = Math.min(space, len - srcOffset);
@@ -944,47 +1121,29 @@ async function startStream(msg) {
       return;
     }
 
-    const limitBps = session.speedLimitBps;
-    if (limitBps > 0) {
-      limitWindowBytes += len;
-      const expectedMs = (limitWindowBytes / limitBps) * 1000;
-      const actualMs = now - limitWindowStarted;
-      if (actualMs >= 1000) {
-        limitWindowStarted = now;
-        limitWindowBytes = 0;
-      } else if (expectedMs > actualMs + 15) {
-        const waitMs = Math.min(500, Math.ceil(expectedMs - actualMs));
-        session.pausedByLimit = true;
-        updateResumeState();
-        if (session.limitTimer) clearTimeout(session.limitTimer);
-        session.limitTimer = setTimeout(() => {
-          session.limitTimer = null;
-          session.pausedByLimit = false;
-          limitWindowStarted = Date.now();
-          limitWindowBytes = 0;
-          updateResumeState();
-        }, waitMs);
-      }
-    }
+    payTransferLimit(len);
   });
 
   session.progressTimer = setInterval(() => {
     if (session.closed || finishing) return;
     const now = Date.now();
-    if (!session.pausedByMain && !session.pausedByDisk && stallTimeoutMs > 0 && now - lastDataAt >= stallTimeoutMs) {
+    const suspended = suspendedSince > 0;
+    if (!suspended && stallTimeoutMs > 0 && now - lastDataAt >= stallTimeoutMs) {
       failStream("stall_timeout", "ETIMEDOUT", false);
       return;
     }
-    if (!session.pausedByMain && !session.pausedByDisk && lowThroughputTimeoutMs > 0 && now - throughputWindowStarted >= lowThroughputTimeoutMs) {
+    if (!suspended && lowThroughputTimeoutMs > 0 && now - throughputWindowStarted - suspendedInWindowMs >= lowThroughputTimeoutMs) {
       if (throughputWindowBytes < lowThroughputMinBytes) {
         failStream(`slow_throughput:${throughputWindowBytes}/${lowThroughputMinBytes}`, "ETIMEDOUT", false);
         return;
       }
       throughputWindowStarted = now;
       throughputWindowBytes = 0;
+      suspendedInWindowMs = 0;
     }
-    const diskBusy = Boolean(session.pausedByDisk && blockedOnDiskSince > 0 && now - blockedOnDiskSince >= diskBusyStatusThresholdMs);
-    const waitingForData = !session.pausedByMain && !session.pausedByDisk && now - lastDataAt >= idlePulseMs;
+    const diskBusy = diskBusySince > 0 && now - diskBusySince >= diskBusyStatusThresholdMs;
+    const diskPaced = pacedShare.isPaced();
+    const waitingForData = !suspended && now - lastDataAt >= idlePulseMs;
     const delta = unreportedDeltaBytes;
     unreportedDeltaBytes = 0;
     post({
@@ -995,6 +1154,7 @@ async function startStream(msg) {
       deltaBytes: delta,
       speedBps: diskBusy || waitingForData || session.pausedByMain ? 0 : currentSpeedBps,
       diskBusy,
+      diskPaced,
       waitingForData,
       idleForMs: waitingForData ? now - lastDataAt : 0
     });
@@ -1031,11 +1191,13 @@ parentPort.on("message", (msg) => {
       if (s.updateResumeState) s.updateResumeState();
     }
   } else if (msg.type === "disk-pacing") {
-    workerDiskWritePacer.setLimitBps(Number(msg.maxWriteBps) || 0);
+    setDiskPacing(Number(msg.maxWriteBps) || 0);
   } else if (msg.type === "limit") {
     const s = sessions.get(msg.id);
     if (s && !s.closed) {
-      s.speedLimitBps = Number(msg.speedLimitBps) || 0;
+      const nextBps = Math.max(0, Number(msg.speedLimitBps) || 0);
+      if (s.applySpeedLimit) s.applySpeedLimit(nextBps);
+      else s.speedLimitBps = nextBps;
     }
   } else if (msg.type === "cancel") {
     const s = sessions.get(msg.id);

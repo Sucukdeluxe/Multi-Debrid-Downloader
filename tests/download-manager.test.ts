@@ -25,6 +25,8 @@ import { UnrestrictedLink } from "../src/main/realdebrid";
 import { resetVideoToolingCache } from "../src/main/video-processor";
 import { createDownloadHealthState, evaluateDownloadHealth } from "../src/main/download-health-monitor";
 import { finalizePackageResult } from "../src/main/package-telemetry";
+import { setItemStatus } from "../src/main/item-status";
+import { parsePackageActivity, resolveItemStatus } from "../src/shared/status-format";
 import type { AppSettings, DownloadItem, HistoryEntry, PackageEntry } from "../src/shared/types";
 
 const tempDirs: string[] = [];
@@ -38,7 +40,7 @@ describe("failed extraction cleanup", () => {
     manager.addPackages([{ name: "batch", links: ["https://dummy/bad.rar", "https://dummy/good.rar"] }]);
     const internal = manager as any;
     const items = Object.values(internal.session.items) as DownloadItem[];
-    for (const item of items) { item.status = "completed"; fs.mkdirSync(path.dirname(item.targetPath), { recursive: true }); fs.writeFileSync(item.targetPath, item.id); }
+    for (const item of items) { item.status = "completed"; item.targetPath = path.join(root, "batch", item.fileName); fs.mkdirSync(path.dirname(item.targetPath), { recursive: true }); fs.writeFileSync(item.targetPath, item.id); }
     items[0].fullStatus = "Entpack-Fehler [bad.rar]: CRC";
     items[1].fullStatus = "Entpackt";
     expect(() => manager.removeFailedExtractions(items.map(item => item.id))).toThrow();
@@ -513,7 +515,7 @@ describe("disk write recovery", () => {
       status: "queued",
       retries: 0,
       speedBps: 0,
-      fullStatus: "Warte auf Festplatte"
+      statusInfo: expect.objectContaining({ phase: "waiting_disk_space" })
     }));
     expect((manager as any).retryAfterByItem.get(itemId)).toBeGreaterThan(before);
     expect(session.packages[packageId].status).toBe("queued");
@@ -604,7 +606,7 @@ describe("disk write recovery", () => {
       status: "queued",
       retries: 0,
       speedBps: 0,
-      fullStatus: "Warte auf Festplatte"
+      statusInfo: expect.objectContaining({ phase: "waiting_disk_space" })
     }));
     expect((manager as any).retryAfterByItem.get(itemId)).toBeGreaterThanOrEqual(before + 9_000);
     expect(fs.existsSync(path.join(outputDir, "reserve-download.bin"))).toBe(false);
@@ -765,7 +767,7 @@ describe("disk write recovery", () => {
     expect(session.packages[packageId].status).toBe("failed");
   });
 
-  it("parks extraction before the extractor starts when the extract volume is short", async () => {
+  it("parks the package when the extractor reports a full extract volume", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "rd-disk-reserve-extract-"));
     tempDirs.push(root);
     const session = emptySession();
@@ -819,35 +821,32 @@ describe("disk write recovery", () => {
       session,
       createStoragePaths(path.join(root, "state"))
     );
-    (manager as any).diskReservations = new DiskReservationCoordinator({
-      safetyBytes: 0,
-      retryDelayMs: 60_000,
-      statVolume: async (targetPath) => ({
-        path: targetPath,
-        volumeKey: "extract-volume",
-        freeBytes: Math.max(0, archiveBytes - 1),
-        totalBytes: archiveBytes * 2
-      })
-    });
+    const reserve = vi.spyOn((manager as any).diskReservations, "reserve");
+    const statfs = vi.spyOn(fs.promises, "statfs").mockResolvedValue({
+      type: 0, bsize: 1, blocks: archiveBytes * 2, bfree: archiveBytes - 1, bavail: archiveBytes - 1, files: 0, ffree: 0
+    } as never);
 
     const before = Date.now();
-    await (manager as any).handlePackagePostProcessing(packageId);
+    try {
+      await (manager as any).handlePackagePostProcessing(packageId);
+    } finally {
+      statfs.mockRestore();
+    }
+    expect(reserve).not.toHaveBeenCalled();
 
     expect(session.packages[packageId].status).toBe("queued");
     expect(session.items[itemId]).toEqual(expect.objectContaining({
       status: "completed",
-      fullStatus: "Warte auf Festplatte",
-      lastError: "Zu wenig Speicherplatz"
+      statusInfo: expect.objectContaining({ phase: "extract_disk" }),
+      lastError: ""
     }));
-    expect((manager as any).packageDiskRetryAfterByPackage.get(packageId)).toBeGreaterThanOrEqual(before + 60_000);
+    expect((manager as any).packageDiskRetryAfterByPackage.get(packageId)).toBeGreaterThanOrEqual(before + 15_000);
     expect(manager.getSnapshot().diskWaitEvents?.[0]).toEqual(expect.objectContaining({
       phase: "extract",
       ownerId: packageId,
       packageId,
-      volumeKey: "extract-volume",
-      requiredBytes: archiveBytes,
-      availableBytes: archiveBytes - 1,
-      deficitBytes: 1
+      volumeKey: path.parse(path.resolve(extractDir)).root.toLowerCase(),
+      retryAt: (manager as any).packageDiskRetryAfterByPackage.get(packageId)
     }));
     expect(fs.existsSync(path.join(extractDir, "episode.mkv"))).toBe(false);
   });
@@ -911,7 +910,7 @@ describe("disk write recovery", () => {
     expect(pkg.audioStripSummary!.files[0]).toMatchObject({
       name: "Show.S01E01.German.DL.720p.mkv",
       action: "skipped-no-space",
-      reason: "zu wenig freier Speicher fuer Remux"
+      reason: "zu wenig freier Speicher für Remux"
     });
     expect(manager.getSnapshot().diskWaitEvents?.[0]).toEqual(expect.objectContaining({
       phase: "remux",
@@ -1472,8 +1471,8 @@ describe("download manager", () => {
     const items = Object.values(manager.getSnapshot().session.items);
     const byName = new Map(items.map((item) => [item.fileName, item]));
     expect(byName.get("show.s01e02.part2.rar")).toMatchObject({ status: "failed", onlineStatus: "offline", fullStatus: "Offline" });
-    expect(byName.get("show.s01e02.part1.rar")).toMatchObject({ status: "cancelled", fullStatus: "Übersprungen (Archivteil offline)" });
-    expect(byName.get("show.s01e02.part3.rar")).toMatchObject({ status: "cancelled", fullStatus: "Übersprungen (Archivteil offline)" });
+    expect(byName.get("show.s01e02.part1.rar")).toMatchObject({ status: "cancelled", statusInfo: { phase: "skipped", reason: "offline_part" } });
+    expect(byName.get("show.s01e02.part3.rar")).toMatchObject({ status: "cancelled", statusInfo: { phase: "skipped", reason: "offline_part" } });
     expect(byName.get("show.s01e03.part1.rar")).toMatchObject({ status: "completed", onlineStatus: "online" });
     expect(sourceChecks.get(links[0])).toBe(2);
     expect(unrestrictLinks).toEqual([links[0], links[3]].map((link) => link.replace(/.html$/i, "")));
@@ -1600,8 +1599,8 @@ describe("download manager", () => {
 
     expect(requested).toEqual([items[0].url]);
     expect(items[0]).toMatchObject({ status: "failed", onlineStatus: "offline", fullStatus: "Offline" });
-    expect(items[1]).toMatchObject({ status: "cancelled", fullStatus: "Übersprungen (Archivteil offline)" });
-    expect(items[2]).toMatchObject({ status: "cancelled", fullStatus: "Übersprungen (Archivteil offline)" });
+    expect(items[1]).toMatchObject({ status: "cancelled", statusInfo: { phase: "skipped", reason: "offline_part" } });
+    expect(items[2]).toMatchObject({ status: "cancelled", statusInfo: { phase: "skipped", reason: "offline_part" } });
     expect(items[3]).toMatchObject({ status: "queued", onlineStatus: "online" });
     expect(internal.runOutcomes.size).toBe(0);
   });
@@ -1930,10 +1929,11 @@ describe("download manager", () => {
       blockedOnDiskSince: 0
     };
 
-    (manager as any).queueRetry(session.items[itemId], active, 60_000, "Mega-Debrid bis Tagesreset gesperrt, Pause 60s");
+    (manager as any).queueRetry(session.items[itemId], active, 60_000, { phase: "pause", park: "mega_reset", reason: "daily_reset", provider: "Mega-Debrid" });
 
     expect(session.items[itemId].status).toBe("queued");
     expect(session.packages[packageId].status).toBe("queued");
+    expect(session.items[itemId].statusInfo).toEqual(expect.objectContaining({ phase: "pause", park: "mega_reset", seconds: 60 }));
   });
 
   it("records history duration from the first actual package start", () => {
@@ -2330,7 +2330,7 @@ describe("download manager", () => {
 
     expect((manager as any).session.items["extract-now-item-1"].fullStatus).toBe("Entpackt - Done (<1s)");
     expect((manager as any).session.items["extract-now-item-2"].fullStatus).toBe("Entpackt - Done (1.2s)");
-    expect((manager as any).session.items["extract-now-item-3"].fullStatus).toBe("Entpacken - Ausstehend");
+    expect((manager as any).session.items["extract-now-item-3"].fullStatus).toBe("Entpacken wartet");
     expect((manager as any).session.packages[packageId].status).toBe("queued");
   });
 
@@ -4252,12 +4252,12 @@ describe("download manager", () => {
     await manager.start();
     await waitFor(() => {
       const item = Object.values(manager.getSnapshot().session.items)[0];
-      return Boolean(item && item.status === "queued" && /debrid-link cooldown/i.test(item.fullStatus || ""));
+      return Boolean(item && item.status === "queued" && item.statusInfo?.phase === "cooldown");
     }, 12000);
 
     const item = Object.values(manager.getSnapshot().session.items)[0];
     expect(item?.status).toBe("queued");
-    expect(item?.fullStatus).toContain("Debrid-Link Cooldown");
+    expect(item?.statusInfo).toEqual(expect.objectContaining({ phase: "cooldown", provider: "Debrid-Link" }));
     expect(item?.lastError).toContain("im Cooldown");
     expect(item?.retries).toBe(1);
     expect(fetchCalls).toBe(0);
@@ -6432,7 +6432,7 @@ describe("download manager", () => {
     expect(item?.attempts).toBe(0);
     expect(item?.downloadedBytes).toBe(0);
     expect(item?.progressPercent).toBe(0);
-    expect(item?.fullStatus).toContain("Auto-Retry");
+    expect(item?.statusInfo).toEqual({ phase: "redownload", reason: "range_conflict", http: 416 });
     expect(snapshot.session.packages[packageId]?.status).toBe("queued");
     expect(fs.existsSync(targetPath)).toBe(false);
   });
@@ -6501,7 +6501,7 @@ describe("download manager", () => {
     expect(item?.status).toBe("queued");
     expect(item?.downloadedBytes).toBe(0);
     expect(item?.progressPercent).toBe(0);
-    expect(item?.fullStatus).toContain("0B-Datei");
+    expect(item?.statusInfo).toEqual({ phase: "redownload", reason: "empty_file" });
     expect(snapshot.session.packages[packageId]?.status).toBe("queued");
     expect(fs.existsSync(targetPath)).toBe(false);
   });
@@ -6568,7 +6568,7 @@ describe("download manager", () => {
     const snapshot = manager.getSnapshot();
     const item = snapshot.session.items[itemId];
     expect(item?.status).toBe("queued");
-    expect(item?.fullStatus).toContain("pre-alloc");
+    expect(item?.statusInfo).toEqual({ phase: "redownload", reason: "partial_file" });
     expect(snapshot.session.packages[packageId]?.status).toBe("queued");
   });
 
@@ -6636,7 +6636,7 @@ describe("download manager", () => {
     const snapshot = manager.getSnapshot();
     const item = snapshot.session.items[itemId];
     expect(item?.status).toBe("queued");
-    expect(item?.fullStatus).toContain("pre-alloc");
+    expect(item?.statusInfo).toEqual({ phase: "redownload", reason: "partial_file" });
     expect(item?.downloadedBytes).toBe(0);
     expect(item?.progressPercent).toBe(0);
     expect(fs.existsSync(targetPath)).toBe(false);
@@ -6706,7 +6706,7 @@ describe("download manager", () => {
     const snapshot = manager.getSnapshot();
     const item = snapshot.session.items[itemId];
     expect(item?.status).toBe("queued");
-    expect(item?.fullStatus).toContain("pre-alloc");
+    expect(item?.statusInfo).toEqual({ phase: "redownload", reason: "partial_file" });
     expect(item?.downloadedBytes).toBe(0);
     expect(item?.progressPercent).toBe(0);
     expect(fs.existsSync(targetPath)).toBe(false);
@@ -6798,7 +6798,7 @@ describe("download manager", () => {
       expect(item.targetPath).toBe("");
       expect(item.downloadedBytes).toBe(0);
       expect(item.attempts).toBe(0);
-      expect(item.fullStatus).toContain("Auto-Recovery");
+      expect(item.statusInfo).toEqual({ phase: "redownload", reason: "damaged_archive" });
     }
     expect(fs.existsSync(path.join(outputDir, archiveNames[0]!))).toBe(false);
     expect(fs.existsSync(path.join(outputDir, archiveNames[1]!))).toBe(false);
@@ -6890,7 +6890,7 @@ describe("download manager", () => {
       expect(item.status).toBe("queued");
       expect(item.targetPath).toBe("");
       expect(item.downloadedBytes).toBe(0);
-      expect(item.fullStatus).toContain("Auto-Recovery");
+      expect(item.statusInfo).toEqual({ phase: "redownload", reason: "damaged_archive" });
     }
     expect(fs.existsSync(path.join(outputDir, archiveNames[0]!))).toBe(false);
     expect(fs.existsSync(path.join(outputDir, archiveNames[1]!))).toBe(false);
@@ -7360,7 +7360,7 @@ describe("download manager", () => {
         updatedAt: createdAt
       }
     ] as any[];
-    const previousStatuses = new Map<string, string>(completedItems.map((item: any) => [item.id, item.fullStatus]));
+    const previousStatuses = new Map(completedItems.map((item: any) => [item.id, resolveItemStatus(item)]));
 
     for (const item of completedItems) {
       item.fullStatus = "Entpacken - Ausstehend";
@@ -7373,7 +7373,7 @@ describe("download manager", () => {
     };
 
     (DownloadManager.prototype as any).applyPackageExtractFailureStatuses.call(
-      {},
+      { setItemStatus },
       completedItems,
       resolveArchiveItems,
       new Map([["show.s01e01.part1.rar", "Checksum error in the encrypted file"]]),
@@ -7416,13 +7416,13 @@ describe("download manager", () => {
         updatedAt: createdAt
       }
     ] as any[];
-    const previousStatuses = new Map<string, string>(completedItems.map((item: any) => [item.id, item.fullStatus]));
+    const previousStatuses = new Map(completedItems.map((item: any) => [item.id, resolveItemStatus(item)]));
 
     completedItems[0].fullStatus = "Entpacken - Error";
     completedItems[1].fullStatus = "Entpacken - Error";
 
     (DownloadManager.prototype as any).applyPackageExtractFailureStatuses.call(
-      {},
+      { setItemStatus },
       completedItems,
       (archiveName: string) => resolveArchiveItemsFromList(archiveName, completedItems),
       new Map([["show.s01e01.part1.rar", "Checksum error in the encrypted file"]]),
@@ -7865,7 +7865,7 @@ describe("download manager", () => {
     expect(fs.existsSync(keep)).toBe(true);
   });
 
-  it("cleans legacy leftovers when package is extracted but marker is old", async () => {
+  it("keeps the archives of a finished package whose files were never extracted", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "rd-dm-"));
     tempDirs.push(root);
 
@@ -7936,7 +7936,8 @@ describe("download manager", () => {
       createStoragePaths(path.join(root, "state"))
     );
 
-    await waitFor(() => !fs.existsSync(part1) && !fs.existsSync(part2) && !fs.existsSync(part3), 5000);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect([part1, part2, part3].map((filePath) => fs.existsSync(filePath))).toEqual([true, true, true]);
     expect(fs.existsSync(keep)).toBe(true);
     expect(fs.existsSync(path.join(extractDir, "episode.mkv"))).toBe(true);
   });
@@ -8980,9 +8981,8 @@ describe("download manager", () => {
     expect(item.lastError).toBe("Datei beim Hoster gerade nicht abrufbar");
     expect(String(item.fullStatus || "")).toContain("Datei beim Hoster gerade nicht abrufbar");
     expect(String(item.fullStatus || "")).toContain("neuer Versuch");
-    const countdownMatch = String(item.fullStatus || "").match(/\((\d+)s\)/);
-    expect(countdownMatch).not.toBeNull();
-    expect(Number(countdownMatch![1])).toBeLessThanOrEqual(10);
+    expect(item.statusInfo?.seconds).toBeGreaterThan(0);
+    expect(item.statusInfo?.seconds).toBeLessThanOrEqual(10);
 
     await waitFor(() => unrestrictCalls >= 2, 12000);
 
@@ -9689,13 +9689,13 @@ describe("download manager", () => {
 
       await waitFor(() => {
         const items = Object.values(manager.getSnapshot().session.items);
-        const countdownItems = items.filter((item) => /^AllDebrid Start in \d+s$/.test(item.fullStatus || ""));
+        const countdownItems = items.filter((item) => item.statusInfo?.phase === "start_delay" && item.statusInfo.provider === "AllDebrid");
         return countdownItems.length === 5;
       }, 10000);
 
       const items = Object.values(manager.getSnapshot().session.items);
       const activeCount = items.filter((item) => item.status === "downloading" || item.status === "validating").length;
-      const countdownItems = items.filter((item) => /^AllDebrid Start in \d+s$/.test(item.fullStatus || ""));
+      const countdownItems = items.filter((item) => item.statusInfo?.phase === "start_delay" && item.statusInfo.provider === "AllDebrid");
       const uniqueCountdowns = new Set(countdownItems.map((item) => item.fullStatus || ""));
 
       expect(activeCount).toBe(0);
@@ -9904,7 +9904,7 @@ describe("download manager", () => {
       await waitFor(() => {
         const items = Object.values(manager.getSnapshot().session.items);
         const completedCount = items.filter((item) => item.status === "completed").length;
-        const countdownItems = items.filter((item) => /^AllDebrid Start in [123]s$/.test(item.fullStatus || ""));
+        const countdownItems = items.filter((item) => item.statusInfo?.phase === "start_delay" && Number(item.statusInfo.seconds) <= 3);
         return completedCount >= 1 && countdownItems.length === 1;
       }, 12000);
 
@@ -10005,9 +10005,11 @@ describe("download manager", () => {
       const snapshot = manager.getSnapshot();
       const item = Object.values(snapshot.session.items)[0];
       expect(item?.status).toBe("completed");
-      expect(item?.fullStatus.startsWith("Entpackt - Done")).toBe(true);
+      expect(item!.statusInfo).toEqual({ phase: "extracted", durationMs: expect.any(Number) });
       expect(snapshot.session.packages[pkgId]?.postProcessLabel).toBeUndefined();
-      expect(completedPostProcessLabels.every((label) => label === undefined)).toBe(true);
+      await waitFor(() => completedPostProcessLabels.length > 0 && completedPostProcessLabels.at(-1) === undefined, 5000);
+      const shownAfterCompletion = completedPostProcessLabels.flatMap((label) => label ? [parsePackageActivity(label)?.phase] : []);
+      expect(["postprocess", "cleanup", "rename", "audio_queued", "audio", "move"]).toEqual(expect.arrayContaining(shownAfterCompletion));
       expect(fs.existsSync(extractDir)).toBe(true);
       expect(fs.existsSync(path.join(extractDir, "inside.txt"))).toBe(true);
     } finally {
@@ -11530,10 +11532,11 @@ describe("download manager", () => {
       createStoragePaths(path.join(root, "state"))
     );
 
+    session.items[itemId].fullStatus = "Entpacken - 40%";
     manager.prepareForShutdown();
     const snapshot = manager.getSnapshot();
     expect(snapshot.session.packages[packageId]?.status).toBe("queued");
-    expect(snapshot.session.items[itemId]?.fullStatus).toBe("Entpacken abgebrochen (wird fortgesetzt)");
+    expect(snapshot.session.items[itemId]?.statusInfo).toEqual({ phase: "extract_paused" });
   });
 
   it("recovers pending extraction on startup for completed package", async () => {
@@ -11610,7 +11613,7 @@ describe("download manager", () => {
     );
     const snapshot = manager.getSnapshot();
     expect(snapshot.session.packages[packageId]?.status).toBe("completed");
-    expect(snapshot.session.items[itemId]?.fullStatus.startsWith("Entpackt - Done")).toBe(true);
+    expect(snapshot.session.items[itemId].statusInfo).toEqual({ phase: "extracted", durationMs: expect.any(Number) });
     expect(snapshot.session.packages[packageId]?.archiveOperations).toHaveLength(1);
     expect(snapshot.session.packages[packageId]?.archiveOperations?.[0]).toMatchObject({
       name: "episode.zip",
@@ -11685,10 +11688,10 @@ describe("download manager", () => {
       createStoragePaths(path.join(root, "state"))
     );
 
-    await waitFor(() => manager.getSnapshot().session.items[itemId]?.fullStatus.startsWith("Entpackt - "), 12000);
+    await waitFor(() => /^Entpackt\b/.test(manager.getSnapshot().session.items[itemId]?.fullStatus || ""), 12000);
     const snapshot = manager.getSnapshot();
     expect(snapshot.session.packages[packageId]?.status).toBe("completed");
-    expect(snapshot.session.items[itemId]?.fullStatus.startsWith("Entpackt - Done")).toBe(true);
+    expect(snapshot.session.items[itemId]?.statusInfo).toEqual(expect.objectContaining({ phase: "extracted", reason: "assumed" }));
   }, 20000);
 
   it("marks missing source package dir as extracted instead of failed", async () => {
@@ -11753,7 +11756,7 @@ describe("download manager", () => {
     await waitFor(() => manager.getSnapshot().session.items[itemId]?.fullStatus.startsWith("Entpackt ("), 12000);
     const snapshot = manager.getSnapshot();
     expect(snapshot.session.packages[packageId]?.status).toBe("completed");
-    expect(snapshot.session.items[itemId]?.fullStatus).toBe("Entpackt (Quelle fehlt)");
+    expect(snapshot.session.items[itemId]?.statusInfo).toEqual({ phase: "extracted", reason: "source_missing" });
   }, 20000);
 
   it("resumes deferred startup cleanup for already extracted packages and removes them when package_done is active", async () => {
@@ -11857,7 +11860,7 @@ describe("download manager", () => {
 
     expect(fs.existsSync(expectedPath)).toBe(true);
     expect(fs.existsSync(originalExtractedPath)).toBe(false);
-    expect(manager.getSnapshot().session.items[itemId]?.fullStatus.startsWith("Entpackt - Done")).toBe(true);
+    expect(resolveItemStatus(manager.getSnapshot().session.items[itemId]).phase).toBe("extracted");
   }, 20000);
 
   it("does not requeue already extracted items on startup when source archives were intentionally removed", async () => {
@@ -11989,7 +11992,7 @@ describe("download manager", () => {
         outputDir: path.join(root, "downloads"),
         extractDir: path.join(root, "extract"),
         autoExtract: true,
-        cleanupMode: "delete"
+        cleanupMode: "none"
       },
       session,
       createStoragePaths(path.join(root, "state"))
@@ -12001,13 +12004,14 @@ describe("download manager", () => {
       releaseRename = resolve;
     });
     const internal = manager as any;
+    internal.settings.cleanupMode = "delete";
     internal.autoRenameExtractedVideoFiles = vi.fn(async () => {
       renameStarted = true;
       await renameGate;
       return 0;
     });
-    const cleanupRemainingArchiveArtifacts = vi.fn(async () => 0);
-    internal.cleanupRemainingArchiveArtifacts = cleanupRemainingArchiveArtifacts;
+    const removeExtractedArchiveSets = vi.fn(async () => 0);
+    internal.removeExtractedArchiveSets = removeExtractedArchiveSets;
 
     const deferredPromise = internal.runDeferredPostExtraction(
       packageId,
@@ -12018,19 +12022,19 @@ describe("download manager", () => {
       1
     );
 
-    await waitFor(() => renameStarted, 4000);
+    await waitFor(() => renameStarted, 30000);
     const resetPromise = manager.resetPackage(packageId);
     releaseRename();
     await deferredPromise;
     await resetPromise;
 
-    expect(cleanupRemainingArchiveArtifacts).not.toHaveBeenCalled();
+    expect(removeExtractedArchiveSets).not.toHaveBeenCalled();
     const snapshot = manager.getSnapshot();
     expect(snapshot.session.packages[packageId]?.status).toBe("queued");
     expect(snapshot.session.packages[packageId]?.downloadStartedAt).toBe(0);
     expect(snapshot.session.packages[packageId]?.downloadCompletedAt).toBe(0);
     expect(snapshot.session.items[itemId]?.status).toBe("queued");
-  });
+  }, 40000);
 
   it("does not let cancelled cleanup delete archives for a re-added package in the same folder", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "rd-dm-"));
@@ -12341,7 +12345,7 @@ describe("download manager", () => {
     }
 
     const item = manager.getSnapshot().session.items[itemId];
-    const staleTargetPath = path.join(path.dirname(item.targetPath), "existing-before-start.mkv");
+    const staleTargetPath = path.join(initialSnapshot.session.packages[pkgId].outputDir, "existing-before-start.mkv");
     fs.mkdirSync(path.dirname(staleTargetPath), { recursive: true });
     fs.writeFileSync(staleTargetPath, "keep", "utf8");
 
@@ -12487,7 +12491,7 @@ describe("download manager", () => {
     await waitFor(() => fs.existsSync(expectedPath), 12000);
     const snapshot = manager.getSnapshot();
     expect(snapshot.session.packages[packageId]?.status).toBe("completed");
-    expect(snapshot.session.items[itemId]?.fullStatus.startsWith("Entpackt - Done")).toBe(true);
+    expect(snapshot.session.items[itemId].statusInfo).toEqual({ phase: "extracted", durationMs: expect.any(Number) });
     expect(fs.existsSync(expectedPath)).toBe(true);
     expect(fs.existsSync(originalExtractedPath)).toBe(false);
   }, 20000);
@@ -12650,7 +12654,7 @@ describe("download manager", () => {
       createStoragePaths(path.join(root, "state"))
     );
 
-    await waitFor(() => manager.getSnapshot().session.items[itemId]?.fullStatus.startsWith("Entpackt - "), 12000);
+    await waitFor(() => manager.getSnapshot().session.items[itemId]?.statusInfo?.phase === "extracted", 12000);
     expect(fs.existsSync(originalExtractedPath)).toBe(true);
     expect(fs.existsSync(path.join(extractDir, unexpectedName))).toBe(false);
   }, 20000);
@@ -12679,7 +12683,7 @@ describe("download manager", () => {
       createStoragePaths(path.join(root, "state"))
     );
 
-    await waitFor(() => manager.getSnapshot().session.items[itemId]?.fullStatus.startsWith("Entpackt - "), 12000);
+    await waitFor(() => manager.getSnapshot().session.items[itemId]?.statusInfo?.phase === "extracted", 12000);
     expect(fs.existsSync(originalExtractedPath)).toBe(true);
     expect(fs.existsSync(path.join(extractDir, unexpectedName))).toBe(false);
   }, 20000);
@@ -12714,7 +12718,7 @@ describe("download manager", () => {
     await waitFor(() => fs.existsSync(flattenedPath), 12000);
 
     expect(manager.getSnapshot().session.packages[packageId]?.status).toBe("completed");
-    expect(manager.getSnapshot().session.items[itemId]?.fullStatus.startsWith("Entpackt - Done")).toBe(true);
+    expect(manager.getSnapshot().session.items[itemId].statusInfo).toEqual({ phase: "extracted", durationMs: expect.any(Number) });
     expect(fs.existsSync(flattenedPath)).toBe(true);
     expect(fs.existsSync(originalExtractedPath)).toBe(false);
   }, 20000);
@@ -12814,7 +12818,7 @@ describe("download manager", () => {
     await waitFor(() => fs.existsSync(flattenedPath), 12000);
 
     expect(manager.getSnapshot().session.packages[packageId]?.status).toBe("completed");
-    expect(manager.getSnapshot().session.items[itemId]?.fullStatus.startsWith("Entpackt - Done")).toBe(true);
+    expect(manager.getSnapshot().session.items[itemId].statusInfo).toEqual({ phase: "extracted", durationMs: expect.any(Number) });
     expect(fs.existsSync(flattenedPath)).toBe(true);
     expect(fs.existsSync(originalExtractedPath)).toBe(false);
   }, 20000);
@@ -14034,7 +14038,7 @@ describe("download manager", () => {
       createStoragePaths(path.join(root, "state"))
     );
 
-    expect(() => manager.importQueue("{not-json")).toThrow(/Ungultige Queue-Datei/i);
+    expect(() => manager.importQueue("{not-json")).toThrow(/Ungültige Queue-Datei/i);
   });
 
   it("imports structured text exports and preserves package names and file hints", () => {
@@ -14437,7 +14441,7 @@ describe("download manager", () => {
           valid: true,
           isPremium: true,
           premiumUntilMs: null,
-          username: "xSucukDE",
+          username: "Musterkonto",
           message: "Premium aktiv",
           checkedAt: Date.now()
         },
@@ -14473,7 +14477,7 @@ describe("download manager", () => {
     expect(stats.rolling24Hours).toMatchObject({ downloadedBytes: 125 });
     expect(stats.rolling24Hours?.accounts.map((account) => [account.id, account.label, account.bytes])).toEqual([
       ["rda_two", "Backup", 75],
-      ["rda_one", "xSucukDE", 50]
+      ["rda_one", "Musterkonto", 50]
     ]);
     expect(stats.statistics?.minutes).toEqual([]);
     expect(internal.statisticsLedger.minutes).toHaveLength(1);

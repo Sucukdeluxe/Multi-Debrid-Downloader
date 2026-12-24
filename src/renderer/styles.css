@@ -351,7 +351,7 @@ body,
   border: 1px solid var(--border);
   border-radius: 6px;
   overflow: hidden;
-  height: 28px;
+  height: 29px;
 }
 
 .menu-spinner.disabled {
@@ -364,7 +364,7 @@ body,
   background: var(--field);
   color: var(--text);
   border: none;
-  padding: 0 6px;
+  padding: 0 6px 1px;
   font: inherit;
   font-size: 13px;
   text-align: center;
@@ -378,6 +378,7 @@ body,
 }
 
 .menu-spinner-arrows button {
+  box-sizing: content-box;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -387,10 +388,13 @@ body,
   cursor: pointer;
   padding: 0;
   width: 18px;
-  flex: 1;
-  font-size: 8px;
-  line-height: 1;
+  flex: 1 1 0;
   transition: background 0.1s;
+}
+
+.menu-spinner-arrows svg {
+  display: block;
+  flex: 0 0 auto;
 }
 
 .menu-spinner-arrows button:hover {
@@ -414,6 +418,18 @@ body,
   color: var(--muted);
   font-size: 12px;
   white-space: nowrap;
+}
+
+.menu-speed-status {
+  grid-column: 1 / -1;
+  width: 0;
+  min-width: 100%;
+  min-height: 36px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: normal;
 }
 
 .control-strip {

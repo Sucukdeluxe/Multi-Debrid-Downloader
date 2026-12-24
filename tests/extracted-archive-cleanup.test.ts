@@ -145,7 +145,7 @@ describe("archives of an unfinished package", () => {
 
   it("is triggered from the hybrid extraction step", () => {
     const source = fs.readFileSync(path.join(__dirname, "../src/main/download-manager.ts"), "utf8");
-    const hybridEnd = source.slice(source.indexOf("await this.collectMkvFilesToLibrary(packageId, pkg, hybridShouldAbort, true);"), source.indexOf("hybridHandle.task = hybridTask;"));
+    const hybridEnd = source.slice(source.indexOf("await this.collectMkvFilesToLibrary(packageId, pkg, hybridShouldAbort, true, { skipFreshCheck: true });"), source.indexOf("hybridHandle.task = hybridTask;"));
     expect(hybridEnd).toContain("this.queueExtractedArchiveCleanup(packageId);");
   });
 });

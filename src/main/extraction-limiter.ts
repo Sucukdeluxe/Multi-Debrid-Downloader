@@ -30,47 +30,56 @@ export class ExtractionLimiter {
     }
   }
 
-  updateLimit(limit: number): void {
-    this.limit = Math.max(1, Math.min(this.ceiling, Math.floor(limit) || 1));
-    this.drain();
+  private setLimit(limit: number): boolean {
+    const next = Math.max(1, Math.min(this.ceiling, Math.floor(limit) || 1));
+    if (next === this.limit) return false;
+    this.limit = next;
+    return true;
   }
 
-  acquire(limit: number, signal?: AbortSignal): Promise<() => void> {
+  updateLimit(limit: number): void {
+    const changed = this.setLimit(limit);
+    if (this.drain() || changed) this.notify();
+  }
+
+  acquire(limit?: number, signal?: AbortSignal): Promise<() => void> {
     if (signal?.aborted) return Promise.reject(new Error(this.abortMessage));
-    this.limit = Math.max(1, Math.min(this.ceiling, Math.floor(limit) || 1));
+    if (limit !== undefined) this.setLimit(limit);
     return new Promise((resolve, reject) => {
       const waiter: Waiter = {
         signal,
         abort: () => {
           this.waiters = this.waiters.filter(entry => entry !== waiter);
           reject(new Error(this.abortMessage));
-          this.drain();
+          if (this.drain()) this.notify();
         },
         grant: () => {
           this.active++;
-          this.notify();
           let released = false;
           resolve(() => {
             if (released) return;
             released = true;
             this.active--;
-            this.notify();
             this.drain();
+            this.notify();
           });
         }
       };
       signal?.addEventListener("abort", waiter.abort, { once: true });
       this.waiters.push(waiter);
-      this.drain();
+      if (this.drain()) this.notify();
     });
   }
 
-  private drain(): void {
+  private drain(): boolean {
+    let granted = false;
     while (this.active < this.limit && this.waiters.length) {
       const waiter = this.waiters.shift()!;
       waiter.signal?.removeEventListener("abort", waiter.abort);
       waiter.grant();
+      granted = true;
     }
+    return granted;
   }
 }
 

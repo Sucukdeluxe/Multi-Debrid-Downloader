@@ -69,7 +69,8 @@ describe("Real-Debrid download failure isolation", () => {
     const before = Date.now();
     await internal.processItem(tasks[0]);
     expect(items[0].status).toBe("queued");
-    expect(items[0].fullStatus).toContain("Downloadserver HTTP 503");
+    expect(items[0].statusInfo).toEqual(expect.objectContaining({ phase: "retry", reason: "server", http: 503 }));
+    expect(items[0].fullStatus).toContain("Downloadserver meldet HTTP 503");
     expect(internal.retryAfterByItem.get(items[0].id)).toBeGreaterThanOrEqual(before + 12000);
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(tasks[1].abortController.signal.aborted).toBe(false);

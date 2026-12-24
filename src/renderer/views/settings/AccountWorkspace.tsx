@@ -11,6 +11,7 @@ import {
   type ReactElement,
   type UIEvent
 } from "react";
+import { EMPTY_VALUE } from "../../empty-value";
 import { SlidingSelection } from "../../ui/SlidingSelection";
 import { AccountPriorityControls, type AccountPriorityModel } from "./AccountPriorityControls";
 import type { AccountSelectionMode } from "../../../shared/account-usage-rules";
@@ -178,7 +179,7 @@ function renderAccountIdentityCell({
   value: string;
   onCopy: (label: "Benutzername" | "E-Mail", value: string) => void;
 }): ReactElement {
-  const copyable = value.trim() !== "" && value !== "—";
+  const copyable = value.trim() !== "" && value !== EMPTY_VALUE;
   return (
     <span className={className} role="cell" title={copyable ? "Klicken zum Kopieren" : value}>
       {copyable ? (
@@ -682,7 +683,7 @@ const AccountRuntime = memo(function AccountRuntime({ model }: Pick<AccountWorks
           <article className="settings-runtime-provider-card" key={provider.id}>
             <header>
               <h3>{provider.label}</h3>
-              <span>{provider.availableAccountCount} von {provider.accountCount} verfügbar</span>
+              <span>{`${provider.availableAccountCount} von ${provider.accountCount} verfügbar`}</span>
             </header>
             <div>
               <span><strong>{provider.activeDownloads}</strong>{provider.activeDownloads === 1 ? " aktiver Download" : " aktive Downloads"}</span>
@@ -708,7 +709,7 @@ const AccountRuntime = memo(function AccountRuntime({ model }: Pick<AccountWorks
             <div className="settings-runtime-row" key={account.id} role="row">
               <span className="settings-runtime-account" role="cell">
                 <strong>{account.providerLabel}</strong>
-                <small>{account.modeLabel}{account.identity && account.identity !== "—" ? ` · ${account.identity}` : ""}</small>
+                <small>{account.modeLabel}{account.identity && account.identity !== EMPTY_VALUE ? ` · ${account.identity}` : ""}</small>
               </span>
               <span role="cell"><span className={`settings-runtime-state is-${account.stateTone}`}>{account.stateLabel}</span></span>
               <span role="cell">{account.activeDownloads}</span>
@@ -927,7 +928,7 @@ export function AccountAddDialog({
       {selectedOption ? (
         <>
           <div className="settings-account-option-summary">
-            <strong>Zugangsdaten für {selectedOption.title}</strong>
+            <strong>{`Zugangsdaten für ${selectedOption.title}`}</strong>
             <span>{selectedOption.description}</span>
           </div>
           <AccountDialogFields fields={model.fields} onChange={actions.onFieldChange} />

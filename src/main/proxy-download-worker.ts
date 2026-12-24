@@ -2,10 +2,9 @@ import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
-import { performance } from "node:perf_hooks";
 import type { IncomingMessage } from "node:http";
 import { HttpsProxyAgent } from "https-proxy-agent";
-import { sharedDiskWritePacer } from "./disk-write-pacer";
+import { DiskLatencyProbe, PacedShareWindow, sharedDiskLatencyMeter, sharedDiskWritePacer } from "./disk-write-pacer";
 import {
   getProcessingBudget,
   setProcessingBudget,
@@ -26,6 +25,7 @@ import {
   type ProxySegmentedDownloadResult
 } from "./proxy-segmented-download";
 import { markFileSparse } from "./sparse-file";
+import { limitedBatchBytes, TransferSpeedLimits, type TransferSpeedSession } from "./transfer-speed-limits";
 
 const SNAPSHOT_INTERVAL_MS = 250;
 const DEFAULT_PROGRESS_INTERVAL_MS = 200;
@@ -34,6 +34,7 @@ const MAX_PROGRESS_INTERVAL_MS = 500;
 const MAX_REDIRECTS = 10;
 const MAX_ERROR_BODY_BYTES = 8192;
 const MAX_SINGLE_IN_FLIGHT_WRITES = 2;
+const LIMITED_BATCH_INTERVAL_MS = 100;
 const MAX_SINGLE_PROXY_AGENTS = 32;
 const SPARSE_PREALLOC_THRESHOLD_BYTES = 16 * 1024 * 1024;
 const HTML_DOWNLOAD_PREFIX_RE = /^\s*(?:<script\b[\s\S]{0,256}<\/script>\s*)*(?:<!doctype\s+html\b|<html\b)/i;
@@ -138,6 +139,7 @@ interface ConfigureMessage {
   totalConnectionLimit?: number;
   downloadWrites?: number;
   speedLimitBps?: number;
+  perDownloadSpeedLimitBps?: number;
   paused?: boolean;
   activeExtractions?: number;
   maxWriteBps?: number;
@@ -150,10 +152,10 @@ interface SetDiskPacingMessage {
   downloadWrites?: number;
 }
 
-interface SetSpeedLimitMessage {
-  type: "set-speed-limit";
-  bytesPerSecond: number;
-  downloadId?: string;
+interface SetSpeedLimitsMessage {
+  type: "set-speed-limits";
+  globalBps: number;
+  perDownloadBps: number;
 }
 
 interface SetPausedMessage {
@@ -170,7 +172,7 @@ type HostToWorkerMessage =
   | SingleControlMessage
   | ConfigureMessage
   | SetDiskPacingMessage
-  | SetSpeedLimitMessage
+  | SetSpeedLimitsMessage
   | SetPausedMessage
   | { type: "reset-stats" }
   | { type: "request-snapshot" }
@@ -229,70 +231,11 @@ class PauseGate {
   }
 }
 
-class ByteRateLimiter {
-  private limitBps = 0;
-  private nextAvailableMs = 0;
-  private readonly wakeups = new Set<() => void>();
-
-  public setLimit(bytesPerSecond: number): void {
-    const next = Number.isFinite(bytesPerSecond) && bytesPerSecond > 0 ? Math.floor(bytesPerSecond) : 0;
-    if (next === this.limitBps) return;
-    this.limitBps = next;
-    this.nextAvailableMs = 0;
-    for (const wake of [...this.wakeups]) wake();
-  }
-
-  public getLimit(): number {
-    return this.limitBps;
-  }
-
-  public async throttle(bytes: number, signal: AbortSignal): Promise<void> {
-    if (this.limitBps <= 0 || bytes <= 0) return;
-    const rate = this.limitBps;
-    const now = performance.now();
-    this.nextAvailableMs = Math.max(this.nextAvailableMs, now) + (bytes * 1000) / rate;
-    const targetMs = this.nextAvailableMs;
-    while (!signal.aborted && this.limitBps > 0) {
-      const remaining = Math.ceil(targetMs - performance.now());
-      if (remaining <= 0) return;
-      await new Promise<void>((resolve, reject) => {
-        if (signal.aborted) {
-          reject(new Error("aborted:proxy_download"));
-          return;
-        }
-        let settled = false;
-        const finish = (error?: Error): void => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          signal.removeEventListener("abort", onAbort);
-          this.wakeups.delete(onWake);
-          if (error) reject(error);
-          else resolve();
-        };
-        const onAbort = (): void => finish(new Error("aborted:proxy_download"));
-        const onWake = (): void => finish();
-        const timer = setTimeout(() => finish(), remaining);
-        timer.unref?.();
-        signal.addEventListener("abort", onAbort, { once: true });
-        this.wakeups.add(onWake);
-      });
-      if (this.limitBps !== rate) {
-        return;
-      }
-    }
-    if (signal.aborted) {
-      throw new Error("aborted:proxy_download");
-    }
-  }
-}
-
 interface ActiveSegmentedSession {
   id: number;
   downloadId: string;
   abortController: AbortController;
   pauseGate: PauseGate;
-  rateLimiter: ByteRateLimiter;
   cancelling: boolean;
   donePromise: Promise<void>;
 }
@@ -305,7 +248,6 @@ interface SingleProxySession {
   res: IncomingMessage | null;
   connectTimer: ReturnType<typeof setTimeout> | null;
   progressTimer: ReturnType<typeof setInterval> | null;
-  limitTimer: ReturnType<typeof setTimeout> | null;
   drainTimer: ReturnType<typeof setTimeout> | null;
   pausedByMain: boolean;
   pausedByDisk: boolean;
@@ -314,7 +256,7 @@ interface SingleProxySession {
   preparingStream: boolean;
   failing: boolean;
   cancelling: boolean;
-  speedLimitBps: number;
+  speed: TransferSpeedSession | null;
   flushedWritten: number;
   finalUrl: string;
   preStreamError: Error | null;
@@ -331,9 +273,8 @@ interface SingleProxySession {
 
 const parentPort = (process as NodeJS.Process & { parentPort?: ParentPortLike }).parentPort;
 const globalPauseGate = new PauseGate();
-const globalRateLimiter = new ByteRateLimiter();
+const speedLimits = new TransferSpeedLimits();
 const perDownloadPaused = new Map<string, boolean>();
-const perDownloadSpeedLimits = new Map<string, number>();
 const segmentedSessions = new Map<number, ActiveSegmentedSession>();
 const singleSessions = new Map<number, SingleProxySession>();
 const singleProxyAgents = new Map<string, HttpsProxyAgent<string>>();
@@ -346,10 +287,7 @@ function applyDiskPacing(activeExtractions: number, maxWriteBps?: number): void 
     ? Math.floor(activeExtractions)
     : 0;
   diskPacingActiveExtractions = normalizedActive;
-  const effectiveCap = normalizedActive > 0 && typeof maxWriteBps === "number" && Number.isFinite(maxWriteBps) && maxWriteBps > 0
-    ? Math.floor(maxWriteBps)
-    : 0;
-  sharedDiskWritePacer.setLimitBps(effectiveCap);
+  sharedDiskWritePacer.setLimitBps(maxWriteBps ?? 0);
 }
 
 function postToHost(message: Record<string, unknown>): void {
@@ -394,6 +332,7 @@ function buildWorkerSnapshot() {
       activeExtractions: diskPacingActiveExtractions,
       maxWriteBps: sharedDiskWritePacer.getLimitBps()
     },
+    diskWriter: { ...sharedDiskWritePacer.getStats(), latency: sharedDiskLatencyMeter.getStats() },
     writeBufferPool: getProxyWriteBufferPoolStats(),
     tlsSessionCache: getProxyTlsSessionCacheStats(),
     connectionPool: getProxyConnectionPoolStats(),
@@ -425,15 +364,11 @@ function startSegmentedDownload(msg: SegmentedStartMessage): void {
   const abortController = new AbortController();
   const downloadId = String(msg.downloadId || msg.targetPath || msg.id);
   const pauseGate = new PauseGate();
-  const rateLimiter = new ByteRateLimiter();
+  const speed = speedLimits.open(downloadId, Number(msg.speedLimitBps || 0));
   const initialPaused = perDownloadPaused.has(downloadId)
     ? Boolean(perDownloadPaused.get(downloadId))
     : Boolean(msg.paused);
   pauseGate.setPaused(initialPaused);
-  const initialLimit = perDownloadSpeedLimits.has(downloadId)
-    ? Number(perDownloadSpeedLimits.get(downloadId) || 0)
-    : Number(msg.speedLimitBps || 0);
-  rateLimiter.setLimit(initialLimit);
 
   let pendingProgressDelta = 0;
   let latestDownloadedBytes = 0;
@@ -441,7 +376,21 @@ function startSegmentedDownload(msg: SegmentedStartMessage): void {
   let hasPendingProgress = false;
   let pendingTrafficBytes = 0;
   let lastDiskActive: boolean | null = null;
+  const pacedShare = new PacedShareWindow();
+  let lastDiskPaced = false;
   let lastOriginBackoff: boolean | null = null;
+
+  const reportDiskPacing = (): void => {
+    const diskPaced = pacedShare.isPaced();
+    if (diskPaced === lastDiskPaced) return;
+    lastDiskPaced = diskPaced;
+    postToHost({ type: "seg-disk-pacing", id: msg.id, active: diskPaced });
+  };
+
+  const reportProgressTick = (): void => {
+    reportDiskPacing();
+    flushProgress();
+  };
 
   const flushProgress = (): void => {
     if (!hasPendingProgress && pendingTrafficBytes <= 0) return;
@@ -464,7 +413,7 @@ function startSegmentedDownload(msg: SegmentedStartMessage): void {
     });
   };
 
-  const progressTimer = setInterval(flushProgress, clampProgressInterval(msg.progressIntervalMs));
+  const progressTimer = setInterval(reportProgressTick, clampProgressInterval(msg.progressIntervalMs));
   progressTimer.unref?.();
 
   const session: ActiveSegmentedSession = {
@@ -472,7 +421,6 @@ function startSegmentedDownload(msg: SegmentedStartMessage): void {
     downloadId,
     abortController,
     pauseGate,
-    rateLimiter,
     cancelling: false,
     donePromise: Promise.resolve()
   };
@@ -513,14 +461,10 @@ function startSegmentedDownload(msg: SegmentedStartMessage): void {
           await globalPauseGate.waitIfPaused(abortController.signal);
           await pauseGate.waitIfPaused(abortController.signal);
         },
-        isSpeedLimited: () => globalRateLimiter.getLimit() > 0 || rateLimiter.getLimit() > 0,
+        isSpeedLimited: () => speed.isLimited(),
+        getLimitedBatchBytes: (connections: number) => speed.isLimited() ? limitedBatchBytes(speed.getShareBps(), connections) : 0,
         throttle: async (bytes: number) => {
-          if (globalRateLimiter.getLimit() > 0) {
-            await globalRateLimiter.throttle(bytes, abortController.signal);
-          }
-          if (rateLimiter.getLimit() > 0) {
-            await rateLimiter.throttle(bytes, abortController.signal);
-          }
+          await speed.reserve(bytes);
         },
         onTrafficBytes: (bytes: number) => {
           if (bytes > 0) {
@@ -543,6 +487,10 @@ function startSegmentedDownload(msg: SegmentedStartMessage): void {
           if (lastDiskActive === active) return;
           lastDiskActive = active;
           postToHost({ type: "seg-disk-activity", id: msg.id, active });
+        },
+        onDiskPacing: (active: boolean) => {
+          if (active) pacedShare.begin();
+          else pacedShare.end();
         },
         onWaitingOnOriginBackoff: (waiting: boolean) => {
           if (lastOriginBackoff === waiting) return;
@@ -575,8 +523,11 @@ function startSegmentedDownload(msg: SegmentedStartMessage): void {
       } else {
         postToHost({ type: "seg-error", id: msg.id, error: serializeError(error) });
       }
+    } finally {
+      speed.close();
     }
   })();
+  abortController.signal.addEventListener("abort", () => speed.close(), { once: true });
 }
 
 function normalizeHeaders(raw: http.IncomingHttpHeaders | undefined): Record<string, string> {
@@ -674,22 +625,12 @@ function cleanupSingleSession(id: number): SingleProxySession | null {
   s.closed = true;
   if (s.connectTimer) { clearTimeout(s.connectTimer); s.connectTimer = null; }
   if (s.progressTimer) { clearInterval(s.progressTimer); s.progressTimer = null; }
-  if (s.limitTimer) { clearTimeout(s.limitTimer); s.limitTimer = null; }
+  if (s.speed) { s.speed.close(); s.speed = null; }
   if (s.drainTimer) { clearTimeout(s.drainTimer); s.drainTimer = null; }
   if (s.req) { try { s.req.destroy(); } catch {} s.req = null; }
   if (s.res) { try { s.res.destroy(); } catch {} s.res = null; }
   syncSnapshotTimer();
   return s;
-}
-
-function effectiveSingleSpeedLimit(session: SingleProxySession): number {
-  const candidates = [
-    globalRateLimiter.getLimit(),
-    session.speedLimitBps,
-    perDownloadSpeedLimits.get(session.downloadId) || 0
-  ].filter((value) => value > 0);
-  if (candidates.length === 0) return 0;
-  return Math.min(...candidates);
 }
 
 function isSingleSessionPaused(session: SingleProxySession): boolean {
@@ -714,7 +655,6 @@ function startSingleConnect(msg: SingleConnectMessage): void {
     res: null,
     connectTimer: null,
     progressTimer: null,
-    limitTimer: null,
     drainTimer: null,
     pausedByMain: false,
     pausedByDisk: false,
@@ -723,7 +663,7 @@ function startSingleConnect(msg: SingleConnectMessage): void {
     preparingStream: false,
     failing: false,
     cancelling: false,
-    speedLimitBps: 0,
+    speed: null,
     flushedWritten: 0,
     finalUrl: msg.url,
     preStreamError: null,
@@ -926,15 +866,7 @@ async function writeBufferExact(
     if (signal?.aborted) {
       throw new Error("aborted:proxy_download");
     }
-    const remaining = buffer.length - offset;
-    const paceLimit = sharedDiskWritePacer.getLimitBps();
-    const sliceLength = paceLimit > 0
-      ? Math.min(remaining, sharedDiskWritePacer.getChunkSizeBytes(remaining))
-      : remaining;
-    if (paceLimit > 0) {
-      await sharedDiskWritePacer.consume(sliceLength, signal);
-    }
-    const { bytesWritten } = await handle.write(buffer, offset, sliceLength, position + offset);
+    const { bytesWritten } = await handle.write(buffer, offset, buffer.length - offset, position + offset);
     if (bytesWritten <= 0) {
       throw new Error("proxy_disk_write_zero");
     }
@@ -992,7 +924,7 @@ async function startSingleStream(msg: SingleStreamMessage): Promise<void> {
 
   session.streaming = true;
   session.preparingStream = true;
-  session.speedLimitBps = Number(msg.speedLimitBps || 0);
+  session.speed = speedLimits.open(session.downloadId, Number(msg.speedLimitBps || 0));
   if (session.onPreStreamError) { res.off("error", session.onPreStreamError); session.onPreStreamError = null; }
   if (session.onPreStreamEnd) { res.off("end", session.onPreStreamEnd); session.onPreStreamEnd = null; }
   if (session.onPreStreamClose) { res.off("close", session.onPreStreamClose); session.onPreStreamClose = null; }
@@ -1005,6 +937,7 @@ async function startSingleStream(msg: SingleStreamMessage): Promise<void> {
   let preAllocated = false;
   let fileHandle: fs.promises.FileHandle | null = null;
   const writeAbortController = new AbortController();
+  const latencyProbe = new DiskLatencyProbe(msg.targetPath, sharedDiskLatencyMeter, () => sharedDiskWritePacer.getLimitBps() > 0);
 
   try {
     await fs.promises.mkdir(path.dirname(msg.targetPath), { recursive: true });
@@ -1099,10 +1032,15 @@ async function startSingleStream(msg: SingleStreamMessage): Promise<void> {
   let currentSpeedBps = 0;
   let throughputWindowStarted = Date.now();
   let throughputWindowBytes = 0;
-  let limitWindowStarted = Date.now();
-  let limitWindowBytes = 0;
-  let blockedOnDiskSince = 0;
+  let suspendedSince = 0;
+  let suspendedInWindowMs = 0;
+  let limitPendingBytes = 0;
+  let limitGrant: Promise<void> | null = null;
+  let lastLimitReserveAt = Date.now();
+  let diskWriteSince = 0;
+  const pacedShare = new PacedShareWindow();
   let inFlightWrites = 0;
+  let received = false;
   let finishing = false;
   let terminalStarted = false;
   let checkedHtml = existingBytes > 0 || Boolean(msg.expectsHtml);
@@ -1119,16 +1057,23 @@ async function startSingleStream(msg: SingleStreamMessage): Promise<void> {
   const updateResumeState = (): void => {
     if (session.closed || finishing || session.failing || session.cancelling || !session.res) return;
     if (isSingleSessionPaused(session) || session.pausedByDisk || session.pausedByLimit) {
+      suspendedSince ||= Date.now();
       session.res.pause();
-    } else {
-      session.res.resume();
+      return;
     }
+    if (suspendedSince > 0) {
+      const now = Date.now();
+      suspendedInWindowMs += now - suspendedSince;
+      suspendedSince = 0;
+      lastDataAt = now;
+    }
+    session.res.resume();
   };
   session.updateResumeState = updateResumeState;
 
   const stopTimersAndSocket = (): void => {
     if (session.progressTimer) { clearInterval(session.progressTimer); session.progressTimer = null; }
-    if (session.limitTimer) { clearTimeout(session.limitTimer); session.limitTimer = null; }
+    session.speed?.close();
     clearDrainTimer();
     try { res.removeAllListeners("data"); } catch {}
     try { res.destroy(); } catch {}
@@ -1137,6 +1082,7 @@ async function startSingleStream(msg: SingleStreamMessage): Promise<void> {
 
   const closeFileHandleCleanly = async (getTruncateBytes: (() => number) | null, removeFile: boolean): Promise<void> => {
     await writeChain.catch(() => {});
+    await latencyProbe.close();
     const fh = fileHandle;
     fileHandle = null;
     if (fh) {
@@ -1228,24 +1174,26 @@ async function startSingleStream(msg: SingleStreamMessage): Promise<void> {
     failStream(err?.message || String(err), err?.code ? String(err.code) : "", false);
   };
 
-  const enterDiskBackpressure = (): void => {
-    if (session.pausedByDisk) return;
-    session.pausedByDisk = true;
-    blockedOnDiskSince = Date.now();
-    updateResumeState();
+  const armDrainTimer = (): void => {
     clearDrainTimer();
+    if (!session.pausedByDisk || diskWriteSince === 0 || finishing) return;
     session.drainTimer = setTimeout(() => {
       failStream("write_drain_timeout", "ETIMEDOUT", false);
     }, drainTimeoutMs);
     session.drainTimer.unref?.();
   };
 
+  const enterDiskBackpressure = (): void => {
+    if (session.pausedByDisk) return;
+    session.pausedByDisk = true;
+    updateResumeState();
+    armDrainTimer();
+  };
+
   const maybeLeaveDiskBackpressure = (): void => {
     if (!session.pausedByDisk) return;
     if (inFlightWrites >= MAX_SINGLE_IN_FLIGHT_WRITES) return;
     session.pausedByDisk = false;
-    blockedOnDiskSince = 0;
-    lastDataAt = Date.now();
     clearDrainTimer();
     updateResumeState();
   };
@@ -1279,10 +1227,20 @@ async function startSingleStream(msg: SingleStreamMessage): Promise<void> {
         return;
       }
       try {
+        if (sharedDiskWritePacer.getLimitBps() > 0) {
+          pacedShare.begin();
+          await sharedDiskWritePacer.consume(toWrite, writeAbortController.signal);
+          pacedShare.end();
+        }
+        diskWriteSince = Date.now();
+        armDrainTimer();
         await withProcessingBudget("downloadWrites", writeAbortController.signal, async () => {
-          if (!fileHandle || session.closed || session.failing || session.cancelling) return;
+          if (!fileHandle || session.closed || session.failing || session.cancelling) {
+            throw new Error("aborted:proxy_download");
+          }
           await writeBufferExact(fileHandle, slice, position, writeAbortController.signal);
         });
+        latencyProbe.afterWrite(slice, position);
         flushedWritten += toWrite;
         session.flushedWritten = flushedWritten;
       } catch (error) {
@@ -1296,6 +1254,8 @@ async function startSingleStream(msg: SingleStreamMessage): Promise<void> {
           failStream(message, code, false);
         }
       } finally {
+        diskWriteSince = 0;
+        clearDrainTimer();
         inFlightWrites = Math.max(0, inFlightWrites - 1);
         if (freeBufs.length < 4 && flushBuf.byteLength === writeBufferSize) {
           freeBufs.push(flushBuf);
@@ -1306,11 +1266,25 @@ async function startSingleStream(msg: SingleStreamMessage): Promise<void> {
   };
 
   const completeDownload = (): void => {
+    if (received || session.closed || session.failing || session.cancelling) return;
+    received = true;
+    const grant = limitPendingBytes > 0 && session.speed?.isLimited() ? session.speed.reserve(limitPendingBytes) : null;
+    limitPendingBytes = 0;
+    if (!grant && !limitGrant) {
+      finishDownload();
+      return;
+    }
+    session.pausedByLimit = true;
+    updateResumeState();
+    Promise.all([limitGrant, grant]).then(finishDownload, () => {});
+  };
+
+  const finishDownload = (): void => {
     if (finishing || session.closed || session.failing || session.cancelling || terminalStarted) return;
     finishing = true;
     terminalStarted = true;
     if (session.progressTimer) { clearInterval(session.progressTimer); session.progressTimer = null; }
-    if (session.limitTimer) { clearTimeout(session.limitTimer); session.limitTimer = null; }
+    session.speed?.close();
     clearDrainTimer();
     try { res.removeAllListeners("data"); } catch {}
     if (canFinishEarly && expectedTotal > 0 && written >= expectedTotal) {
@@ -1359,29 +1333,54 @@ async function startSingleStream(msg: SingleStreamMessage): Promise<void> {
   };
 
   res.once("error", (err: NodeJS.ErrnoException) => {
-    if (finishing || session.closed) return;
+    if (received || session.closed) return;
     failStream(err?.message || String(err), err?.code ? String(err.code) : "", false);
   });
 
   res.once("aborted", () => {
-    if (finishing || session.closed) return;
+    if (received || session.closed) return;
     failStream("Verbindung vorzeitig getrennt", "ECONNRESET", false);
   });
 
   res.once("close", () => {
-    if (finishing || session.closed) return;
+    if (received || session.closed) return;
     if (!res.complete) {
       failStream("Verbindung vorzeitig getrennt", "ECONNRESET", false);
     }
   });
 
   res.once("end", () => {
-    if (finishing || session.closed) return;
+    if (received || session.closed) return;
     completeDownload();
   });
 
+  const applySpeedLimit = (bytes: number, now: number): void => {
+    const speed = session.speed;
+    if (!speed?.isLimited()) {
+      limitPendingBytes = 0;
+      lastLimitReserveAt = now;
+      return;
+    }
+    limitPendingBytes += bytes;
+    if (limitPendingBytes < limitedBatchBytes(speed.getShareBps()) && now - lastLimitReserveAt < LIMITED_BATCH_INTERVAL_MS) return;
+    const grant = speed.reserve(limitPendingBytes);
+    limitPendingBytes = 0;
+    lastLimitReserveAt = now;
+    if (!grant) return;
+    limitGrant = grant;
+    session.pausedByLimit = true;
+    updateResumeState();
+    grant.then(() => {
+      limitGrant = null;
+      lastLimitReserveAt = Date.now();
+      if (received) return;
+      session.pausedByLimit = false;
+      updateResumeState();
+    }, () => {});
+  };
+
   res.on("data", (chunk: Buffer | string) => {
-    if (session.closed || finishing || session.failing || session.cancelling) return;
+    if (session.closed || received || session.failing || session.cancelling) return;
     let buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     if (!checkedHtml) {
       checkedHtml = true;
@@ -1405,9 +1404,7 @@ async function startSingleStream(msg: SingleStreamMessage): Promise<void> {
     lastDataAt = now;
     const len = buf.length;
     let srcOffset = 0;
-    const effectiveFlushThreshold = sharedDiskWritePacer.getLimitBps() > 0
-      ? Math.min(flushThreshold, sharedDiskWritePacer.getChunkSizeBytes(writeBufferSize))
-      : flushThreshold;
+    const effectiveFlushThreshold = sharedDiskWritePacer.getChunkSizeBytes(flushThreshold);
     while (srcOffset < len) {
       const space = writeBufferSize - bufPos;
       const toCopy = Math.min(space, len - srcOffset);
@@ -1435,53 +1432,35 @@ async function startSingleStream(msg: SingleStreamMessage): Promise<void> {
     }
 
     if (canFinishEarly && expectedTotal > 0 && written >= expectedTotal) {
+      if (session.speed?.isLimited()) limitPendingBytes += len;
       completeDownload();
       return;
     }
 
-    const limitBps = effectiveSingleSpeedLimit(session);
-    if (limitBps > 0) {
-      limitWindowBytes += len;
-      const expectedMs = (limitWindowBytes / limitBps) * 1000;
-      const actualMs = now - limitWindowStarted;
-      if (actualMs >= 1000) {
-        limitWindowStarted = now;
-        limitWindowBytes = 0;
-      } else if (expectedMs > actualMs + 15) {
-        const waitMs = Math.min(500, Math.ceil(expectedMs - actualMs));
-        session.pausedByLimit = true;
-        updateResumeState();
-        if (session.limitTimer) clearTimeout(session.limitTimer);
-        session.limitTimer = setTimeout(() => {
-          session.limitTimer = null;
-          session.pausedByLimit = false;
-          limitWindowStarted = Date.now();
-          limitWindowBytes = 0;
-          updateResumeState();
-        }, waitMs);
-        session.limitTimer.unref?.();
-      }
-    }
+    applySpeedLimit(len, now);
   });
 
   session.progressTimer = setInterval(() => {
     if (session.closed || finishing) return;
     const now = Date.now();
     const paused = isSingleSessionPaused(session);
-    if (!paused && !session.pausedByDisk && stallTimeoutMs > 0 && now - lastDataAt >= stallTimeoutMs) {
+    const suspended = suspendedSince > 0;
+    if (!suspended && stallTimeoutMs > 0 && now - lastDataAt >= stallTimeoutMs) {
       failStream("stall_timeout", "ETIMEDOUT", false);
       return;
     }
-    if (!paused && !session.pausedByDisk && lowThroughputTimeoutMs > 0 && now - throughputWindowStarted >= lowThroughputTimeoutMs) {
+    if (!suspended && lowThroughputTimeoutMs > 0 && now - throughputWindowStarted - suspendedInWindowMs >= lowThroughputTimeoutMs) {
       if (throughputWindowBytes < lowThroughputMinBytes) {
         failStream(`slow_throughput:${throughputWindowBytes}/${lowThroughputMinBytes}`, "ETIMEDOUT", false);
         return;
       }
       throughputWindowStarted = now;
       throughputWindowBytes = 0;
+      suspendedInWindowMs = 0;
     }
-    const diskBusy = Boolean(session.pausedByDisk && blockedOnDiskSince > 0 && now - blockedOnDiskSince >= diskBusyStatusThresholdMs);
-    const waitingForData = !paused && !session.pausedByDisk && now - lastDataAt >= idlePulseMs;
+    const diskBusy = session.pausedByDisk && diskWriteSince > 0 && now - diskWriteSince >= diskBusyStatusThresholdMs;
+    const diskPaced = pacedShare.isPaced();
+    const waitingForData = !suspended && now - lastDataAt >= idlePulseMs;
     const delta = unreportedDeltaBytes;
     unreportedDeltaBytes = 0;
     postToHost({
@@ -1492,6 +1471,7 @@ async function startSingleStream(msg: SingleStreamMessage): Promise<void> {
       deltaBytes: delta,
       speedBps: diskBusy || waitingForData || paused ? 0 : currentSpeedBps,
       diskBusy,
+      diskPaced,
       waitingForData,
       idleForMs: waitingForData ? now - lastDataAt : 0
     });
@@ -1514,10 +1494,6 @@ function refreshSingleSessionsState(targetDownloadId?: string): void {
   for (const session of singleSessions.values()) {
     if (session.closed) continue;
     if (targetDownloadId && session.downloadId !== targetDownloadId) continue;
-    if (effectiveSingleSpeedLimit(session) <= 0 && session.pausedByLimit) {
-      if (session.limitTimer) { clearTimeout(session.limitTimer); session.limitTimer = null; }
-      session.pausedByLimit = false;
-    }
     session.updateResumeState?.();
   }
 }
@@ -1601,12 +1577,7 @@ function handleHostMessage(raw: unknown): void {
   if (msg.type === "single-limit") {
     const session = singleSessions.get(msg.id);
     if (session && !session.closed) {
-      session.speedLimitBps = Math.max(0, Math.floor(Number(msg.speedLimitBps || 0)));
-      if (effectiveSingleSpeedLimit(session) <= 0 && session.pausedByLimit) {
-        if (session.limitTimer) { clearTimeout(session.limitTimer); session.limitTimer = null; }
-        session.pausedByLimit = false;
-      }
-      session.updateResumeState?.();
+      session.speed?.setCap(Number(msg.speedLimitBps || 0));
     }
     return;
   }
@@ -1634,8 +1605,7 @@ function handleHostMessage(raw: unknown): void {
       try { setProcessingBudget({ downloadWrites: msg.downloadWrites }); } catch {}
     }
     if (typeof msg.speedLimitBps === "number") {
-      globalRateLimiter.setLimit(msg.speedLimitBps);
-      refreshSingleSessionsState();
+      speedLimits.setLimits({ globalBps: msg.speedLimitBps, perDownloadBps: Number(msg.perDownloadSpeedLimitBps || 0) });
     }
     if (typeof msg.paused === "boolean") {
       globalPauseGate.setPaused(msg.paused);
@@ -1655,19 +1625,8 @@ function handleHostMessage(raw: unknown): void {
     emitSnapshot();
     return;
   }
-  if (msg.type === "set-speed-limit") {
-    const bps = Number.isFinite(msg.bytesPerSecond) && msg.bytesPerSecond > 0 ? Math.floor(msg.bytesPerSecond) : 0;
-    if (msg.downloadId) {
-      if (bps > 0) perDownloadSpeedLimits.set(msg.downloadId, bps);
-      else perDownloadSpeedLimits.delete(msg.downloadId);
-      for (const session of segmentedSessions.values()) {
-        if (session.downloadId === msg.downloadId) session.rateLimiter.setLimit(bps);
-      }
-      refreshSingleSessionsState(msg.downloadId);
-    } else {
-      globalRateLimiter.setLimit(bps);
-      refreshSingleSessionsState();
-    }
+  if (msg.type === "set-speed-limits") {
+    speedLimits.setLimits(msg);
     return;
   }
   if (msg.type === "set-paused") {

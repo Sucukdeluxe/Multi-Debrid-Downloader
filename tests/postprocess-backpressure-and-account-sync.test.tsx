@@ -181,12 +181,12 @@ describe("Paketstatus in Entpack-Warteschlange statt Download läuft", () => {
     ];
     const entryWithLabel = makePackage("P1", "downloading", ["p1-1", "p1-2"], "Entpacken (Warteschlange)");
     const htmlWithLabel = renderPkgStatus(entryWithLabel, items);
-    expect(htmlWithLabel).toContain(">Entpacken (Warteschlange)</span>");
+    expect(htmlWithLabel).toContain(">Entpacken wartet</span>");
     expect(htmlWithLabel).not.toContain("Download läuft");
 
     const entryWithoutLabel = makePackage("P1", "downloading", ["p1-1", "p1-2"], undefined);
     const htmlWithoutLabel = renderPkgStatus(entryWithoutLabel, items);
-    expect(htmlWithoutLabel).toContain(">Entpacken (Warteschlange)</span>");
+    expect(htmlWithoutLabel).toContain(">Entpacken wartet</span>");
     expect(htmlWithoutLabel).not.toContain("Download läuft");
   });
 
@@ -249,7 +249,7 @@ describe("Download-Backpressure bei vollem Entpack-Stau", () => {
     const waitPromises = ["done-1", "done-2", "done-3", "done-4"].map((pid) => internal.acquirePostProcessSlot(pid));
 
     expect(internal.packagePostProcessWaiters).toHaveLength(4);
-    expect(session.packages["done-1"].postProcessLabel).toBe("Entpacken (Warteschlange)");
+    expect(session.packages["done-1"].postProcess).toEqual({ phase: "queued" });
     expect(internal.findNextQueuedItem()).toEqual({ packageId: "started", itemId: "started-2" });
 
     session.items["started-2"].status = "completed";

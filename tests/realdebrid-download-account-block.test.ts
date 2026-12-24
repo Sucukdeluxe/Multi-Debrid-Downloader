@@ -197,7 +197,8 @@ describe("Real-Debrid account whose downloads are rejected", () => {
       : new Response(payload, { headers: { "Content-Length": String(payload.length), "Accept-Ranges": "bytes" } })));
     for (const item of items.slice(0, 3)) await start(item);
     expect(items.slice(0, 3).map((item: any) => item.status)).toEqual(["queued", "queued", "queued"]);
-    expect(items[2].fullStatus).toContain("neuer Link");
+    expect(items[2].statusInfo).toEqual(expect.objectContaining({ phase: "retry", reason: "server", http: 503 }));
+    expect(internal.cachedDirectLinkByItem.has(items[2].id)).toBe(false);
     for (const item of items) await start(item);
     expect(items.map((item: any) => item.status)).toEqual(["completed", "completed", "completed", "completed"]);
     expect(accounts).toEqual(["rda_one", "rda_one", "rda_one", "rda_two", "rda_two", "rda_two", "rda_two"]);
@@ -313,6 +314,7 @@ describe("Real-Debrid account whose downloads are rejected", () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("busy", { status: 503 })));
     for (let round = 0; round < 3; round += 1) for (const item of items) await start(item);
     expect(internal.debridService.unrestrictLink).toHaveBeenCalledTimes(items.length);
-    expect(items[0].fullStatus).toContain("erneuter Versuch");
+    expect(items[0].statusInfo).toEqual(expect.objectContaining({ phase: "retry", reason: "server", http: 503 }));
+    expect(internal.cachedDirectLinkByItem.has(items[0].id)).toBe(true);
   });
 });

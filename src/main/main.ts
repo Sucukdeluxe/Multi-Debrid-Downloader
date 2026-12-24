@@ -11,8 +11,8 @@ import { sendNotification } from "./notify";
 import { APP_NAME } from "./constants";
 import { extractHttpLinksFromText } from "./utils";
 import { cleanupStaleSubstDrives, shutdownDaemon } from "./extractor";
-import { applyProcessIoAndPagePriority, shutdownWinIoPriorityHelper } from "./win-io-priority";
-import { registerProxyWorkerPidHook, shutdownProxyDownloadWorker } from "./proxy-download-host";
+import { shutdownWinIoPriorityHelper } from "./win-io-priority";
+import { shutdownProxyDownloadWorker } from "./proxy-download-host";
 import { pinProcessWorkingSet } from "./working-set";
 import { revealHistoryEntry } from "./history-reveal";
 import { DEV_SERVER_URL } from "./dev-server-url";
@@ -43,6 +43,7 @@ import { getProxyAuthentication } from "./network-proxy";
 import { McpService } from "./mcp/service";
 import { runtimePerformance } from "./runtime-performance";
 import { installBlockingIoMonitor } from "./blocking-io-monitor";
+import { formatMainThreadStall } from "./main-thread-stall";
 
 forceDarkNativeTheme(nativeTheme);
 
@@ -415,15 +416,15 @@ function armScheduledStart(schedMs: number, opts: { startOnPast: boolean }): voi
     if (opts.startOnPast) {
       void controller.start().catch((err) => logger.warn(`Scheduled-Start Fehler: ${String(err)}`));
     } else {
-      logger.warn(`Geplanter Start (${new Date(schedMs).toLocaleString()}) lag beim App-Start in der Vergangenheit — verworfen`);
+      logger.warn(`Geplanter Start (${new Date(schedMs).toLocaleString()}) lag beim App-Start in der Vergangenheit - verworfen`);
     }
-    controller.updateSettings({ scheduledStartEpochMs: 0 });
+    void controller.clearScheduledStart();
     return;
   }
   scheduledStartTimer = setTimeout(() => {
     scheduledStartTimer = null;
     void controller.start().catch((err) => logger.warn(`Scheduled-Start Fehler: ${String(err)}`));
-    controller.updateSettings({ scheduledStartEpochMs: 0 });
+    void controller.clearScheduledStart();
   }, delay);
   logger.info(`Geplanter Start gearmt: ${new Date(schedMs).toLocaleString()}`);
 }
@@ -501,7 +502,7 @@ function bindMainWindowLifecycle(window: BrowserWindow): void {
       return;
     }
     appShutdownStarted = true;
-    logger.info("Hauptfenster geschlossen – Anwendung wird beendet");
+    logger.info("Hauptfenster geschlossen - Anwendung wird beendet");
     app.quit();
   };
 
@@ -554,7 +555,7 @@ function createTray(): void {
   try {
     tray = new Tray(iconPath);
   } catch (error) {
-    logger.warn(`Tray-Icon konnte nicht erstellt werden (Headless/RDP/Service?): ${String(error)} - Minimize-to-Tray steht nicht zur Verfuegung, Fenster bleibt sichtbar.`);
+    logger.warn(`Tray-Icon konnte nicht erstellt werden (Headless/RDP/Service?): ${String(error)} - Minimize-to-Tray steht nicht zur Verfügung, Fenster bleibt sichtbar.`);
     return;
   }
   tray.setToolTip(APP_NAME);
@@ -694,7 +695,7 @@ function registerIpcHandlers(): void {
     if (!mcpService) throw new Error("MCP ist noch nicht initialisiert.");
     return mcpService.connectionCode();
   });
-  handleTrusted(IPC_CHANNELS.GET_SNAPSHOT, () => controller.getSnapshot());
+  handleTrusted(IPC_CHANNELS.GET_SNAPSHOT, () => controller.getRendererSnapshot());
   handleTrusted(IPC_CHANNELS.GET_VERSION, () => controller.getVersion());
   handleTrusted(IPC_CHANNELS.CHECK_UPDATES, async () => controller.checkUpdates());
   handleTrusted(IPC_CHANNELS.INSTALL_UPDATE, async () => {
@@ -833,7 +834,7 @@ function registerIpcHandlers(): void {
     if (scheduledStartTimer !== null) {
       clearTimeout(scheduledStartTimer);
       scheduledStartTimer = null;
-      controller.updateSettings({ scheduledStartEpochMs: 0 });
+      void controller.clearScheduledStart();
     }
     return controller.start();
   });
@@ -1141,7 +1142,7 @@ function registerIpcHandlers(): void {
     validateString(url, "url");
     return sendNotification(url, {
       title: "🔔 Test-Benachrichtigung",
-      message: "Webhook funktioniert — Benachrichtigungen kommen hier an.",
+      message: "Webhook funktioniert - Benachrichtigungen kommen hier an.",
       mention: typeof mention === "string" ? mention : ""
     });
   });
@@ -1369,26 +1370,23 @@ app.on("second-instance", () => {
   }
   if (appShutdownStarted) {
     if (scheduleApplicationRelaunch()) {
-      logger.info("Zweite Instanz während des Beendens erkannt – Neustart wird eingeplant");
+      logger.info("Zweite Instanz während des Beendens erkannt - Neustart wird eingeplant");
     }
     return;
   }
   const result = restoreOrCreateMainWindow(mainWindow, createWindow, bindMainWindowLifecycle);
   mainWindow = result.window;
   logger.info(result.created
-    ? "Zweite Instanz erkannt – Hauptfenster neu erstellt"
-    : "Zweite Instanz erkannt – Hauptfenster wiederhergestellt");
+    ? "Zweite Instanz erkannt - Hauptfenster neu erstellt"
+    : "Zweite Instanz erkannt - Hauptfenster wiederhergestellt");
 });
 
 app.whenReady().then(async () => {
   configureCredentialProtector(safeStorage);
   configureArchivePasswordDiagnostics(path.join(app.getPath("userData"), "runtime"), safeStorage);
   controller = new AppController();
-  runtimePerformance.start((sample) => logger.warn(`Hauptthread verzögert: maxDelayMs=${sample.maxDelayMs}, timerDelayMs=${sample.timerDelayMs}, cpuPercent=${sample.cpuPercent}`));
+  runtimePerformance.start((sample, short) => logger.warn(formatMainThreadStall(sample, runtimePerformance.snapshot().blockingOperations, short)));
   installBlockingIoMonitor(runtimePerformance);
-  registerProxyWorkerPidHook((pid) => {
-    void applyProcessIoAndPagePriority(pid, { ioPriority: "low", pagePriority: 1 });
-  });
   void pinProcessWorkingSet(process.pid).catch((error) => {
     logger.warn(`Working-Set-Pinning übersprungen: ${String(error)}`);
   });
@@ -1405,7 +1403,7 @@ app.whenReady().then(async () => {
       if (scheduledStartTimer !== null) {
         clearTimeout(scheduledStartTimer);
         scheduledStartTimer = null;
-        controller.updateSettings({ scheduledStartEpochMs: 0 });
+        void controller.clearScheduledStart();
       }
       await controller.start();
     },
@@ -1482,7 +1480,7 @@ const confirmApplicationQuit = createConfirmedQuitHandler({
   },
   onQuit: (listener) => app.once("quit", listener),
   onTimeout: () => {
-    logger.error(`Fenster blockieren das Beenden seit ${APP_QUIT_CONFIRM_TIMEOUT_MS} ms – Prozess wird beendet`);
+    logger.error(`Fenster blockieren das Beenden seit ${APP_QUIT_CONFIRM_TIMEOUT_MS} ms - Prozess wird beendet`);
   },
   timeoutMs: APP_QUIT_CONFIRM_TIMEOUT_MS
 });

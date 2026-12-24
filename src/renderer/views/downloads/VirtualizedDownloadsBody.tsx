@@ -485,7 +485,16 @@ export function VirtualizedDownloadsBody({ actions, model, state }: { actions: D
     if (!transitionRowsRef.current) previousRowsRef.current = desiredRows;
   }, [desiredRows]);
 
+  const appliedDisclosureRevisionRef = useRef(model.disclosureRevision);
+  const disclosurePending = model.disclosureRevision !== appliedDisclosureRevisionRef.current
+    && prepareDownloadDisclosureTransition(
+      transitionRowsRef.current ?? previousRowsRef.current,
+      desiredRows,
+      model.animationsEnabled && !itemsRemoved
+    ).animated;
+
   useRendererLayoutEffect(() => {
+    appliedDisclosureRevisionRef.current = model.disclosureRevision;
     const prepared = prepareDownloadDisclosureTransition(
       transitionRowsRef.current ?? previousRowsRef.current,
       desiredRowsRef.current,
@@ -524,7 +533,7 @@ export function VirtualizedDownloadsBody({ actions, model, state }: { actions: D
     };
   }, [itemsRemoved, model.animationsEnabled, model.disclosureRevision, model.displayMode]);
 
-  const disclosureTransitioning = Boolean(transitionRows && !itemsRemoved && model.animationsEnabled);
+  const disclosureTransitioning = Boolean((disclosurePending || transitionRows) && !itemsRemoved && model.animationsEnabled);
   const renderedRows = useMemo<readonly (DownloadLogicalRow | DownloadDisclosureRow)[]>(
     () => (transitionRows && !itemsRemoved ? mergeDownloadDisclosureRows(transitionRows, desiredRows) : desiredRows),
     [desiredRows, itemsRemoved, transitionRows]

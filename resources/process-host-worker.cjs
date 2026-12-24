@@ -157,9 +157,13 @@ function pipeline({ id, sourceId, targetId, source, target, headBytes, tailBytes
 function execFile({ id, file, args, options }) {
   try {
     const child = childProcess.execFile(file, args, options, (error, stdout, stderr) => {
+      children.delete(id);
       post({ type: 'exec', id, error: error ? serialize(error) : null, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
     });
-    if (child && child.pid) post({ type: 'exec-pid', id, pid: child.pid });
+    if (child && child.pid) {
+      children.set(id, child);
+      post({ type: 'exec-pid', id, pid: child.pid });
+    }
   } catch (error) {
     post({ type: 'exec', id, error: serialize(error), stdout: '', stderr: '' });
   }

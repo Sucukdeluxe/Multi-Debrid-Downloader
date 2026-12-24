@@ -220,7 +220,7 @@ describe("log-audit download-manager fixes", () => {
         lastError: "Offline"
       });
 
-      internals.queueItemForRetry(session.items["item-retry"], { hardReset: false, reason: "Manueller Retry" });
+      internals.queueItemForRetry(session.items["item-retry"], { hardReset: false, status: { phase: "redownload", reason: "generic" } });
       await manager.resetItems(["item-reset"]);
 
       expect(session.items["item-retry"].status).toBe("queued");
@@ -781,11 +781,11 @@ describe("log-audit download-manager fixes", () => {
         (archiveName: string) => completedItems.filter((entry) => entry.fileName === archiveName),
         failedArchiveErrors,
         "Entpacken fehlgeschlagen",
-        new Map<string, string>()
+        new Map()
       );
 
-      expect(session.items["enc-winrar"].fullStatus).toContain("Checksum- oder Passwortfehler im verschluesselten Archiv");
-      expect(session.items["enc-jvm"].fullStatus).toContain("Checksum- oder Passwortfehler im verschluesselten Archiv");
+      expect(session.items["enc-winrar"].fullStatus).toContain("Checksum- oder Passwortfehler im verschlüsselten Archiv");
+      expect(session.items["enc-jvm"].fullStatus).toContain("Checksum- oder Passwortfehler im verschlüsselten Archiv");
       expect(session.items["plain-crc"].fullStatus).toContain("Checksum/CRC-Fehler im Archiv");
     });
   });

@@ -525,8 +525,8 @@ export async function checkAllDebridAccounts(
 
   const results = await runWithConcurrency(taskFns, CHECK_CONCURRENCY);
   logger.info(
-    `Account-Check abgeschlossen: scope=${scope}, ${results.length} Accounts geprueft ` +
-    `(${results.filter((r) => r.valid).length} gueltig, ${results.filter((r) => r.isPremium).length} premium)`
+    `Account-Check abgeschlossen: scope=${scope}, ${results.length} Accounts geprüft ` +
+    `(${results.filter((r) => r.valid).length} gültig, ${results.filter((r) => r.isPremium).length} premium)`
   );
   return results;
 }
