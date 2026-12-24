@@ -457,6 +457,6 @@ export async function withStagedExtraction(
     return publishedFiles;
   } finally {
     validateStagingPath();
-    await fs.rm(stagingDir, { recursive: true, force: true });
+    await rmWithRetry(stagingDir, { recursive: true, force: true }).catch(() => undefined);
   }
 }

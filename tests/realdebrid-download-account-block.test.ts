@@ -204,6 +204,14 @@ describe("Real-Debrid account whose downloads are rejected", () => {
     expect(accounts).toEqual(["rda_one", "rda_one", "rda_one", "rda_two", "rda_two", "rda_two", "rda_two"]);
   });
 
+  it.each([["unauthorized", true], ["bytes_limit_reached", false]])("holds a rejection against the account only when it is not about the link: %s", async (reason, paused) => {
+    const { internal, items, start } = fixture();
+    internal.debridService.unrestrictLink = vi.fn(async (url: string) => ({ fileName: path.basename(url), directUrl: `https://download.example.test/${path.basename(url)}`, fileSize: 65536, retriesUsed: 0, provider: "realdebrid", providerLabel: "Real-Debrid", sourceAccountId: "rda_one", sourceAccountLabel: "rda_one" }));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("unavailable", { status: 503, headers: { "x-error": reason } })));
+    for (const item of items.slice(0, 3)) await start(item);
+    expect(isRealDebridDownloadAccountPaused("rda_one")).toBe(paused);
+  });
+
   async function startHangingDownload(replacementAccount: string) {
     const { internal, items, start } = fixture();
     const payload = Buffer.alloc(65536, 43);

@@ -1,7 +1,18 @@
+const LINK_ERRORS = new Set(["bytes_limit_reached", "failed_generation", "unauthorized"]);
+
+export function readLinkError(value: unknown): string {
+  const reason = String(value || "").trim().toLowerCase();
+  return LINK_ERRORS.has(reason) ? reason : "";
+}
+
+export function concernsOnlyTheLink(linkError: string): boolean {
+  return Boolean(linkError) && linkError !== "unauthorized";
+}
+
 export class RealDebridDownloadBackoffError extends Error {
   readonly retryAfterMs: number;
 
-  constructor(readonly status: number, retryAfter: string | number | null, now = Date.now()) {
+  constructor(readonly status: number, retryAfter: string | number | null, now = Date.now(), readonly linkError = "") {
     super(`Real-Debrid Downloadserver: HTTP ${status}`);
     this.name = "RealDebridDownloadBackoffError";
     let delay = 0;

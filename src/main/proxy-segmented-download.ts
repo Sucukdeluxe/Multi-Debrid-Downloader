@@ -1,6 +1,7 @@
 import { setMaxListeners } from "node:events";
 import fs from "node:fs";
 import { withProcessingBudget } from "./processing-budget";
+import { readLinkError } from "./download-server-backoff";
 import { DiskLatencyProbe, sharedDiskLatencyMeter, sharedDiskWritePacer } from "./disk-write-pacer";
 import http from "node:http";
 import https from "node:https";
@@ -93,6 +94,25 @@ function isOriginCertificateError(error: unknown): boolean {
 const DEFAULT_CONNECTION_LIMIT = 32;
 const MAX_CONNECTION_LIMIT = 200;
 const SINGLE_PROXY_LANES_PER_CONNECTION = 2;
+const SINGLE_PROXY_LANE_RETRY_STEPS_MS = [1_000, 2_000, 5_000, 15_000];
+const SINGLE_PROXY_PEER_MIN_ACTIVE_MS = 1_000;
+const SINGLE_PROXY_PEER_MIN_COUNT = 3;
+const SINGLE_PROXY_SLOW_PEER_SHARE = 0.25;
+const SINGLE_PROXY_RECENT_RATES = 8;
+const SINGLE_PROXY_MIN_SEGMENT_BYTES = 96 * 1024 * 1024;
+const SINGLE_PROXY_SPLIT_MIN_REMAINING_BYTES = 64 * 1024 * 1024;
+const SINGLE_PROXY_SPLIT_MIN_SLICE_BYTES = 32 * 1024 * 1024;
+const SINGLE_PROXY_KEEP_MIN_BYTES = 1024 * 1024;
+const CONNECT_GATE_BURST = 40;
+const CONNECT_GATE_PER_SECOND = 4;
+const CONNECT_GATE_MIN_PER_SECOND = 2;
+const CONNECT_GATE_PAUSE_BASE_MS = 2_000;
+const CONNECT_GATE_PAUSE_MAX_MS = 10_000;
+const CONNECT_GATE_WINDOW_MS = 60_000;
+const CONNECT_GATE_TOKENS_AFTER_PAUSE = 6;
+const CONNECT_REFUSED_BUDGET_MS = 90_000;
+const ROUNDED_TOTAL_OPEN_TAIL_BYTES = 16 * 1024;
+const ROUNDED_TOTAL_TAIL_ATTEMPTS = 3;
 const PROXY_PROBE_END = 1;
 const PLACEHOLDER_TOTAL_EXTRA_PROBES = 4;
 const EXACT_REPRESENTATION_ROUNDING_TOLERANCE_BYTES = 8_192;
@@ -105,6 +125,13 @@ function isPlaceholderFor(announcedTotal: number, otherTotal: number): boolean {
   return announcedTotal % MEBIBYTE !== 0
     || Math.abs(otherTotal - announcedTotal) <= EXACT_REPRESENTATION_ROUNDING_TOLERANCE_BYTES;
 }
+
+function looksLikeRoundedTotal(total: number): boolean {
+  if (total < MEBIBYTE || total % MEBIBYTE === 0) return false;
+  const hundredths = Math.round((total / MEBIBYTE) * 100);
+  return Math.abs(Math.floor((hundredths * MEBIBYTE) / 100) - total) <= 1;
+}
+
 const MAX_REDIRECTS = 5;
 const MAX_SEGMENTS = 4_096;
 const MAX_PROXY_FILE_BYTES = 8 * 1024 * 1024;
@@ -126,6 +153,21 @@ const IDLE_TIMEOUT_REFRESH_THRESHOLD_MS = 100;
 const SUSPICIOUS_ZERO_RUN_BYTES = 1024;
 const MAX_ZERO_RUN_VERIFICATIONS_PER_SEGMENT = 4;
 const ZERO_RUN_SENTINEL = Buffer.alloc(SUSPICIOUS_ZERO_RUN_BYTES);
+const ZERO_RUN_JOIN_GAP_BYTES = 64 * 1024;
+
+function joinNearbyRanges(ranges: readonly Segment[], maxGapBytes: number): Array<{ joined: Segment; parts: Segment[] }> {
+  const groups: Array<{ joined: Segment; parts: Segment[] }> = [];
+  for (const range of [...ranges].sort((left, right) => left.start - right.start)) {
+    const last = groups.at(-1);
+    if (last && range.start - last.joined.end - 1 <= maxGapBytes) {
+      last.joined.end = Math.max(last.joined.end, range.end);
+      last.parts.push(range);
+    } else {
+      groups.push({ joined: { ...range }, parts: [range] });
+    }
+  }
+  return groups;
+}
 const DISK_ERROR_CODES = new Set(["ENOSPC", "EDQUOT", "EACCES", "EPERM", "EROFS", "EIO", "ENODEV"]);
 
 export interface ProxyEndpoint {
@@ -235,7 +277,7 @@ export interface ProxyTransferStats {
 
 export type ProxySegmentedDownloadResult =
   | { status: "completed"; totalBytes: number; connections: number; stats?: ProxyTransferStats }
-  | { status: "fallback"; reason: ProxyFallbackReason; httpStatus?: number; retryAfterMs?: number; errorCode?: string; representation?: ProxyRepresentationSizes };
+  | { status: "fallback"; reason: ProxyFallbackReason; httpStatus?: number; retryAfterMs?: number; linkError?: string; errorCode?: string; representation?: ProxyRepresentationSizes };
 
 export type ProxyFallbackReason =
   | "proxy_file_unavailable"
@@ -266,6 +308,7 @@ function proxyEndpointKey(proxy: ProxyEndpoint): string {
 }
 
 const singleProxyLanes = new WeakMap<ProxyEndpoint, ProxyEndpoint[]>();
+const singleProxyLaneEndpoints = new WeakSet<ProxyEndpoint>();
 
 function getSingleProxyLanes(proxy: ProxyEndpoint, count: number): ProxyEndpoint[] {
   const lanes = singleProxyLanes.get(proxy) ?? [];
@@ -273,15 +316,30 @@ function getSingleProxyLanes(proxy: ProxyEndpoint, count: number): ProxyEndpoint
   while (lanes.length < count) {
     const lane = { ...proxy };
     proxyEndpointKeys.set(lane, `${proxyEndpointKey(proxy)}\0lane-${lanes.length}`);
+    singleProxyLaneEndpoints.add(lane);
     lanes.push(lane);
   }
   return lanes.slice(0, count);
 }
 
 class OriginHttpError extends Error {
-  public constructor(public readonly statusCode: number, public readonly retryAfterMs = 0) {
+  public constructor(public readonly statusCode: number, public readonly retryAfterMs = 0, public readonly linkError = "") {
     super(`origin_http_${statusCode}`);
   }
+}
+
+function isRefusedConnection(error: unknown): boolean {
+  return error instanceof Error && error.message.includes("before secure TLS connection was established");
+}
+
+interface ConnectGate {
+  tokens: number;
+  refilledAt: number;
+  perSecond: number;
+  pausedUntil: number;
+  refusals: number;
+  trialActive: boolean;
+  steadySince: number;
 }
 
 class RepresentationChangedError extends Error {
@@ -390,6 +448,7 @@ export class SharedProxyCoordinator {
   private readonly originGroupCounts = new Map<string, number>();
   private readonly lastOriginByProxy = new Map<string, string>();
   private readonly originThrottle = new Map<string, { limit: number; lastThrottleAt: number; successes: number }>();
+  private readonly connectGates = new Map<string, ConnectGate>();
   private readonly failureReasons = new Map<string, number>();
   private readonly originResponses = new Map<string, number>();
   private leaseSuccesses = 0;
@@ -546,8 +605,76 @@ export class SharedProxyCoordinator {
     this.originResponses.set(key, (this.originResponses.get(key) || 0) + 1);
   }
 
+  private connectGate(origin: string, now = Date.now()): ConnectGate {
+    let gate = this.connectGates.get(origin);
+    if (!gate) {
+      gate = { tokens: CONNECT_GATE_BURST, refilledAt: now, perSecond: CONNECT_GATE_PER_SECOND, pausedUntil: 0, refusals: 0, trialActive: false, steadySince: now };
+      this.connectGates.set(origin, gate);
+      return gate;
+    }
+    if (gate.refusals === 0 && gate.perSecond < CONNECT_GATE_PER_SECOND && now - gate.steadySince >= CONNECT_GATE_WINDOW_MS) {
+      gate.perSecond = Math.min(CONNECT_GATE_PER_SECOND, gate.perSecond + 0.5);
+      gate.steadySince = now;
+    }
+    gate.tokens = Math.min(CONNECT_GATE_BURST, gate.tokens + (Math.max(0, now - gate.refilledAt) * gate.perSecond) / 1_000);
+    gate.refilledAt = now;
+    return gate;
+  }
+
+  private connectGateOpensAt(origin: string, now: number): number {
+    const gate = this.connectGate(origin, now);
+    if (gate.pausedUntil > now) return gate.pausedUntil;
+    if (gate.refusals > 0) return gate.trialActive ? Number.POSITIVE_INFINITY : now;
+    return gate.tokens >= 1 ? now : now + Math.ceil(((1 - gate.tokens) * 1_000) / gate.perSecond);
+  }
+
+  public isConnectPaused(origin: string): boolean {
+    return (this.connectGates.get(origin)?.refusals || 0) > 0;
+  }
+
+  public reportConnected(origin: string): void {
+    const gate = this.connectGates.get(origin);
+    if (!gate || gate.refusals === 0) return;
+    gate.refusals = 0;
+    gate.trialActive = false;
+    gate.pausedUntil = 0;
+    gate.steadySince = Date.now();
+    this.drain();
+  }
+
+  public reportConnectionRefused(origin: string): void {
+    const now = Date.now();
+    const gate = this.connectGate(origin, now);
+    this.countOriginResponse("connection_refused");
+    if (gate.pausedUntil > now) return;
+    if (gate.refusals === 0 && now - gate.steadySince >= CONNECT_GATE_WINDOW_MS) {
+      gate.perSecond = Math.max(CONNECT_GATE_MIN_PER_SECOND, gate.perSecond * 0.8);
+    }
+    gate.refusals += 1;
+    gate.trialActive = false;
+    gate.pausedUntil = now + Math.min(CONNECT_GATE_PAUSE_MAX_MS, CONNECT_GATE_PAUSE_BASE_MS * 2 ** Math.min(gate.refusals - 1, 4));
+    gate.tokens = Math.min(gate.tokens, CONNECT_GATE_TOKENS_AFTER_PAUSE);
+    this.drain();
+  }
+
+  public groupShare(): number {
+    return Math.max(1, Math.ceil(this.configuredConnectionLimit / Math.max(1, this.registeredGroups.size)));
+  }
+
+  private delayLane(key: string): void {
+    const consecutiveFailures = (this.performance.get(key)?.consecutiveFailures || 0) + 1;
+    const delayMs = SINGLE_PROXY_LANE_RETRY_STEPS_MS[Math.min(consecutiveFailures, SINGLE_PROXY_LANE_RETRY_STEPS_MS.length) - 1];
+    this.cooldownUntil.set(key, Date.now() + delayMs);
+    this.performance.set(key, { ewmaBytesPerSecond: 0, failures: 0, consecutiveFailures, samples: 0 });
+  }
+
   public reportContentMismatch(proxy: ProxyEndpoint): void {
     const key = proxyEndpointKey(proxy);
+    if (singleProxyLaneEndpoints.has(proxy)) {
+      this.delayLane(key);
+      this.drain();
+      return;
+    }
     const previous = this.performance.get(key);
     const consecutiveFailures = (previous?.consecutiveFailures || 0) + 1;
     const quarantineMs = PROXY_QUARANTINE_STEPS_MS[Math.min(consecutiveFailures, PROXY_QUARANTINE_STEPS_MS.length) - 1];
@@ -608,6 +735,8 @@ export class SharedProxyCoordinator {
     const origin = this.groupOrigins.get(waiter.groupId);
     const originState = origin ? this.originThrottle.get(origin) : undefined;
     if (origin && originState && this.activeForOrigin(origin) >= originState.limit) return null;
+    const usesLanes = singleProxyLaneEndpoints.has(waiter.proxies[0]);
+    if (usesLanes && origin && this.connectGateOpensAt(origin, Date.now()) > Date.now()) return null;
     const groupCount = Math.max(1, this.registeredGroups.size);
     const originGroupCount = originState && origin ? (this.originGroupCounts.get(origin) || 0) : 0;
     const originShare = originState ? Math.ceil(originState.limit / Math.max(1, originGroupCount)) : this.adaptiveConnectionLimit;
@@ -618,7 +747,31 @@ export class SharedProxyCoordinator {
     const now = Date.now();
     const targetOrigin = origin ? overloadOrigin(origin) : "";
     const start = (this.cursors.get(waiter.poolKey) || 0) % waiter.proxies.length;
-    const select = (allowCooldown: boolean): ProxyEndpoint | null => {
+    const selectLane = (allowCooldown: boolean): ProxyEndpoint | null => {
+      let unusedIndex = -1;
+      let otherOriginIndex = -1;
+      for (let offset = 0; offset < waiter.proxies.length; offset += 1) {
+        const index = (start + offset) % waiter.proxies.length;
+        const key = proxyEndpointKey(waiter.proxies[index]);
+        if (waiter.excluded.has(key)
+          || this.activeProxies.has(key)
+          || (!allowCooldown && (this.cooldownUntil.get(key) || 0) > now)) {
+          continue;
+        }
+        const lastOrigin = this.lastOriginByProxy.get(key);
+        if (lastOrigin && lastOrigin === targetOrigin) return waiter.proxies[index];
+        if (!lastOrigin) {
+          if (unusedIndex < 0) unusedIndex = index;
+        } else if (otherOriginIndex < 0) {
+          otherOriginIndex = index;
+        }
+      }
+      const selectedIndex = unusedIndex >= 0 ? unusedIndex : otherOriginIndex;
+      if (selectedIndex < 0) return null;
+      this.cursors.set(waiter.poolKey, (selectedIndex + 1) % waiter.proxies.length);
+      return waiter.proxies[selectedIndex];
+    };
+    const selectRated = (allowCooldown: boolean): ProxyEndpoint | null => {
       let candidateCount = 0;
       let unknownCount = 0;
       let fastHealthyCount = 0;
@@ -664,6 +817,7 @@ export class SharedProxyCoordinator {
       this.cursors.set(waiter.poolKey, (selectedIndex + 1) % waiter.proxies.length);
       return waiter.proxies[selectedIndex];
     };
+    const select = usesLanes ? selectLane : selectRated;
     const available = select(false);
     if (available) return available;
     const poolHasActiveProxy = waiter.proxies.some((proxy) => this.activeProxies.has(proxyEndpointKey(proxy)));
@@ -677,6 +831,13 @@ export class SharedProxyCoordinator {
     this.activeConnectionsByGroup.set(groupId, (this.activeConnectionsByGroup.get(groupId) || 0) + 1);
     this.grantSeq += 1;
     this.lastGrantedSeqByGroup.set(groupId, this.grantSeq);
+    const laneOrigin = singleProxyLaneEndpoints.has(proxy) ? this.groupOrigins.get(groupId) : undefined;
+    const laneGate = laneOrigin ? this.connectGate(laneOrigin) : undefined;
+    let isTrial = false;
+    if (laneGate) {
+      laneGate.tokens = Math.max(0, laneGate.tokens - 1);
+      if (laneGate.refusals > 0) isTrial = laneGate.trialActive = true;
+    }
     let slotReleased = false;
     const releaseCapacity = (): void => {
       if (slotReleased) return;
@@ -700,6 +861,7 @@ export class SharedProxyCoordinator {
       release: (outcome) => {
         if (released) return;
         released = true;
+        if (isTrial && laneGate) laneGate.trialActive = false;
         releaseCapacity();
         if (outcome.succeeded) {
           this.leaseSuccesses += 1;
@@ -709,7 +871,10 @@ export class SharedProxyCoordinator {
             this.lastOriginByProxy.set(key, overloadOrigin(groupOrigin));
           }
           const previous = this.performance.get(key);
-          if ((outcome.transferredBytes || 0) > 0 && (outcome.durationMs || 0) > 0) {
+          if (singleProxyLaneEndpoints.has(proxy)) {
+            this.performance.delete(key);
+            if ((outcome.transferredBytes || 0) > 0) this.restoreAdaptiveCapacity(groupOrigin);
+          } else if ((outcome.transferredBytes || 0) > 0 && (outcome.durationMs || 0) > 0) {
             if (outcome.throttled) {
               if (previous) {
                 this.performance.set(key, {
@@ -732,16 +897,20 @@ export class SharedProxyCoordinator {
           this.leaseFailures += 1;
           const reason = String(outcome.reason || "unknown").slice(0, 60);
           if (this.failureReasons.has(reason) || this.failureReasons.size < 40) this.failureReasons.set(reason, (this.failureReasons.get(reason) || 0) + 1);
-          const previous = this.performance.get(key);
-          const consecutiveFailures = (previous?.consecutiveFailures || 0) + 1;
-          const quarantineMs = PROXY_QUARANTINE_STEPS_MS[Math.min(consecutiveFailures, PROXY_QUARANTINE_STEPS_MS.length) - 1];
-          this.cooldownUntil.set(key, Date.now() + quarantineMs);
-          this.performance.set(key, {
-            ewmaBytesPerSecond: (previous?.ewmaBytesPerSecond || 0) * 0.5,
-            failures: (previous?.failures || 0) + 1,
-            consecutiveFailures,
-            samples: previous?.samples || 0
-          });
+          if (singleProxyLaneEndpoints.has(proxy)) {
+            if (reason !== "proxy_slow_segment_stall") this.delayLane(key);
+          } else {
+            const previous = this.performance.get(key);
+            const consecutiveFailures = (previous?.consecutiveFailures || 0) + 1;
+            const quarantineMs = PROXY_QUARANTINE_STEPS_MS[Math.min(consecutiveFailures, PROXY_QUARANTINE_STEPS_MS.length) - 1];
+            this.cooldownUntil.set(key, Date.now() + quarantineMs);
+            this.performance.set(key, {
+              ewmaBytesPerSecond: (previous?.ewmaBytesPerSecond || 0) * 0.5,
+              failures: (previous?.failures || 0) + 1,
+              consecutiveFailures,
+              samples: previous?.samples || 0
+            });
+          }
         }
         this.drain();
       }
@@ -847,6 +1016,12 @@ export class SharedProxyCoordinator {
         continue;
       }
       if (until < earliest && !this.activeProxies.has(key)) earliest = until;
+    }
+    for (const waiter of this.waiters) {
+      const origin = singleProxyLaneEndpoints.has(waiter.proxies[0]) ? this.groupOrigins.get(waiter.groupId) : undefined;
+      if (!origin) continue;
+      const opensAt = this.connectGateOpensAt(origin, now);
+      if (opensAt > now && opensAt < earliest) earliest = opensAt;
     }
     if (!Number.isFinite(earliest)) return;
     this.cooldownWakeAt = earliest;
@@ -1482,12 +1657,13 @@ async function probeRangeSupport(
   options: Required<Pick<ProxySegmentedDownloadOptions, "skipTlsVerify" | "connectTimeoutMs" | "idleTimeoutMs" | "proxyAttempts">>,
   onTrafficBytes?: (bytes: number) => void,
   placeholderTotal?: number,
-  withOriginBackoffWait?: DiskOperation
+  withOriginBackoffWait?: DiskOperation,
+  singleProxy = false
 ): Promise<
   { status: "ok"; totalBytes: number }
   | { status: "unsupported" }
   | { status: "unavailable"; errorCode?: string }
-  | { status: "origin_error"; httpStatus: number; retryAfterMs?: number }
+  | { status: "origin_error"; httpStatus: number; retryAfterMs?: number; linkError?: string }
 > {
   const attempts = proxyAttemptBudget(options.proxyAttempts, proxies.length);
   const excluded = new Set<string>();
@@ -1497,11 +1673,14 @@ async function probeRangeSupport(
   let lastErrorCode: string | undefined;
   let placeholderSeen = false;
   let placeholderProbes = 0;
+  const origin = overloadKey(target);
+  const probingSince = Date.now();
   for (let index = 0; index < attempts + placeholderProbes && originFailures < options.proxyAttempts; index += 1) {
     let opened: RangeResponse | null = null;
     let lease: ProxyLease | null = null;
     try {
-      lease = await sharedProxyCoordinator.acquire(poolKey, groupId, proxies, excluded, signal);
+      const acquireOp = () => sharedProxyCoordinator.acquire(poolKey, groupId, proxies, excluded, signal);
+      lease = await (singleProxy && withOriginBackoffWait ? withOriginBackoffWait(acquireOp) : acquireOp());
       if (!lease) break;
       excluded.add(proxyEndpointKey(lease.proxy));
       const requestStartedAt = Date.now();
@@ -1515,6 +1694,7 @@ async function probeRangeSupport(
         options.connectTimeoutMs,
         options.idleTimeoutMs
       );
+      if (singleProxy) sharedProxyCoordinator.reportConnected(origin);
       const status = opened.response.statusCode || 0;
       if (status === 407) {
         lastErrorCode = "http_407";
@@ -1531,10 +1711,12 @@ async function probeRangeSupport(
           lastRetryAfterMs = Math.max(lastRetryAfterMs, retryAfterMs);
         }
         originFailures += 1;
+        const linkError = readLinkError(opened.response.headers["x-error"]);
         opened.dispose();
         opened = null;
         lease.release({ succeeded: true });
         lease = null;
+        if (linkError) return { status: "origin_error", httpStatus: status, linkError };
         if (status === 429 || status === 503) {
           sharedProxyCoordinator.reportOriginStatus(status, overloadKey(target), requestStartedAt);
         }
@@ -1592,8 +1774,16 @@ async function probeRangeSupport(
       lastErrorCode = proxyFailureCode(error);
       opened?.dispose();
       opened = null;
-      lease?.release({ succeeded: signal.aborted, reason: lastErrorCode });
+      const refused = singleProxy && !signal.aborted && isRefusedConnection(error);
+      if (refused) sharedProxyCoordinator.reportConnectionRefused(origin);
+      if (refused && lease) excluded.delete(proxyEndpointKey(lease.proxy));
+      lease?.release({ succeeded: signal.aborted || refused, reason: lastErrorCode });
       lease = null;
+      if (refused) {
+        if (Date.now() - probingSince >= CONNECT_REFUSED_BUDGET_MS) return { status: "origin_error", httpStatus: 503 };
+        index -= 1;
+        continue;
+      }
       if (signal.aborted) {
         throw abortError();
       }
@@ -1617,10 +1807,10 @@ async function probeRangeSupport(
   return { status: "unavailable", ...(lastErrorCode ? { errorCode: lastErrorCode } : {}) };
 }
 
-function buildSegments(totalBytes: number, connections: number, minSegmentBytes: number): Segment[] {
+function buildSegments(totalBytes: number, connections: number, minSegmentBytes: number, chunksPerConnection = DEFAULT_CHUNKS_PER_CONNECTION, maxChunkBytes = DEFAULT_MAX_CHUNK_BYTES): Segment[] {
   const preferredChunkBytes = Math.max(
     minSegmentBytes,
-    Math.min(DEFAULT_MAX_CHUNK_BYTES, Math.ceil(totalBytes / Math.max(1, connections * DEFAULT_CHUNKS_PER_CONNECTION)))
+    Math.min(maxChunkBytes, Math.ceil(totalBytes / Math.max(1, connections * chunksPerConnection)))
   );
   const chunkBytes = Math.max(preferredChunkBytes, Math.ceil(totalBytes / MAX_SEGMENTS));
   const count = Math.ceil(totalBytes / chunkBytes);
@@ -1736,7 +1926,8 @@ async function readRangeOnce(
   totalBytes: number,
   signal: AbortSignal,
   options: Required<Pick<ProxySegmentedDownloadOptions, "skipTlsVerify" | "connectTimeoutMs" | "idleTimeoutMs">>,
-  onTrafficBytes?: (bytes: number) => void
+  onTrafficBytes?: (bytes: number) => void,
+  acceptTotal?: (total: number) => boolean
 ): Promise<Buffer> {
   const opened = await openRangeResponse(
     target,
@@ -1753,10 +1944,11 @@ async function readRangeOnce(
   if (status >= 400) {
     const retryAfterMs = parseRetryAfterHeaderMs(response.headers["retry-after"]);
     opened.dispose();
-    throw new OriginHttpError(status, retryAfterMs);
+    throw new OriginHttpError(status, retryAfterMs, readLinkError(response.headers["x-error"]));
   }
   const expectedBytes = range.end - range.start + 1;
   const contentRange = parseContentRange(response.headers["content-range"]);
+  if (contentRange && acceptTotal?.(contentRange.total)) totalBytes = contentRange.total;
   const contentLength = Number(response.headers["content-length"] || 0);
   if (isChangedRepresentation(status, contentRange, range.start, range.end, totalBytes, contentLength)) {
     recordRepresentationChange("verification", target, proxy, totalBytes, contentRange!);
@@ -1798,6 +1990,7 @@ async function readRangeOnce(
 }
 
 interface ActiveSegmentTransfer {
+  suspiciousZeroRanges?: Segment[];
   segment: Segment;
   received: number;
   startedAt: number;
@@ -1811,6 +2004,7 @@ interface SlowSegmentGuardConfig {
   fastPoolMinBps: number;
   minRemainingBytes: number;
   hasFastPeers?: () => boolean;
+  getMinBps?: () => number;
   isThrottled?: () => boolean;
 }
 
@@ -1831,7 +2025,9 @@ async function downloadSegmentOnce(
   totalBytes: number,
   currentProgress: () => number,
   liveState?: ActiveSegmentTransfer,
-  slowGuard?: SlowSegmentGuardConfig
+  slowGuard?: SlowSegmentGuardConfig,
+  onConnected?: () => void,
+  acceptTotal?: (total: number) => boolean
 ): Promise<SegmentDownloadOutcome> {
   const originalSegmentEnd = segment.end;
   const opened = await openRangeResponse(
@@ -1844,15 +2040,17 @@ async function downloadSegmentOnce(
     options.connectTimeoutMs,
     options.idleTimeoutMs
   );
+  onConnected?.();
   const response = opened.response;
   const status = response.statusCode || 0;
   if (status >= 400) {
     const retryAfterMs = parseRetryAfterHeaderMs(response.headers["retry-after"]);
     opened.dispose();
-    throw new OriginHttpError(status, retryAfterMs);
+    throw new OriginHttpError(status, retryAfterMs, readLinkError(response.headers["x-error"]));
   }
   const initialExpectedBytes = originalSegmentEnd - segment.start + 1;
   const range = parseContentRange(response.headers["content-range"]);
+  if (range && acceptTotal?.(range.total)) totalBytes = range.total;
   const contentLength = Number(response.headers["content-length"] || 0);
   if (isChangedRepresentation(status, range, segment.start, originalSegmentEnd, totalBytes, contentLength)) {
     recordRepresentationChange("segment", target, proxy, totalBytes, range!);
@@ -1890,6 +2088,7 @@ async function downloadSegmentOnce(
     liveState.received = 0;
     liveState.startedAt = transferStartedAt;
     liveState.suspendedMs = 0;
+    liveState.suspiciousZeroRanges = suspiciousZeroRanges;
   }
   const progressSamples: Array<{ activeMs: number; received: number }> = [{ activeMs: 0, received: 0 }];
   const recentWindowMs = slowGuard ? Math.min(4_000, Math.max(150, slowGuard.graceMs)) : 4_000;
@@ -1911,7 +2110,9 @@ async function downloadSegmentOnce(
     const currentExpected = segment.end - segment.start + 1;
     const remaining = currentExpected - received;
     if (remaining < slowGuard.minRemainingBytes) return false;
-    const effectiveMinBps = slowGuard.hasFastPeers?.() ? slowGuard.fastPoolMinBps : slowGuard.minBps;
+    const effectiveMinBps = slowGuard.getMinBps
+      ? slowGuard.getMinBps()
+      : slowGuard.hasFastPeers?.() ? slowGuard.fastPoolMinBps : slowGuard.minBps;
     const avgBps = (received * 1_000) / Math.max(1, activeMs);
     const oldest = progressSamples[0];
     const recentSpanMs = oldest ? activeMs - oldest.activeMs : 0;
@@ -2191,7 +2392,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
   if (knownTotalBytes && knownTotalBytes > 0) {
     targetTotalBytes = knownTotalBytes;
   } else {
-    const probe = await probeRangeSupport(target, poolKey, groupId, segmentProxies, options.signal, normalized, options.onTrafficBytes, placeholderTotal, withOriginBackoffWait);
+    const probe = await probeRangeSupport(target, poolKey, groupId, segmentProxies, options.signal, normalized, options.onTrafficBytes, placeholderTotal, withOriginBackoffWait, Boolean(options.singleProxy));
     if (probe.status === "unsupported") {
       return { status: "fallback", reason: "range_unsupported" };
     }
@@ -2199,11 +2400,22 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
       return { status: "fallback", reason: "proxy_unavailable", ...(probe.errorCode ? { errorCode: probe.errorCode } : {}) };
     }
     if (probe.status === "origin_error") {
-      return { status: "fallback", reason: "origin_http_error", httpStatus: probe.httpStatus, ...(probe.retryAfterMs ? { retryAfterMs: probe.retryAfterMs } : {}) };
+      return { status: "fallback", reason: "origin_http_error", httpStatus: probe.httpStatus, ...(probe.retryAfterMs ? { retryAfterMs: probe.retryAfterMs } : {}), ...(probe.linkError ? { linkError: probe.linkError } : {}) };
     }
     targetTotalBytes = probe.totalBytes;
   }
 
+  const roundedTotal = knownTotalBytes ? 0 : targetTotalBytes;
+  const tailIsOpen = looksLikeRoundedTotal(roundedTotal);
+  let exactTotal: number | undefined;
+  let acceptTotal: ((total: number) => boolean) | undefined = tailIsOpen
+    ? (total) => {
+      if (total === roundedTotal) return true;
+      if (Math.abs(total - roundedTotal) > EXACT_REPRESENTATION_ROUNDING_TOLERANCE_BYTES) return false;
+      exactTotal ??= total;
+      return exactTotal === total;
+    }
+    : undefined;
   const minSegmentBytes = Math.max(1, Math.floor(options.minSegmentBytes ?? DEFAULT_MIN_SEGMENT_BYTES));
   const connections = Math.min(requestedConnections, segmentProxies.length, Math.floor(targetTotalBytes / minSegmentBytes));
   if (connections < 2) {
@@ -2252,7 +2464,10 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
       await runtimePerformance.measure("proxy.allocate", () => fileHandle!.truncate(targetTotalBytes));
     });
 
-    const segments = buildSegments(targetTotalBytes, connections, minSegmentBytes);
+    const plannedBytes = tailIsOpen ? roundedTotal - ROUNDED_TOTAL_OPEN_TAIL_BYTES : targetTotalBytes;
+    const segments = options.singleProxy
+      ? buildSegments(plannedBytes, Math.min(connections, sharedProxyCoordinator.groupShare()), options.minSegmentBytes === undefined ? SINGLE_PROXY_MIN_SEGMENT_BYTES : minSegmentBytes, 1, Number.POSITIVE_INFINITY)
+      : buildSegments(plannedBytes, connections, minSegmentBytes);
     const segmentController = new AbortController();
     const cascadeAbort = (): void => segmentController.abort("parent_abort");
     options.signal.addEventListener("abort", cascadeAbort, { once: true });
@@ -2279,11 +2494,24 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
       hasFastPeers: () => sharedProxyCoordinator.hasFastHealthyPeers(),
       isThrottled
     };
+    const recentSegmentRates: number[] = [];
+    const getPeerMinBps = (own: ActiveSegmentTransfer): number => {
+      const nowPerf = performance.now();
+      const rates = [...recentSegmentRates];
+      for (const peer of activeTransfers) {
+        if (peer === own) continue;
+        const activeMs = nowPerf - peer.startedAt - peer.suspendedMs;
+        if (activeMs >= SINGLE_PROXY_PEER_MIN_ACTIVE_MS) rates.push((peer.received * 1_000) / activeMs);
+      }
+      if (rates.length < SINGLE_PROXY_PEER_MIN_COUNT) return 0;
+      rates.sort((left, right) => left - right);
+      return Math.min(slowGuardBase.fastPoolMinBps, rates[Math.floor(rates.length / 2)] * SINGLE_PROXY_SLOW_PEER_SHARE);
+    };
     const hasExplicitTailSplit = options.tailSplitAfterMs !== undefined || options.tailSplitMinRemainingBytes !== undefined;
     const allowTailSplit = (options.isSpeedLimited ? true : !options.throttle) && (hasExplicitTailSplit || segmentProxies.length > connections);
     const tailSplitAfterMs = Math.max(50, Math.floor(options.tailSplitAfterMs ?? DEFAULT_TAIL_SPLIT_AFTER_MS));
-    const tailSplitMinRemainingBytes = Math.max(2, Math.floor(options.tailSplitMinRemainingBytes ?? DEFAULT_TAIL_SPLIT_MIN_REMAINING_BYTES));
-    const tailSplitMinSliceBytes = Math.max(1, Math.floor(options.tailSplitMinSliceBytes ?? DEFAULT_TAIL_SPLIT_MIN_SLICE_BYTES));
+    const tailSplitMinRemainingBytes = Math.max(2, Math.floor(options.tailSplitMinRemainingBytes ?? (options.singleProxy ? SINGLE_PROXY_SPLIT_MIN_REMAINING_BYTES : DEFAULT_TAIL_SPLIT_MIN_REMAINING_BYTES)));
+    const tailSplitMinSliceBytes = Math.max(1, Math.floor(options.tailSplitMinSliceBytes ?? (options.singleProxy ? SINGLE_PROXY_SPLIT_MIN_SLICE_BYTES : DEFAULT_TAIL_SPLIT_MIN_SLICE_BYTES)));
     const tailSplitHeadroomBytes = Math.max(1, Math.floor(options.tailSplitHeadroomBytes ?? DEFAULT_TAIL_SPLIT_HEADROOM_BYTES));
     const tailSplitAlignBytes = Math.max(1, Math.floor(options.tailSplitAlignBytes ?? DEFAULT_TAIL_SPLIT_ALIGN_BYTES));
     const tailSplitMinEtaMs = Math.max(50, Math.floor(options.tailSplitMinEtaMs ?? DEFAULT_TAIL_SPLIT_MIN_ETA_MS));
@@ -2342,13 +2570,15 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
       let throttleRetries = 0;
       let placeholderRetries = 0;
       let slowSegmentAborts = 0;
+      let refusedSince = 0;
       for (let attempt = 0; attempt < attempts && originFailures < normalized.proxyAttempts; attempt += 1) {
         if (signal.aborted) {
           throw abortError();
         }
         for (const key of otherRepresentationProxies) excluded.add(key);
         const preferFastOnly = isTailSegment || slowSegmentAborts > 0;
-        let lease = await runtimePerformance.measure("proxy.wait", () => sharedProxyCoordinator.acquire(poolKey, groupId, segmentProxies, excluded, signal, preferFastOnly));
+        const acquireLease = () => runtimePerformance.measure("proxy.wait", () => sharedProxyCoordinator.acquire(poolKey, groupId, segmentProxies, excluded, signal, preferFastOnly));
+        let lease = await (options.singleProxy && sharedProxyCoordinator.isConnectPaused(overloadKey(target)) ? withOriginBackoffWait(acquireLease) : acquireLease());
         if (!lease) {
           break;
         }
@@ -2366,7 +2596,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
         };
         activeTransfers.add(activeTransfer);
         const slowGuard = allowSlowGuard && slowSegmentAborts < DEFAULT_SLOW_SEGMENT_MAX_ABORTS && attempt + 1 < attempts
-          ? slowGuardBase
+          ? options.singleProxy ? { ...slowGuardBase, getMinBps: () => getPeerMinBps(activeTransfer) } : slowGuardBase
           : undefined;
         try {
           const outcome = await downloadSegmentOnce(
@@ -2398,12 +2628,19 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
             targetTotalBytes,
             () => committedProgress,
             activeTransfer,
-            slowGuard
+            slowGuard,
+            options.singleProxy ? () => {
+              sharedProxyCoordinator.reportConnected(overloadKey(target));
+            } : undefined,
+            acceptTotal
           );
           activeTransfers.delete(activeTransfer);
           downloadThrottledSince = 0;
+          refusedSince = 0;
           downloadLastProgressAt = Date.now();
           const durationMs = transferDurationMs || Math.max(1, Date.now() - startedAt);
+          recentSegmentRates.push((outcome.bytes * 1_000) / Math.max(1, durationMs - activeTransfer.suspendedMs));
+          if (recentSegmentRates.length > SINGLE_PROXY_RECENT_RATES) recentSegmentRates.shift();
           lease.release({
             succeeded: true,
             transferredBytes: outcome.bytes,
@@ -2419,22 +2656,24 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
             }
             const verificationStartedAt = Date.now();
             let verificationBytes = 0;
-            for (const suspiciousRange of outcome.suspiciousZeroRanges) {
-              stats.zeroRunChecks += 1;
+            for (const { joined, parts } of joinNearbyRanges(outcome.suspiciousZeroRanges, options.singleProxy ? ZERO_RUN_JOIN_GAP_BYTES : -1)) {
+              stats.zeroRunChecks += parts.length;
               const verification = await readRangeOnce(
                 target,
                 lease.proxy,
-                suspiciousRange,
+                joined,
                 targetTotalBytes,
                 signal,
                 normalized,
                 (bytes) => {
                   verificationBytes += bytes;
                   options.onTrafficBytes?.(bytes);
-                }
+                },
+                acceptTotal
               );
-              if (timingSafeEqual(verification, ZERO_RUN_SENTINEL)) {
-                stats.zeroRunsConfirmed += 1;
+              const suspiciousRange = parts.find(({ start }) => !timingSafeEqual(verification.subarray(start - joined.start, start - joined.start + SUSPICIOUS_ZERO_RUN_BYTES), ZERO_RUN_SENTINEL));
+              if (!suspiciousRange) {
+                stats.zeroRunsConfirmed += parts.length;
               } else {
                 lease.release({
                   succeeded: true,
@@ -2462,6 +2701,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
           return outcome.bytes;
         } catch (error) {
           activeTransfers.delete(activeTransfer);
+          const refusedConnection = Boolean(options.singleProxy) && !signal.aborted && isRefusedConnection(error);
           const originError = error instanceof OriginHttpError && error.statusCode !== 407;
           const representationChanged = error instanceof Error && error.message === "proxy_representation_changed";
           const isSlowStall = error instanceof Error && error.message === "proxy_slow_segment_stall";
@@ -2489,12 +2729,35 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
             && !isDiskError(error)
             && activeTransfer.suspendedMs >= THROTTLED_DROP_MIN_WAIT_MS
             && activeTransfer.suspendedMs > (Date.now() - startedAt) * THROTTLED_TRANSFER_SHARE;
-          lease?.release({ succeeded: originError || representationChanged || droppedWhileThrottled || signal.aborted, reason: proxyFailureCode(error) });
+          if (refusedConnection) sharedProxyCoordinator.reportConnectionRefused(overloadKey(target));
+          lease?.release({ succeeded: originError || representationChanged || droppedWhileThrottled || refusedConnection || signal.aborted, reason: proxyFailureCode(error) });
           lease = null;
+          if (options.singleProxy && !normalized.verifyDiskReadback && !signal.aborted && !isDiskError(error) && !(error instanceof SegmentValidationError)) {
+            const suspiciousStart = activeTransfer.suspiciousZeroRanges?.[0]?.start ?? Number.POSITIVE_INFINITY;
+            const keptBytes = Math.min(attemptProgress, suspiciousStart - segment.start);
+            if (keptBytes >= SINGLE_PROXY_KEEP_MIN_BYTES) {
+              segment.start += keptBytes;
+              attemptProgress -= keptBytes;
+              attempt -= 1;
+              excluded.clear();
+            }
+          }
+          if (refusedConnection) {
+            stats.busyAnswers += 1;
+            refusedSince ||= Date.now();
+            lastError = error;
+            if (Date.now() - Math.max(refusedSince, downloadLastProgressAt) < CONNECT_REFUSED_BUDGET_MS) {
+              excluded.delete(proxyEndpointKey(primaryProxy));
+              attempt -= 1;
+              continue;
+            }
+            throw new OriginHttpError(503);
+          }
           if (attemptProgress > 0) {
             updateProgress(-attemptProgress, committedProgress - attemptProgress, targetTotalBytes);
             await latencyProbe.settle();
           }
+          if (originError && error.linkError) throw error;
           if (originError) {
             sharedProxyCoordinator.reportOriginStatus(error.statusCode, overloadKey(target), startedAt);
             const now = Date.now();
@@ -2653,7 +2916,8 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
           status: "fallback",
           reason: "origin_http_error",
           httpStatus: originErr.statusCode,
-          ...(originErr.retryAfterMs > 0 ? { retryAfterMs: originErr.retryAfterMs } : {})
+          ...(originErr.retryAfterMs > 0 ? { retryAfterMs: originErr.retryAfterMs } : {}),
+          ...(originErr.linkError ? { linkError: originErr.linkError } : {})
         };
       }
       const primaryFailure = settled.find((result): result is PromiseRejectedResult => (
@@ -2669,6 +2933,22 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
 
     if (options.signal.aborted) {
       throw abortError();
+    }
+    if (tailIsOpen) {
+      targetTotalBytes = exactTotal ?? roundedTotal;
+      acceptTotal = undefined;
+      for (let attempt = 1; ; attempt += 1) {
+        await withDiskActivity(() => fileHandle!.truncate(targetTotalBytes));
+        try {
+          await downloadSegment({ index: segments.length, start: plannedBytes, end: targetTotalBytes - 1 });
+          break;
+        } catch (error) {
+          if (options.signal.aborted) throw error;
+          const seenTotal = error instanceof RepresentationChangedError ? error.receivedTotal : 0;
+          if (attempt >= ROUNDED_TOTAL_TAIL_ATTEMPTS || Math.abs(seenTotal - roundedTotal) > EXACT_REPRESENTATION_ROUNDING_TOLERANCE_BYTES) throw error;
+          targetTotalBytes = seenTotal;
+        }
+      }
     }
 
     return await withDiskActivity(async () => {
@@ -2687,7 +2967,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
     }
     await runtimePerformance.measure("proxy.commit", () => fs.promises.rename(tempPath, options.targetPath));
     tempCreated = false;
-    return { status: "completed", totalBytes: targetTotalBytes, connections, stats } as const;
+    return { status: "completed", totalBytes: targetTotalBytes, connections: Math.min(connections, initialSegmentCount), stats } as const;
     });
   } catch (error) {
     if (options.signal.aborted || String(error).includes("aborted:proxy_download")) {

@@ -83,6 +83,23 @@ describe("Real-Debrid download failure isolation", () => {
     expect(fs.readFileSync(items[0].targetPath)).toEqual(payload);
   });
 
+  it.each(["bytes_limit_reached", "failed_generation", "unauthorized"])("asks for a new link when the server no longer serves the old one: %s", async (reason) => {
+    const { internal, items, tasks } = fixture();
+    const payload = Buffer.alloc(65536, 37);
+    let conversions = 0;
+    internal.debridService.unrestrictLink = vi.fn(async () => ({ fileName: items[0].fileName, directUrl: `https://download.example.test/link-${++conversions}`, fileSize: payload.length, retriesUsed: 0, provider: "realdebrid", providerLabel: "Real-Debrid" }));
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => String(url).endsWith("link-1")
+      ? new Response("unavailable", { status: 503, headers: { "x-error": reason } })
+      : new Response(payload, { headers: { "Content-Length": String(payload.length), "Accept-Ranges": "bytes" } })));
+    await internal.processItem(tasks[0]);
+    expect(items[0].statusInfo).toEqual(expect.objectContaining({ phase: "retry", reason: "server", http: 503 }));
+    internal.retryAfterByItem.delete(items[0].id);
+    await internal.processItem(tasks[0]);
+    expect(conversions).toBe(2);
+    expect(items[0].status).toBe("completed");
+    expect(fs.readFileSync(items[0].targetPath)).toEqual(payload);
+  });
+
   it("does not interrupt a healthy body stream and preserves a failing partial file", async () => {
     const { internal, items, tasks } = fixture();
     const payload = Buffer.alloc(65536, 53);

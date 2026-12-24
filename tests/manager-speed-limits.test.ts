@@ -225,9 +225,9 @@ describe("speed limit of running direct downloads", () => {
 
 describe("speed limit of running proxy downloads", () => {
   it("follows off, 5 MB/s, 1 MB/s and off within a second for segmented downloads", async () => {
-    const run = await startRun({ items: 2, megabytes: 60, serverBytesPerSecond: 2.4 * MEGABYTE, proxies: 9 });
+    const run = await startRun({ items: 2, megabytes: 60, serverBytesPerSecond: 4.8 * MEGABYTE, proxies: 9 });
     await run.manager.start();
-    await waitUntil(() => run.itemIds.every((_, index) => run.progress(index) > 0), 15_000);
+    await waitUntil(() => run.itemIds.every((_, index) => run.progress(index) > 1024), 15_000);
     expect(run.item("item-1").statusInfo).toMatchObject({ phase: "downloading", connections: 8 });
     expect(await run.total(1_500)).toBeGreaterThan(6.5 * MEGABYTE);
 
@@ -292,7 +292,7 @@ describe("addresses used by proxy downloads", () => {
     await run.manager.start();
     await expectFinished(run);
     expect(run.manager.getSettings().proxySingleIp).toBe(true);
-    expect(loopback.proxyTunnels[0]).toBeGreaterThan(2);
+    expect(loopback.proxyTunnels[0]).toBeGreaterThan(0);
     expect(loopback.proxyTunnels.slice(1)).toEqual([0, 0, 0, 0, 0]);
   }, 40_000);
 

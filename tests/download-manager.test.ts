@@ -93,7 +93,7 @@ describe("download live update cadence", () => {
     internal.session.items[itemId].status = "downloading";
     internal.session.items[itemId].speedBps = 47_870_000;
 
-    internal.recordSpeed(18_550_000, packageId, itemId);
+    internal.recordSpeed(18_550_000 * 3, packageId, itemId);
 
     const snapshot = manager.getSnapshot();
     expect(snapshot.packageSpeedBps[packageId]).toBe(18_550_000);
@@ -11468,6 +11468,143 @@ describe("download manager", () => {
       expect(sawRangeAtFullSize).toBe(false);
       expect(rangeStarts).not.toContain(binary.length);
       expect(rangeStarts.some((start) => start === persistedBytes)).toBe(true);
+      expect(fs.readFileSync(targetPath).equals(binary)).toBe(true);
+    } finally {
+      server.close();
+      await once(server, "close");
+    }
+  });
+
+  it("finishes a complete Real-Debrid file whose announced size is only rounded", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "rd-dm-"));
+    tempDirs.push(root);
+    const binary = crypto.randomBytes(2 * 1024 * 1024);
+    const announcedTotal = binary.length + 2_700;
+    const outputDir = path.join(root, "downloads", "resume-complete-file");
+    const targetPath = path.join(outputDir, "resume-complete-file.part01.rar");
+    fs.mkdirSync(outputDir, { recursive: true });
+    fs.writeFileSync(targetPath, binary);
+
+    const session = emptySession();
+    const packageId = "resume-complete-file-pkg";
+    const itemId = "resume-complete-file-item";
+    const createdAt = Date.now() - 20_000;
+    session.packageOrder = [packageId];
+    session.packages[packageId] = {
+      id: packageId,
+      name: "resume-complete-file",
+      outputDir,
+      extractDir: path.join(root, "extract", "resume-complete-file"),
+      status: "queued",
+      itemIds: [itemId],
+      cancelled: false,
+      enabled: true,
+      createdAt,
+      updatedAt: createdAt
+    };
+    session.items[itemId] = {
+      id: itemId,
+      packageId,
+      url: "https://dummy/resume-complete-file",
+      provider: "realdebrid",
+      status: "queued",
+      retries: 0,
+      speedBps: 0,
+      downloadedBytes: binary.length,
+      totalBytes: announcedTotal,
+      progressPercent: 99,
+      fileName: "resume-complete-file.part01.rar",
+      targetPath,
+      resumable: true,
+      attempts: 1,
+      lastError: "",
+      fullStatus: "Wartet",
+      createdAt,
+      updatedAt: createdAt
+    };
+
+    const rangeStarts: number[] = [];
+    const server = http.createServer((req, res) => {
+      if ((req.url || "") !== "/resume-complete-file") {
+        res.statusCode = 404;
+        res.end("not-found");
+        return;
+      }
+
+      const rangeHeader = String(req.headers.range || "");
+      const match = /bytes=(\d+)-/i.exec(rangeHeader);
+      if (match) {
+        const start = Number(match[1] || 0);
+        rangeStarts.push(start);
+        if (start >= binary.length) {
+          res.statusCode = 503;
+          res.end();
+          return;
+        }
+        const end = binary.length - 1;
+        res.statusCode = 206;
+        res.setHeader("Accept-Ranges", "bytes");
+        res.setHeader("Content-Range", `bytes ${start}-${end}/${binary.length}`);
+        res.setHeader("Content-Length", String(binary.length - start));
+        res.end(binary.subarray(start));
+        return;
+      }
+
+      res.statusCode = 200;
+      res.setHeader("Accept-Ranges", "bytes");
+      res.setHeader("Content-Length", String(binary.length));
+      res.end(binary);
+    });
+
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      throw new Error("server address unavailable");
+    }
+    const directUrl = `http://127.0.0.1:${address.port}/resume-complete-file`;
+
+    globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/unrestrict/link")) {
+        return new Response(
+          JSON.stringify({
+            download: directUrl,
+            filename: "resume-complete-file.part01.rar",
+            filesize: announcedTotal
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" }
+          }
+        );
+      }
+      return originalFetch(input, init);
+    };
+
+    try {
+      const manager = new DownloadManager(
+        {
+          ...defaultSettings(),
+          token: "rd-token",
+          outputDir: path.join(root, "downloads"),
+          extractDir: path.join(root, "extract"),
+          autoExtract: false,
+          maxParallel: 1
+        },
+        session,
+        createStoragePaths(path.join(root, "state"))
+      );
+
+      await manager.start();
+      await waitFor(() => !manager.getSnapshot().session.running, 8000);
+
+      const item = manager.getSnapshot().session.items[itemId];
+      expect(item?.status).toBe("completed");
+      expect(item?.downloadedBytes).toBe(binary.length);
+      expect(item?.progressPercent).toBe(100);
+      expect(rangeStarts).toEqual([binary.length - 1024 * 1024]);
       expect(fs.readFileSync(targetPath).equals(binary)).toBe(true);
     } finally {
       server.close();
