@@ -201,6 +201,7 @@ describe("nested archives of several outer archives", () => {
       }
     });
     await vi.waitFor(() => expect(fs.existsSync(path.join(dirs.targetDir, "a-inner.mkv"))).toBe(true), { timeout: 8_000 });
+    await vi.waitFor(() => expect([...fakeRar.running]).toEqual(["b-inner.rar"]));
     await vi.waitFor(() => expect(updates.filter(update => update.archiveName === "a.rar" || update.parentArchiveName === "a.rar").at(-1))
       .toMatchObject({ archiveName: "a.rar", activity: "scanning" }));
     expect([...fakeRar.running]).toEqual(["b-inner.rar"]);

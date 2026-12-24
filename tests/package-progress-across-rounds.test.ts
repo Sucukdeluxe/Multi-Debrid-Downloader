@@ -40,6 +40,11 @@ async function loadEpisode(fixture: ArchivePackage, episode: number): Promise<vo
   await waitUntil(() => fixture.phases()[parts(episode)[0]] === "extracted");
 }
 
+function report(options: ExtractOptions, archivePercent: number): void {
+  const archivePath = [...options.onlyArchives ?? []][0];
+  options.onProgress?.({ current: 0, total: 1, percent: 0, archiveName: archiveNames(options)[0], archivePath, archivePercent, percentKnown: true, phase: "extracting", activity: "extracting" });
+}
+
 function neverFalls(values: number[]): boolean {
   return values.every((value, index) => index === 0 || value >= values[index - 1]);
 }
@@ -154,6 +159,33 @@ describe("extraction progress of a package over all rounds", () => {
     await fixture.settled();
     expect(fixture.pkg("show").status).toBe("failed");
     expect(fixture.pkg("show").extractProgress).toMatchObject({ completed: 1, active: 0, total: 2 });
+  });
+
+  it.each([
+    ["the package", (fixture: ArchivePackage) => fixture.manager.resetPackage("show"), 0],
+    ["one archive", (fixture: ArchivePackage) => fixture.manager.resetItems(["B.rar"]), 1]
+  ] as const)("ignores a tool that is still ending when %s is reset after a pause", async (_name, reset, completed) => {
+    const running: Array<{ options: ExtractOptions; end: () => void }> = [];
+    extractorMock.mockImplementation((options: ExtractOptions) => new Promise((_resolve, reject) => {
+      report(options, 80);
+      running.push({ options, end: () => reject(new Error("aborted:extract")) });
+    }));
+    const fixture = createArchivePackage([["A.rar", "completed", { statusInfo: { phase: "extracted" }, fullStatus: "Entpackt" }], ["B.rar"], ["C.rar", "queued", { totalBytes: 20_480 }]]);
+    void fixture.internal.runPackagePostProcessing("show");
+    await waitUntil(() => fixture.pkg("show").extractProgress?.active === 1);
+    fixture.manager.togglePackage("show");
+    fixture.manager.togglePackage("show");
+
+    let finished = false;
+    const resetting = reset(fixture).then(() => { finished = true; });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(finished).toBe(false);
+    report(running[0].options, 90);
+    expect(fixture.pkg("show").extractProgress ?? { active: 0, completed: 0 }).toMatchObject({ active: 0, completed });
+    running[0].end();
+    await resetting;
+
+    expect(fixture.pkg("show").extractProgress).toEqual(completed === 0 ? { percent: 0, completed, active: 0, total: 3 } : { percent: 33, completed, active: 0, total: 3 });
   });
 
   it("shows no running archive any more after the extraction was interrupted", async () => {

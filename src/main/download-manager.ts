@@ -1574,6 +1574,8 @@ const EMPTY_DIR_IGNORED_FILE_NAMES = new Set([
   "desktop.ini",
   ".ds_store"
 ]);
+const DAMAGED_ARCHIVE_MARKER = ".crc-recovery-";
+const DAMAGED_ARCHIVE_SUFFIX = ".quarantine";
 const EMPTY_DIR_IGNORED_FILE_RE = /^\.rd_extract_progress(?:_[^.\\/]+)?\.json$/i;
 const EXTRACTION_OUTPUT_METADATA_FILE_RE = /^\.rd_verified_extraction\.json(?:\..+\.tmp)?$/i;
 const STALE_REMUX_TEMP_RE = /^~rd[a-z0-9]+\.(mkv|mp4)$/i;
@@ -3858,7 +3860,7 @@ export class DownloadManager extends EventEmitter {
 
   private endExtractionPass(pkg: PackageEntry, progress: PackageExtractionProgress): void {
     progress.releaseActive();
-    if (this.extractionProgressByPackage.get(pkg.id) === progress && this.syncPackageExtractProgress(pkg)) this.emitState();
+    if (this.syncPackageExtractProgress(pkg)) this.emitState();
   }
 
   private forgetExtractedArchives(pkg: PackageEntry, itemIds: ReadonlySet<string>): void {
@@ -4757,7 +4759,7 @@ export class DownloadManager extends EventEmitter {
       if (pkg) this.setPackageActivity(pkg, undefined);
     }
 
-    const postProcessTask = this.packagePostProcessTasks.get(packageId);
+    const postProcessTask = this.unfinishedPostProcessRuns.get(packageId) ?? this.packagePostProcessTasks.get(packageId);
     if (postProcessTask) tasks.push(postProcessTask);
     const postProcessController = this.packagePostProcessAbortControllers.get(packageId);
     if (postProcessController && !postProcessController.signal.aborted) {
@@ -6957,12 +6959,20 @@ export class DownloadManager extends EventEmitter {
       || (item.fileName && pkg.outputDir ? path.join(pkg.outputDir, sanitizeFilename(item.fileName)) : "");
   }
 
-  private collectForeignTargetKeys(pkg: PackageEntry): Set<string> {
-    const outputKey = pathKey(pkg.outputDir);
-    const ownKeys = new Set(pkg.itemIds.flatMap((itemId) => {
+  private collectOwnTargetKeys(pkg: PackageEntry): Set<string> {
+    return new Set(pkg.itemIds.flatMap((itemId) => {
       const ownPath = String(this.session.items[itemId]?.targetPath || "").trim();
       return ownPath ? [pathKey(ownPath)] : [];
     }));
+  }
+
+  private findPackageArchiveCandidates(pkg: PackageEntry): Promise<string[]> {
+    return findArchiveCandidates(pkg.outputDir, { ignored: this.collectForeignTargetKeys(pkg), preferred: this.collectOwnTargetKeys(pkg) });
+  }
+
+  private collectForeignTargetKeys(pkg: PackageEntry): Set<string> {
+    const outputKey = pathKey(pkg.outputDir);
+    const ownKeys = this.collectOwnTargetKeys(pkg);
     const keys = new Set<string>();
     for (const other of Object.values(this.session.packages)) {
       if (other.id === pkg.id || !other.outputDir || pathKey(other.outputDir) !== outputKey) {
@@ -9980,6 +9990,8 @@ export class DownloadManager extends EventEmitter {
         pkg.cancelled = false;
         this.setPackageActivity(pkg, undefined);
         this.forgetExtractedArchives(pkg, new Set(itemIds));
+        this.extractionProgressByPackage.delete(pkgId);
+        this.showPackageExtractProgress(pkg, undefined);
         pkg.audioStripSummary = undefined;
         pkg.downloadCompletedAt = 0;
         this.beginPackageResultGeneration(pkgId, false, true);
@@ -11468,6 +11480,7 @@ export class DownloadManager extends EventEmitter {
   private revalidateCompletedItems(): void {
     let fixed = 0;
     const touchedPackageIds = new Set<string>();
+    const damagedArchives = new Map<string, string[]>();
     for (const item of Object.values(this.session.items)) {
       if (item.status !== "completed") continue;
       if (hasExtractedStatus(item)) continue;
@@ -11523,6 +11536,10 @@ export class DownloadManager extends EventEmitter {
           touchedPackageIds.add(item.packageId);
         }
       } catch {
+        if (archiveLike && this.restoreDamagedArchive(targetPath, damagedArchives)) {
+          logger.info(`revalidateCompleted: ${item.fileName} nach unterbrochenem Neu-Download zurückgelegt`);
+          continue;
+        }
         if (archiveLike && this.shouldPreserveMissingCompletedArchiveForStartupRecovery(item)) {
           logger.info(`revalidateCompleted: ${item.fileName} Quelle fehlt, belasse für Startup-Recovery`);
           continue;
@@ -11679,7 +11696,7 @@ export class DownloadManager extends EventEmitter {
     }
 
     const listing = await this.listPackageFiles(pkg);
-    const candidates = await findArchiveCandidates(pkg.outputDir, { ignored: this.collectForeignTargetKeys(pkg) });
+    const candidates = await this.findPackageArchiveCandidates(pkg);
     const plan = await this.inspectPackageArchives(pkg, listing);
     const setsByFileName = this.archiveSetsByFileName(pkg, plan);
     const finishedPaths = new Set(plan.sets
@@ -11883,7 +11900,7 @@ export class DownloadManager extends EventEmitter {
           if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
           throw error;
         }
-        const quarantinePath = `${originalPath}.crc-recovery-${uuidv4()}.quarantine`;
+        const quarantinePath = `${originalPath}${DAMAGED_ARCHIVE_MARKER}${uuidv4()}${DAMAGED_ARCHIVE_SUFFIX}`;
         const quarantineFsPath = toWindowsLongPathIfNeeded(quarantinePath);
         await retryFsOp(() => fs.promises.rename(originalFsPath, quarantineFsPath), { fsPath: originalFsPath });
         stagedArchives.push({ item, originalPath, quarantinePath });
@@ -11947,17 +11964,6 @@ export class DownloadManager extends EventEmitter {
     }
     this.includeRequeuedItemsInActiveRun(pkg, corruptArchiveItems.map(({ item }) => item.id));
 
-    for (const staged of stagedArchives) {
-      try {
-        await rmWithRetry(staged.quarantinePath, { force: true });
-      } catch (error) {
-        this.logPackageForItem(staged.item, "WARN", "Beschädigte Archivdatei nach Neudownload-Vorbereitung weiterhin gesichert", {
-          quarantinePath: staged.quarantinePath,
-          error: compactErrorText(error)
-        });
-      }
-    }
-
     if (changed > 0) {
       this.clearHybridArchiveState(pkg.id);
       pkg.status = (pkg.enabled && this.session.running && !this.session.paused) ? "downloading" : "queued";
@@ -11971,10 +11977,49 @@ export class DownloadManager extends EventEmitter {
         `Auto-Recovery (${scope}): ${failure.archiveName} auf queued gesetzt (${changed} Items), ` +
         `evidence=${evidence}${suffix}, cause=${compactErrorText(failure.jvmFailureReason || failure.errorText)}`
       );
-      this.persistSoon(true);
       this.emitState();
     }
+    void this.removeDamagedArchivesAfterSave(stagedArchives);
     return changed;
+  }
+
+  private async removeDamagedArchivesAfterSave(archives: ReadonlyArray<{ item: DownloadItem; quarantinePath: string }>): Promise<void> {
+    if (!this.blockAllPersistence && !this.guardBlocksSessionSave()) {
+      await saveSessionAsync(this.storagePaths, this.session, { durable: true })
+        .catch((error) => logger.warn(`saveSessionAsync Fehler: ${compactErrorText(error)}`));
+    }
+    for (const { item, quarantinePath } of archives) {
+      try {
+        await rmWithRetry(quarantinePath, { force: true });
+      } catch (error) {
+        this.logPackageForItem(item, "WARN", "Beschädigte Archivdatei nach Neudownload-Vorbereitung weiterhin gesichert", {
+          quarantinePath,
+          error: compactErrorText(error)
+        });
+      }
+    }
+  }
+
+  private restoreDamagedArchive(targetPath: string, damagedArchives: Map<string, string[]>): boolean {
+    const folder = path.dirname(targetPath);
+    let names = damagedArchives.get(folder);
+    if (!names) {
+      try {
+        names = fs.readdirSync(toWindowsLongPathIfNeeded(folder)).filter((name) => name.endsWith(DAMAGED_ARCHIVE_SUFFIX));
+      } catch {
+        names = [];
+      }
+      damagedArchives.set(folder, names);
+    }
+    const damagedName = names.find((name) => name.startsWith(`${path.basename(targetPath)}${DAMAGED_ARCHIVE_MARKER}`));
+    if (!damagedName) return false;
+    try {
+      fs.renameSync(toWindowsLongPathIfNeeded(path.join(folder, damagedName)), toWindowsLongPathIfNeeded(targetPath));
+      return true;
+    } catch (error) {
+      logger.warn(`Beschädigtes Archiv konnte nicht zurückgelegt werden: ${damagedName}, ${compactErrorText(error)}`);
+      return false;
+    }
   }
 
   private applyPackageExtractFailureStatuses(
@@ -20300,7 +20345,7 @@ export class DownloadManager extends EventEmitter {
     }
     const listing = await this.listPackageFiles(pkg);
     if (listing.fileNames.length === 0) return ready;
-    const candidates = await findArchiveCandidates(pkg.outputDir, { ignored: this.collectForeignTargetKeys(pkg) });
+    const candidates = await this.findPackageArchiveCandidates(pkg);
     const setsByFileName = this.archiveSetsByFileName(pkg, await this.inspectPackageArchives(pkg, listing));
     for (const candidate of candidates) {
       const set = setsByFileName.get(path.basename(candidate).toLowerCase());
@@ -20646,7 +20691,7 @@ export class DownloadManager extends EventEmitter {
   private observeNestedArchives(pkg: PackageEntry, items: readonly DownloadItem[]): NestedOutcomes {
     return new NestedOutcomes({
       items,
-      unfinishedRepairs: () => this.packageRepairs.get(pkg.id)?.unfinishedNested() ?? [],
+      unfinishedRepairs: () => this.packageRepairs.get(pkg.id)?.openNested() ?? [],
       itemsOf: (archiveName) => resolveReadArchiveItems(archiveName, items as DownloadItem[]),
       parentOf: (archivePath) => resolveNestedParentItemsBySubdir(archivePath, pkg.extractDir, items),
       hasLeftovers: async () => (await findNestedArchiveCandidates(pkg.extractDir)).length > 0
@@ -21177,7 +21222,7 @@ export class DownloadManager extends EventEmitter {
           const tracked = isNestedProgress && !progress.parentArchiveName
             ? extractionProgress.updateNested(resolveKey, progress, now)
             : extractionProgress.update(resolveKey, progress, now);
-          this.showPackageExtractProgress(pkg, tracked.extractProgress);
+          if (this.extractionProgressByPackage.get(packageId) === extractionProgress) this.showPackageExtractProgress(pkg, tracked.extractProgress);
 
           if (archiveFinished) {
             const startedAt = hybridStartTimes.get(resolveKey) || now;
@@ -21890,7 +21935,7 @@ export class DownloadManager extends EventEmitter {
             const tracked = isNestedProgress && !progress.parentArchiveName
               ? extractionProgress.updateNested(resolveKey, progress, now)
               : extractionProgress.update(resolveKey, progress, now);
-            this.showPackageExtractProgress(pkg, tracked.extractProgress);
+            if (this.extractionProgressByPackage.get(packageId) === extractionProgress) this.showPackageExtractProgress(pkg, tracked.extractProgress);
 
             if (archiveFinished) {
               const startedAt = fullStartTimes.get(resolveKey) || now;

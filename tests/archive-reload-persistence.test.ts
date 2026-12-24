@@ -44,3 +44,40 @@ it("saves the new download of a damaged archive soon after its file was deleted,
   await waitUntil(() => savedStatus() === "queued", 2_000);
   expect(savedStatus()).toBe("queued");
 }, 30_000);
+
+it("deletes the damaged file only after the new download was saved", async () => {
+  fakeRar.archives.set("a.rar", {});
+  const fixture = createManagerFixture({
+    settings: { autoExtract: true, hybridExtract: true, cleanupMode: "delete" },
+    files: { "downloads/first/a.rar": damagedRarBytes() },
+    packages: [{ id: "first", items: [{ id: "a", fileName: "a.rar", status: "completed", statusInfo: { phase: "extract_queued" }, completedAt: Date.now() - 60_000 }] }]
+  });
+  fixture.internal.session.running = true;
+  const sessionFile = fixture.internal.storagePaths.sessionFile;
+  const savedStatus = (): string => JSON.parse(fs.readFileSync(sessionFile, "utf8")).items.a.status;
+  fixture.internal.persistNow();
+  await waitUntil(() => fs.existsSync(sessionFile) && savedStatus() === "completed", 5_000);
+  const remove = fs.promises.rm.bind(fs.promises);
+  const savedAtRemoval: string[] = [];
+  vi.spyOn(fs.promises, "rm").mockImplementation(async (target, options) => {
+    if (String(target).endsWith(".quarantine")) savedAtRemoval.push(savedStatus());
+    return remove(target, options);
+  });
+  void fixture.internal.runPackagePostProcessing("first");
+  await waitUntil(() => savedAtRemoval.length > 0, 10_000);
+  expect(savedAtRemoval).toEqual(["queued"]);
+  await waitUntil(() => fs.readdirSync(fixture.pkg("first").outputDir).length === 0, 5_000);
+}, 30_000);
+
+it("loads a damaged archive again when the app ended before that was saved", async () => {
+  fakeRar.archives.set("a.rar", {});
+  const fixture = createManagerFixture({
+    settings: { autoExtract: true, hybridExtract: true, cleanupMode: "delete" },
+    files: { "downloads/first/a.rar.crc-recovery-11111111-2222-4333-8444-555555555555.quarantine": damagedRarBytes() },
+    packages: [{ id: "first", items: [{ id: "a", fileName: "a.rar", status: "completed", statusInfo: { phase: "extract_queued" }, totalBytes: damagedRarBytes().length, downloadedBytes: damagedRarBytes().length, completedAt: Date.now() - 60_000 }] }]
+  });
+  fixture.internal.session.running = true;
+  await fixture.internal.runPackagePostProcessing("first");
+  await waitUntil(() => !fixture.internal.hasPostProcessWork("first"), 10_000);
+  expect([fixture.item("a").status, fixture.item("a").archiveRecoveryRedownloads]).toEqual(["queued", 1]);
+}, 30_000);

@@ -145,12 +145,17 @@ function volumeToRead(slot: readonly ArchiveVolumeMember<ArchivePlanItem>[], ent
   });
 }
 
+function entryToRead(slot: readonly ArchiveVolumeMember<ArchivePlanItem>[]): ArchiveVolumeMember<ArchivePlanItem> {
+  const claimed = slot.filter(({ value }) => value.unclaimed !== true);
+  return volumeToRead(claimed.some(({ value }) => value.status === "ready") ? claimed : slot, "");
+}
+
 function selectVolumesToRead(
   slots: ReadonlyMap<number, ArchiveVolumeMember<ArchivePlanItem>[]>,
   first: number
 ): { entry?: ArchiveVolumeMember<ArchivePlanItem>; volumes: Map<number, ArchiveVolumeMember<ArchivePlanItem>> } {
   const firstSlot = slots.get(first);
-  const entry = firstSlot ? volumeToRead(firstSlot, "") : undefined;
+  const entry = firstSlot ? entryToRead(firstSlot) : undefined;
   return { entry, volumes: new Map([...slots].map(([index, slot]) => [index, volumeToRead(slot, entry?.copyNumber ?? "")])) };
 }
 

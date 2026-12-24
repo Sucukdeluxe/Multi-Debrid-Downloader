@@ -157,3 +157,42 @@ describe("a repair whose inner archive disappears", () => {
     await waitUntil(() => fs.existsSync(path.join(libraryDir, "outer.mkv")), 5_000);
   }, 60_000);
 });
+
+describe("a repair that ends while another archive of the package fails", () => {
+  it.each(["nothing", "repaired"] as const)("does not count the outer archive as extracted before the result was used (%s)", async (result) => {
+    const repairGate = createGate();
+    const failureGate = createGate();
+    fakeRar.archives.set("outer.rar", { files: { "inner.rar": damagedRarBytes(), "outer.mkv": "film" } });
+    fakeRar.archives.set("inner.rar", { files: { "inner.mkv": "film" }, repair: { gate: repairGate.promise, result } });
+    fakeRar.archives.set("b.rar", { gate: failureGate.promise });
+    fakeRar.archives.set("c.rar", { files: { "c.mkv": "film" } });
+    const fixture = createPackages({
+      first: [{ ...finished("outer"), bytes: rarBytes() }, { ...pending("b"), archiveRecoveryRedownloads: 0 }, pending("c")]
+    }, { maxParallelExtract: 2 });
+    const finishDownload = (itemId: string, bytes: Buffer): void => {
+      const item = fixture.item(itemId);
+      item.targetPath = fixture.file(path.join("downloads", "first", item.fileName), bytes);
+      Object.assign(item, { status: "completed", downloadedBytes: bytes.length, totalBytes: bytes.length, progressPercent: 100 });
+      fixture.internal.noteItemDownloadCompleted(item, fixture.pkg("first"));
+      void run(fixture, "first");
+    };
+    const task = run(fixture, "first");
+    await repairStarted("inner.rar");
+    await waitUntil(() => fixture.internal.packagePostProcessActive === 0);
+    finishDownload("b", damagedRarBytes());
+    await waitUntil(() => fakeRar.running.has("b.rar"), 10_000);
+    repairGate.open();
+    await waitUntil(() => phase(fixture, "outer") === "extract_queued", 10_000);
+    finishDownload("c", rarBytes());
+    await waitUntil(() => phase(fixture, "c") === "extracted" && phase(fixture, "outer") === "extract_finalize", 10_000);
+    failureGate.open();
+    await task;
+    await waitUntil(() => !fixture.internal.hasPostProcessWork("first"), 20_000);
+    if (result === "nothing") {
+      expect(fixture.item("outer").statusInfo).toMatchObject({ phase: "extract_error", reason: "nested_archive", name: "inner.rar" });
+      expect(outerOnDisk(fixture)).toBe(true);
+    } else {
+      expect([phase(fixture, "outer"), fs.existsSync(path.join(fixture.pkg("first").extractDir, "inner.mkv"))]).toEqual(["extracted", true]);
+    }
+  }, 60_000);
+});

@@ -67,8 +67,8 @@ export class PackageRepairs {
     return statuses;
   }
 
-  unfinishedNested(): Array<{ name: string; items: DownloadItem[] }> {
-    return this.current.unfinished.filter(({ request }) => request.nested)
+  openNested(): Array<{ name: string; items: DownloadItem[] }> {
+    return this.current.all.filter(({ request }) => request.nested)
       .map((repair) => ({ name: path.basename(repair.archivePath), items: this.options.itemsOf(repair) }));
   }
 
