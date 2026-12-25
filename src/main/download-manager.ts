@@ -61,6 +61,7 @@ import { parseCollectorInput } from "./link-parser";
 import { recallOnlineLink } from "./recent-link-checks";
 import { chooseFocusedPackageCandidate, choosePackageCandidate, type PackageFocusCandidate } from "./package-spread";
 import { noteRealDebridDownloadRejection, noteRealDebridDownloadSuccess, noteRealDebridDownloadWithoutData, noteRealDebridLinkError, refusesRealDebridDownload } from "./realdebrid-download-rejections";
+import { takeRealDebridServerTurn, type ServerTurn } from "./realdebrid-server-gate";
 import { RealDebridDownloadBackoffError, RealDebridRepresentationChangedError, concernsOnlyTheLink, getRealDebridDownloadRetryDelay, readLinkError, shouldRelinkAfterRepresentationChange } from "./download-server-backoff";
 import { beginBackgroundDiskWork, getProcessingBudget, onProcessingBudgetChange } from "./processing-budget";
 import { DownloadWritingSignal } from "./download-writing-signal";
@@ -17551,6 +17552,29 @@ export class DownloadManager extends EventEmitter {
     }
   }
 
+  private async waitForRealDebridServer(active: ActiveTask, item: DownloadItem, directUrl: string): Promise<ServerTurn | null> {
+    const { signal } = active.abortController;
+    try {
+      const turn = await takeRealDebridServerTurn(directUrl, signal, (remainingMs) => {
+        active.waitingOnOriginBackoff = true;
+        this.setItemStatus(item, withWaitTime({ phase: "retry", reason: "connection" }, remainingMs));
+        item.updatedAt = nowMs();
+        this.markItemDirty(item.id, item.packageId);
+        this.emitState();
+      });
+      if (signal.aborted) {
+        turn?.leave();
+        throw new Error(`aborted:${active.abortReason}`);
+      }
+      return turn;
+    } finally {
+      if (active.waitingOnOriginBackoff) {
+        active.waitingOnOriginBackoff = false;
+        active.lastProgressAt = nowMs();
+      }
+    }
+  }
+
   private async downloadToFile(
     active: ActiveTask,
     directUrl: string,
@@ -17942,6 +17966,11 @@ export class DownloadManager extends EventEmitter {
         arrayBuffer(): Promise<ArrayBuffer>;
         body: ReadableStream<Uint8Array> | null;
       };
+      const serverTurn = item.provider === "realdebrid" ? await this.waitForRealDebridServer(active, item, directUrl) : null;
+      if (item.provider === "realdebrid" && !serverTurn) {
+        this.dropCachedDirectLinkAfterFailedAttempts(item);
+        throw new Error(lastError || "Downloadserver nimmt keine Verbindung an");
+      }
       const connectTimeoutMs = getDownloadConnectTimeoutMs();
       let connectTimer: NodeJS.Timeout | null = null;
       const connectAbortController = new AbortController();
@@ -17998,8 +18027,10 @@ export class DownloadManager extends EventEmitter {
           workerHandle = null;
         }
         if (active.abortController.signal.aborted || String(error).includes("aborted:")) {
+          serverTurn?.leave();
           throw error;
         }
+        serverTurn?.refused();
         lastError = compactErrorText(error);
         logAttemptEvent("WARN", "HTTP-Verbindung fehlgeschlagen", {
           attempt,
@@ -18021,6 +18052,7 @@ export class DownloadManager extends EventEmitter {
           clearTimeout(connectTimer);
         }
       }
+      serverTurn?.answered();
 
       if (!response.ok) {
         logAttemptEvent(response.status >= 500 ? "WARN" : "ERROR", "HTTP-Antwort nicht erfolgreich", {

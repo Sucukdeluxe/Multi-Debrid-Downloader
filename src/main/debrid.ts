@@ -11,6 +11,7 @@ import { DEEPBRID_ACCOUNT_ID, DeepbridClient } from "./deepbrid";
 import { applyDdownloadSrvCookie, clearDdownloadSrvCookie, rememberDdownloadSrvCookie, resolveDdownloadCookieHeader } from "./ddownload-web";
 import { pruneAccountRuntimeSession, recordAccountRuntimeAttempt, recordAccountRuntimeFailure, recordAccountRuntimeSuccess, resetAccountRuntimeSessionForProvider } from "./account-runtime";
 import { logger } from "./logger";
+import { resetRealDebridServerGate } from "./realdebrid-server-gate";
 import { pruneRealDebridDownloadRejections, refusesRealDebridDownload, resetRealDebridDownloadRejections } from "./realdebrid-download-rejections";
 import { logAccountRotation } from "./account-rotation-log";
 import { traceConversionPhase } from "./conversion-trace";
@@ -768,6 +769,7 @@ export function resetRealDebridRuntimeStateForTests(): void {
   realDebridStickyCount = 0;
   skippedProviderLoggedAt.clear();
   resetRealDebridDownloadRejections();
+  resetRealDebridServerGate();
   resetRealDebridFairUseRuntimeState();
   resetAccountRuntimeSessionForProvider("realdebrid");
 }
