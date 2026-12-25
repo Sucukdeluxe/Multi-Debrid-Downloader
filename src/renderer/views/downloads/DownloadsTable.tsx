@@ -10,7 +10,10 @@ import {
   formatSpeedMbps,
   humanSize,
   normalizeDownloadServiceLabel,
-  providerLabels
+  providerLabels,
+  sortHostersByCount,
+  summarizeHosterLabels,
+  type HosterLabel
 } from "../../download-format";
 import { useStatusLanguage } from "../../status-language";
 import { combinePackageProgress, measurePackageDownload } from "../../package-progress";
@@ -34,8 +37,6 @@ interface DownloadColumnPointerGesture {
 }
 
 const downloadColumnPointerGestures = new WeakMap<HTMLDivElement, DownloadColumnPointerGesture>();
-
-type HosterLabel = ReturnType<typeof formatHosterLabel>;
 
 const CACHE_ENTRY_LIMIT = 4_000;
 const hosterLabelCache = new Map<string, HosterLabel>();
@@ -93,18 +94,15 @@ function cachedFormatDateTime(timestamp: number): string {
 const HosterLabelContent = memo(function HosterLabelContent({ label }: { label: HosterLabel }): ReactElement {
   const [iconFailed, setIconFailed] = useState(false);
   if (label.iconSrc && !iconFailed) return <img alt="" className="downloads-hoster-icon" data-hoster={label.title.toLowerCase()} decoding="sync" loading="eager" onError={() => setIconFailed(true)} src={label.iconSrc} />;
-  return <span>{label.compact}</span>;
+  return <span className="downloads-hoster-name">{label.compact}</span>;
 });
 
 function HosterLabels({ labels }: { labels: HosterLabel[] }): ReactElement {
-  const title = labels.length === 1
-    ? labels[0].title
-    : labels.length === 0
-      ? ""
-      : labels.map((label) => label.title).join(", ");
+  const { shown, hiddenCount, title } = summarizeHosterLabels(labels);
   return (
     <span className="downloads-cell downloads-hoster-cell" title={title}>
-      {labels.map((label) => <HosterLabelContent key={label.title} label={label} />)}
+      {shown.map((label) => <HosterLabelContent key={label.title} label={label} />)}
+      {hiddenCount > 0 ? <span className="downloads-hoster-more">+{hiddenCount.toLocaleString("de-DE")}</span> : null}
     </span>
   );
 }
@@ -438,11 +436,11 @@ const packageStatusViewCache = new WeakMap<DownloadPackageRow, Partial<Record<Ap
 function computePackageDerivedData(row: DownloadPackageRow): PackageDerivedData {
   const entry = row.package;
   const allItems = row.allItems;
-  const hosters = new Set<string>();
+  const hosters = new Map<string, number>();
   const providers = new Set<string>();
   for (const item of allItems) {
     const hoster = extractHoster(item.url);
-    if (hoster) hosters.add(hoster);
+    if (hoster) hosters.set(hoster, (hosters.get(hoster) ?? 0) + 1);
     const providerLabel = item.providerLabel || (item.provider ? providerLabels[item.provider] : "");
     if (providerLabel) providers.add(providerLabel);
   }
@@ -455,8 +453,8 @@ function computePackageDerivedData(row: DownloadPackageRow): PackageDerivedData 
     availability: getAvailabilitySummary(allItems),
     hasCheckingOnline: allItems.some((item) => item.onlineStatus === "checking"),
     hosterLabels: hosters.size === 1
-      ? cachedSingleHosterLabels(hosters.values().next().value as string)
-      : Array.from(hosters, cachedFormatHosterLabel),
+      ? cachedSingleHosterLabels(hosters.keys().next().value as string)
+      : sortHostersByCount(hosters).map(cachedFormatHosterLabel),
     serviceLabel: providers.size > 0 ? compactProviderLabels([...providers]) : "",
     statusSummary: buildPackageStatusSummary(entry, allItems, download.percent)
   };

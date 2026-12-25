@@ -626,6 +626,17 @@
   gap: 6px;
 }
 
+.downloads-hoster-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.downloads-hoster-more {
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+}
+
 .downloads-hoster-icon {
   display: block;
   flex: 0 0 18px;

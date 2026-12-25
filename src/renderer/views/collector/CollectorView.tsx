@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type ReactElement } from "react";
-import { formatDateTime, formatHosterLabel, humanSize } from "../../download-format";
+import { formatDateTime, formatHosterLabel, humanSize, summarizeHosterLabels, type HosterLabel } from "../../download-format";
 import { DataTable, DataTableBody, DataTableEmpty, DataTableHeader } from "../../ui/DataTable";
 import { Dialog } from "../../ui/Dialog";
 import { SlidingSelection } from "../../ui/SlidingSelection";
@@ -176,9 +176,9 @@ export function toggleAllCollectorPackageIds(
     : new Set();
 }
 
-const CollectorHosterLabel = memo(function CollectorHosterLabel({ hoster }: { hoster: ReturnType<typeof formatHosterLabel> }): ReactElement {
+const CollectorHosterLabel = memo(function CollectorHosterLabel({ hoster, title = hoster.title }: { hoster: HosterLabel; title?: string }): ReactElement {
   return (
-    <span className="collector-hoster-label" title={hoster.title}>
+    <span className={`collector-hoster-label${hoster.iconSrc ? "" : " is-text"}`} title={title}>
       {hoster.iconSrc ? (
         <>
           <img
@@ -193,10 +193,20 @@ const CollectorHosterLabel = memo(function CollectorHosterLabel({ hoster }: { ho
           />
           <span hidden>{hoster.compact}</span>
         </>
-      ) : hoster.compact}
+      ) : <span className="collector-hoster-name">{hoster.compact}</span>}
     </span>
   );
 });
+
+function CollectorPackageHosters({ hosters }: { hosters: readonly string[] }): ReactElement {
+  const summary = summarizeHosterLabels(hosters.map(formatHosterLabel));
+  return (
+    <span className="collector-hoster-cell" role="cell" title={summary.title}>
+      {summary.shown.map((hoster) => <CollectorHosterLabel hoster={hoster} key={hoster.title} title={summary.hiddenCount > 0 ? summary.title : hoster.title} />)}
+      {summary.hiddenCount > 0 ? <span className="collector-hoster-more">+{integerFormatter.format(summary.hiddenCount)}</span> : null}
+    </span>
+  );
+}
 
 export function CollectorSidebar({ model, actions }: CollectorViewProps): ReactElement {
   return (
@@ -415,12 +425,7 @@ const CollectorPackageGroup = memo(function CollectorPackageGroup({
           <small>{integerFormatter.format(row.totalCount)} Dateien</small>
         </span>
         <span className="collector-size-cell" role="cell">{packageSize(row)}</span>
-        <span className="collector-hoster-cell" role="cell">
-          {row.hosters.map((rawHoster) => {
-            const hoster = formatHosterLabel(rawHoster);
-            return <CollectorHosterLabel hoster={hoster} key={hoster.title} />;
-          })}
-        </span>
+        <CollectorPackageHosters hosters={row.hosters} />
         <span className={`collector-status-cell is-${availabilityTone(row.onlineCount, row.offlineCount, row.totalCount)}`} role="cell">{packageStatus(row)}</span>
         <span className={`collector-availability-cell is-${availabilityClass(row)}`} role="cell">{packageAvailability(row)}</span>
         <span className="collector-added-cell" role="cell">{formatDateTime(row.addedAt)}</span>

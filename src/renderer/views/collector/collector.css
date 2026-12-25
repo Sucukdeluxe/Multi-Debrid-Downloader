@@ -402,6 +402,11 @@
   gap: 5px;
 }
 
+.collector-package-row > .collector-hoster-cell,
+.collector-file-row > .collector-hoster-cell {
+  padding: 0 6px;
+}
+
 .collector-hoster-cell span {
   color: var(--ui-text);
   font-weight: 600;
@@ -410,8 +415,31 @@
 .collector-hoster-label {
   align-items: center;
   display: inline-flex;
+  flex: 0 0 auto;
   justify-content: center;
   min-width: 18px;
+}
+
+.collector-hoster-label.is-text {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.collector-hoster-name,
+.collector-hoster-more {
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.collector-hoster-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.collector-hoster-more {
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
 }
 
 .collector-hoster-icon {

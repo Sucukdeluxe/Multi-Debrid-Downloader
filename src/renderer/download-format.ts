@@ -66,7 +66,27 @@ export function extractHoster(url: string): string {
   return hoster;
 }
 
-export function formatHosterLabel(hoster: string): { compact: string; title: string; iconSrc?: string } {
+export interface HosterLabel {
+  compact: string;
+  title: string;
+  iconSrc?: string;
+}
+
+const MAX_COMPLETE_HOSTER_ICONS = 3;
+const MAX_ICONS_BESIDE_COUNT = 2;
+
+export function summarizeHosterLabels(labels: readonly HosterLabel[]): { shown: HosterLabel[]; hiddenCount: number; title: string } {
+  const icons = labels.filter((label) => label.iconSrc);
+  const complete = labels.length <= 1 || (labels.length <= MAX_COMPLETE_HOSTER_ICONS && icons.length === labels.length);
+  const shown = complete ? [...labels] : icons.length > 0 ? icons.slice(0, MAX_ICONS_BESIDE_COUNT) : labels.slice(0, 1);
+  return { shown, hiddenCount: labels.length - shown.length, title: labels.map((label) => label.title).join(", ") };
+}
+
+export function sortHostersByCount(counts: ReadonlyMap<string, number>): string[] {
+  return [...counts].sort((left, right) => right[1] - left[1]).map(([hoster]) => hoster);
+}
+
+export function formatHosterLabel(hoster: string): HosterLabel {
   const normalized = hoster.trim().toLowerCase();
   if (normalized === "rapidgator") return { compact: "RG", title: "RapidGator", iconSrc: hosterIconSources.rapidgator };
   if (normalized === "ddownload") return { compact: "DD", title: "DDownload", iconSrc: hosterIconSources.ddownload };
