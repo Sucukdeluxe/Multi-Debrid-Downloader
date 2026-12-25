@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { HttpsProxyAgent } from "https-proxy-agent";
 import { diskWriteBudget, type DiskWriterStats } from "./disk-write-budget";
 import { resolveExtractWriteCapOverrideBps, sharedDiskLatencyMeter, sharedDiskWritePacer } from "./disk-write-pacer";
+import { noteHeldFileWrite, shouldWriteThrough } from "./held-file-writes";
 import { type WorkerDownloadHandle, type WorkerDownloadHeaders, type WorkerStreamOptions, type WorkerStreamProgress } from "./download-worker-host";
 import {
   getActiveDiskExtractionCount,
@@ -168,6 +169,7 @@ interface WorkerOutboundMessage {
   finalDeltaBytes?: number;
   speedBps?: number;
   diskBusy?: boolean;
+  writesHeld?: boolean;
   diskPaced?: boolean;
   waitingForData?: boolean;
   idleForMs?: number;
@@ -738,6 +740,7 @@ function handleWorkerMessage(instance: WorkerProcessInstance, raw: unknown): voi
   }
 
   if (msg.type === "single-progress") {
+    if (msg.writesHeld || msg.diskBusy) noteHeldFileWrite();
     single.onProgress?.({
       written: Number(msg.written || 0),
       diskWritten: Number(msg.diskWritten ?? msg.written ?? 0),
@@ -1670,6 +1673,7 @@ export async function openSingleProxyWorkerDownload(
           id,
           targetPath: streamOpts.targetPath,
           writeMode: streamOpts.writeMode,
+          writeThrough: shouldWriteThrough(),
           preAllocateBytes: streamOpts.preAllocateBytes,
           existingBytes: streamOpts.existingBytes,
           expectedTotal: streamOpts.expectedTotal,

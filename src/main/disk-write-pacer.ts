@@ -307,7 +307,7 @@ export class DiskLatencyProbe {
   }
 }
 
-function writeThroughFlag(): number {
+export function writeThroughFlag(): number {
   if (process.platform === "win32") return WINDOWS_WRITE_THROUGH_FLAG;
   return fs.constants.O_DSYNC ?? 0;
 }
