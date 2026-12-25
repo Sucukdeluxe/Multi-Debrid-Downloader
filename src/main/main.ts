@@ -40,6 +40,8 @@ import {
   validateCollectorTextPreparationRequest
 } from "../shared/collector";
 import { getProxyAuthentication } from "./network-proxy";
+import { setRapidgatorCheckPacer } from "./debrid";
+import { RapidgatorCheckPacer } from "./rapidgator-check-pacer";
 import { McpService } from "./mcp/service";
 import { runtimePerformance } from "./runtime-performance";
 import { installBlockingIoMonitor } from "./blocking-io-monitor";
@@ -1384,6 +1386,7 @@ app.on("second-instance", () => {
 app.whenReady().then(async () => {
   configureCredentialProtector(safeStorage);
   configureArchivePasswordDiagnostics(path.join(app.getPath("userData"), "runtime"), safeStorage);
+  setRapidgatorCheckPacer(new RapidgatorCheckPacer());
   controller = new AppController();
   runtimePerformance.start((sample, short) => logger.warn(formatMainThreadStall(sample, runtimePerformance.snapshot().blockingOperations, short)));
   installBlockingIoMonitor(runtimePerformance);

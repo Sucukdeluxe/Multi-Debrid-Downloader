@@ -1,7 +1,7 @@
 import http from "node:http";
 import https from "node:https";
 import type { Session } from "electron";
-import { getGlobalDispatcher, ProxyAgent, setGlobalDispatcher, type Dispatcher } from "undici";
+import { Agent, buildConnector, getGlobalDispatcher, Pool, ProxyAgent, setGlobalDispatcher, type Dispatcher } from "undici";
 import type { AppSettings, NetworkProxyProbe } from "../shared/types";
 import { selectFixedProxy, type ProxyEndpoint } from "./proxy-segmented-download";
 import { setNetworkErrorContext } from "./utils";
@@ -37,6 +37,8 @@ let currentProbe: NetworkProxyProbe | null = null;
 let probeGeneration = 0;
 const probeListeners = new Set<(probe: NetworkProxyProbe | null) => void>();
 const PROBE_TARGET = "api.real-debrid.com:443";
+const ADDRESS_CONNECT_TIMEOUT_MS = 8000;
+const ADDRESS_MAX_CONNECTIONS = 16;
 
 export function proxyEndpointLabel(proxy: Pick<ProxyEndpoint, "hostname" | "port">): string {
   return `${proxy.hostname}:${proxy.port}`;
@@ -139,6 +141,40 @@ function refreshKnownElectronSessions(): void {
   }
 }
 
+function proxyAgentOptions(proxy: ProxyEndpoint): ProxyAgent.Options {
+  return {
+    uri: proxy.url,
+    ...(proxy.authorization ? { token: proxy.authorization } : {})
+  };
+}
+
+export function getNetworkRouteKey(): string {
+  return currentConfiguration.fingerprint;
+}
+
+export function createAddressDispatcher(address: string, matchesHost: (hostname: string) => boolean): Dispatcher | null {
+  if (currentConfiguration.status === "blocked") return null;
+  const factory = (origin: string | URL, options: object): Dispatcher => {
+    const routeConnect = (options as Pool.Options).connect;
+    const connect = typeof routeConnect === "function" ? routeConnect : buildConnector({ timeout: ADDRESS_CONNECT_TIMEOUT_MS });
+    return new Pool(origin, {
+      ...options,
+      connections: ADDRESS_MAX_CONNECTIONS,
+      connect: (target, callback) => connect(matchesHost(target.hostname)
+        ? {
+          ...target,
+          hostname: address,
+          host: target.port ? `${address}:${target.port}` : address,
+          servername: target.servername || target.hostname
+        }
+        : target, callback)
+    });
+  };
+  return currentConfiguration.status === "active"
+    ? new ProxyAgent({ ...proxyAgentOptions(currentConfiguration.proxy), factory })
+    : new Agent({ factory });
+}
+
 export function configureNetworkProxy(settings: Pick<AppSettings, "proxyDownloadEnabled" | "proxyListPath" | "proxyApiProxyIndex">): NetworkProxyState {
   if (!settings.proxyDownloadEnabled) {
     if (currentConfiguration.status !== "disabled") {
@@ -166,10 +202,7 @@ export function configureNetworkProxy(settings: Pick<AppSettings, "proxyDownload
 
   const fingerprint = `${selected.proxy.url}\0${selected.proxy.authorization}\0${selected.selectedIndex}`;
   if (currentConfiguration.fingerprint !== fingerprint) {
-    const dispatcher = new ProxyAgent({
-      uri: selected.proxy.url,
-      ...(selected.proxy.authorization ? { token: selected.proxy.authorization } : {})
-    });
+    const dispatcher = new ProxyAgent(proxyAgentOptions(selected.proxy));
     currentConfiguration = {
       status: "active",
       proxy: selected.proxy,

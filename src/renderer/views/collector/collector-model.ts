@@ -1,4 +1,5 @@
 import { inspectCollectorCapacity, type CollectorAvailability, type CollectorLink, type CollectorPackage } from "../../../shared/collector";
+import { sortHostersByCount } from "../../download-format";
 
 export type { CollectorAvailability, CollectorLink, CollectorPackage } from "../../../shared/collector";
 export type CollectorWorkspaceFilter = "all" | CollectorAvailability;
@@ -143,7 +144,7 @@ function getCollectorPackageSummary(pkg: CollectorPackage): CollectorPackageSumm
   let onlineCount = 0;
   let offlineCount = 0;
   let unknownCount = 0;
-  const hostersSet = new Set<string>();
+  const hosterCounts = new Map<string, number>();
   const linkIds: string[] = [];
   const transferableLinkIds: string[] = [];
   for (let i = 0; i < pkg.links.length; i += 1) {
@@ -153,7 +154,7 @@ function getCollectorPackageSummary(pkg: CollectorPackage): CollectorPackageSumm
     if (link.availability === "online") onlineCount += 1;
     else if (link.availability === "offline") offlineCount += 1;
     else unknownCount += 1;
-    if (link.hoster) hostersSet.add(link.hoster);
+    if (link.hoster) hosterCounts.set(link.hoster, (hosterCounts.get(link.hoster) ?? 0) + 1);
     linkIds.push(link.id);
     if (link.availability !== "offline") transferableLinkIds.push(link.id);
   }
@@ -164,7 +165,7 @@ function getCollectorPackageSummary(pkg: CollectorPackage): CollectorPackageSumm
     onlineCount,
     offlineCount,
     unknownCount,
-    hosters: [...hostersSet],
+    hosters: sortHostersByCount(hosterCounts),
     linkIds,
     transferableLinkIds
   };

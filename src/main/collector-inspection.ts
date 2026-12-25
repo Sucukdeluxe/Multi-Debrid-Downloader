@@ -14,14 +14,17 @@ import {
   checkDdownloadOnline,
   checkOneFichierLinks,
   checkRapidgatorOnline,
+  DDOWNLOAD_CHECK_CONCURRENCY,
   DebridService,
   isDdownloadLink,
   isOneFichierLink,
+  RAPIDGATOR_CHECK_CONCURRENCY,
   type OneFichierCheckResult
 } from "./debrid";
 import { importDlcContainers } from "./container";
 import { parseCollectorQueueExport } from "./collector-import";
 import { parseCollectorInput } from "./link-parser";
+import { rememberOnlineLink } from "./recent-link-checks";
 import { filenameFromUrl, isHttpLink, looksLikeOpaqueFilename, sanitizeFilename } from "./utils";
 
 function normalizeCollectorName(value: string): string {
@@ -256,12 +259,13 @@ export async function enrichCollectorPackages(
         link.status = result.online ? (fileName ? "ready" : "unknown") : "offline";
         if (fileName) link.fileName = fileName;
         if (result.fileSizeBytes !== null && result.fileSizeBytes >= 0) link.fileSizeBytes = result.fileSizeBytes;
+        if (result.online && !result.accessRestricted) rememberOnlineLink(url, result.fileName, result.fileSizeBytes);
         progress.queue(url);
       }
       return results;
     }).catch(() => new Map<string, OneFichierCheckResult>())
     : Promise.resolve(new Map<string, OneFichierCheckResult>());
-  const rapidgatorPromise = runWithConcurrency(rapidgatorLinks, 8, async (url) => {
+  const rapidgatorPromise = runWithConcurrency(rapidgatorLinks, RAPIDGATOR_CHECK_CONCURRENCY, async (url) => {
     const result = await checkRapidgator(url).catch(() => null);
     const link = linksByUrl.get(url);
     if (!link || !result) return;
@@ -270,9 +274,10 @@ export async function enrichCollectorPackages(
     link.status = result.online ? (fileName ? "ready" : "unknown") : "offline";
     if (fileName) link.fileName = fileName;
     if (result.fileSizeBytes !== null && result.fileSizeBytes >= 0) link.fileSizeBytes = result.fileSizeBytes;
+    if (result.online) rememberOnlineLink(url, result.fileName, result.fileSizeBytes);
     progress.queue(url);
   });
-  const ddownloadPromise = runWithConcurrency(ddownloadLinks, 8, async (url) => {
+  const ddownloadPromise = runWithConcurrency(ddownloadLinks, DDOWNLOAD_CHECK_CONCURRENCY, async (url) => {
     const result = await checkDdownload(url).catch(() => null);
     const link = linksByUrl.get(url);
     if (!link || !result) return;
@@ -281,6 +286,7 @@ export async function enrichCollectorPackages(
     link.status = result.online ? (fileName ? "ready" : "unknown") : "offline";
     if (fileName) link.fileName = fileName;
     if (result.fileSizeBytes !== null && result.fileSizeBytes >= 0) link.fileSizeBytes = result.fileSizeBytes;
+    if (result.online) rememberOnlineLink(url, result.fileName, result.fileSizeBytes);
     progress.queue(url);
   });
   const genericPromise = genericLinks.length > 0
