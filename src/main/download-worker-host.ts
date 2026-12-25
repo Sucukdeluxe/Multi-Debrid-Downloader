@@ -2,6 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
 import { diskWriteBudget, type DiskWriterStats } from "./disk-write-budget";
+import { noteHeldFileWrite, shouldWriteThrough } from "./held-file-writes";
 
 export interface WorkerDownloadHeaders {
   get(name: string): string | null;
@@ -71,6 +72,7 @@ interface WorkerMessage {
   finalDeltaBytes?: number;
   speedBps?: number;
   diskBusy?: boolean;
+  writesHeld?: boolean;
   diskPaced?: boolean;
   waitingForData?: boolean;
   idleForMs?: number;
@@ -151,6 +153,7 @@ function handleWorkerMessage(slot: WorkerSlot, msg: WorkerMessage): void {
   }
 
   if (msg.type === "progress") {
+    if (msg.writesHeld || msg.diskBusy) noteHeldFileWrite();
     session.onProgress?.({
       written: Number(msg.written || 0),
       diskWritten: Number(msg.diskWritten ?? msg.written ?? 0),
@@ -410,6 +413,7 @@ export async function openWorkerDownload(options: {
           id,
           targetPath: streamOpts.targetPath,
           writeMode: streamOpts.writeMode,
+          writeThrough: shouldWriteThrough(),
           preAllocateBytes: streamOpts.preAllocateBytes,
           existingBytes: streamOpts.existingBytes,
           expectedTotal: streamOpts.expectedTotal,

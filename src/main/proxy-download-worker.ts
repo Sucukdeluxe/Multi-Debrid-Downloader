@@ -4,7 +4,8 @@ import https from "node:https";
 import path from "node:path";
 import type { IncomingMessage } from "node:http";
 import { HttpsProxyAgent } from "https-proxy-agent";
-import { DiskLatencyProbe, PacedShareWindow, sharedDiskLatencyMeter, sharedDiskWritePacer } from "./disk-write-pacer";
+import { DiskLatencyProbe, PacedShareWindow, sharedDiskLatencyMeter, sharedDiskWritePacer, writeThroughFlag } from "./disk-write-pacer";
+import { HELD_WRITE_THRESHOLD_MS } from "./held-file-writes";
 import {
   getProcessingBudget,
   setProcessingBudget,
@@ -111,6 +112,7 @@ interface SingleStreamMessage {
   id: number;
   targetPath: string;
   writeMode: "w" | "a";
+  writeThrough?: boolean;
   preAllocateBytes: number;
   existingBytes: number;
   expectedTotal: number;
@@ -938,6 +940,10 @@ async function startSingleStream(msg: SingleStreamMessage): Promise<void> {
   const preAllocateBytes = Math.max(0, Number(msg.preAllocateBytes || 0));
   let preAllocated = false;
   let fileHandle: fs.promises.FileHandle | null = null;
+  const { O_CREAT, O_RDWR, O_TRUNC } = fs.constants;
+  const extraFlags = msg.writeThrough ? writeThroughFlag() : 0;
+  const existingFileFlags = O_RDWR | extraFlags;
+  const newFileFlags = O_RDWR | O_CREAT | O_TRUNC | extraFlags;
   const writeAbortController = new AbortController();
   const latencyProbe = new DiskLatencyProbe(msg.targetPath, sharedDiskLatencyMeter, () => sharedDiskWritePacer.getLimitBps() > 0);
 
@@ -945,16 +951,16 @@ async function startSingleStream(msg: SingleStreamMessage): Promise<void> {
     await fs.promises.mkdir(path.dirname(msg.targetPath), { recursive: true });
     if (msg.writeMode === "a" && existingBytes > 0) {
       try {
-        fileHandle = await fs.promises.open(msg.targetPath, "r+");
+        fileHandle = await fs.promises.open(msg.targetPath, existingFileFlags);
       } catch (openErr) {
         if ((openErr as NodeJS.ErrnoException)?.code === "ENOENT") {
-          fileHandle = await fs.promises.open(msg.targetPath, "w+");
+          fileHandle = await fs.promises.open(msg.targetPath, newFileFlags);
         } else {
           throw openErr;
         }
       }
     } else {
-      fileHandle = await fs.promises.open(msg.targetPath, "w+");
+      fileHandle = await fs.promises.open(msg.targetPath, newFileFlags);
       if (preAllocateBytes > 0 && process.platform === "win32") {
         try {
           if (preAllocateBytes >= SPARSE_PREALLOC_THRESHOLD_BYTES) {
@@ -1040,6 +1046,7 @@ async function startSingleStream(msg: SingleStreamMessage): Promise<void> {
   let limitGrant: Promise<void> | null = null;
   let lastLimitReserveAt = Date.now();
   let diskWriteSince = 0;
+  let writesHeld = false;
   const pacedShare = new PacedShareWindow();
   let inFlightWrites = 0;
   let received = false;
@@ -1240,7 +1247,9 @@ async function startSingleStream(msg: SingleStreamMessage): Promise<void> {
           if (!fileHandle || session.closed || session.failing || session.cancelling) {
             throw new Error("aborted:proxy_download");
           }
+          const writeStartedAt = Date.now();
           await writeBufferExact(fileHandle, slice, position, writeAbortController.signal);
+          if (Date.now() - writeStartedAt >= HELD_WRITE_THRESHOLD_MS) writesHeld = true;
         });
         latencyProbe.afterWrite(slice, position);
         flushedWritten += toWrite;
@@ -1473,6 +1482,7 @@ async function startSingleStream(msg: SingleStreamMessage): Promise<void> {
       deltaBytes: delta,
       speedBps: diskBusy || waitingForData || paused ? 0 : currentSpeedBps,
       diskBusy,
+      writesHeld,
       diskPaced,
       waitingForData,
       idleForMs: waitingForData ? now - lastDataAt : 0

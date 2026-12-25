@@ -15,6 +15,7 @@ const HTML_DOWNLOAD_PREFIX_RE = /^\s*(?:<script\b[\s\S]{0,256}<\/script>\s*)*(?:
 const MAX_REDIRECTS = 10;
 const MAX_ERROR_BODY_BYTES = 8192;
 const MAX_IN_FLIGHT_WRITES = 2;
+const HELD_WRITE_THRESHOLD_MS = 500;
 const MIN_PACED_CHUNK_BYTES = 32 * 1024;
 const MAX_PACED_CHUNK_BYTES = 4 * 1024 * 1024;
 const CHUNK_WINDOW_SECONDS = 0.125;
@@ -506,6 +507,7 @@ async function startStream(msg) {
     id,
     targetPath,
     writeMode = "w",
+    writeThrough = false,
     preAllocateBytes = 0,
     existingBytes = 0,
     expectedTotal = 0,
@@ -632,8 +634,10 @@ async function startStream(msg) {
     return;
   }
 
+  const { O_APPEND, O_CREAT, O_RDWR, O_TRUNC, O_WRONLY } = fs.constants;
+  const openFlags = preAllocated ? O_RDWR : O_CREAT | O_WRONLY | (writeMode === "a" ? O_APPEND : O_TRUNC);
   const stream = fs.createWriteStream(targetPath, {
-    flags: preAllocated ? "r+" : writeMode,
+    flags: writeThrough ? openFlags | WRITE_THROUGH_FLAG : openFlags,
     start: preAllocated ? 0 : undefined,
     highWaterMark: streamHighWaterMark
   });
@@ -656,6 +660,7 @@ async function startStream(msg) {
   let limitPaidUntilMs = 0;
   let diskBusySince = 0;
   let activeDiskWrites = 0;
+  let writesHeld = false;
   const pacedShare = createPacedShareWindow();
   let inFlightWrites = 0;
   let streamNeedsDrain = false;
@@ -855,9 +860,11 @@ async function startStream(msg) {
   function beginDiskWrite() {
     activeDiskWrites += 1;
     syncDiskBusy();
+    return Date.now();
   }
 
-  function endDiskWrite() {
+  function endDiskWrite(startedAt) {
+    if (Date.now() - startedAt >= HELD_WRITE_THRESHOLD_MS) writesHeld = true;
     activeDiskWrites = Math.max(0, activeDiskWrites - 1);
     syncDiskBusy();
   }
@@ -896,9 +903,9 @@ async function startStream(msg) {
     const slice = flushBuf.subarray(0, toWrite);
     inFlightWrites += 1;
     if (workerDiskWritePacer.getLimitBps() <= 0 && pendingPacedWrites === 0) {
-      beginDiskWrite();
+      const writeStartedAt = beginDiskWrite();
       const ok = stream.write(slice, (err) => {
-        endDiskWrite();
+        endDiskWrite(writeStartedAt);
         inFlightWrites = Math.max(0, inFlightWrites - 1);
         if (freeBufs.length < 4) {
           freeBufs.push(flushBuf);
@@ -939,9 +946,9 @@ async function startStream(msg) {
         }
         if (session.closed || session.failing || session.cancelling) return;
         await new Promise((resolveWrite) => {
-          beginDiskWrite();
+          const writeStartedAt = beginDiskWrite();
           const ok = stream.write(slice, (err) => {
-            endDiskWrite();
+            endDiskWrite(writeStartedAt);
             if (err && !session.closed) {
               failStream(err.message || String(err), err.code, false);
             } else if (!err) {
@@ -1154,6 +1161,7 @@ async function startStream(msg) {
       deltaBytes: delta,
       speedBps: diskBusy || waitingForData || session.pausedByMain ? 0 : currentSpeedBps,
       diskBusy,
+      writesHeld,
       diskPaced,
       waitingForData,
       idleForMs: waitingForData ? now - lastDataAt : 0
