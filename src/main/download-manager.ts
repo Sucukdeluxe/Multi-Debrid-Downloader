@@ -58,6 +58,7 @@ import {
 } from "../shared/provider-daily-limits";
 import { REQUEST_RETRIES, SAMPLE_TOKEN_RE, SAMPLE_VIDEO_EXTENSIONS, SPEED_WINDOW_SECONDS, WRITE_BUFFER_SIZE, WRITE_FLUSH_TIMEOUT_MS, ALLOCATION_UNIT_SIZE, STREAM_HIGH_WATER_MARK, DISK_BUSY_THRESHOLD_MS, DISK_BUSY_STATUS_THRESHOLD_MS } from "./constants";
 import { parseCollectorInput } from "./link-parser";
+import { recallOnlineLink } from "./recent-link-checks";
 import { chooseFocusedPackageCandidate, choosePackageCandidate, type PackageFocusCandidate } from "./package-spread";
 import { noteRealDebridDownloadRejection, noteRealDebridDownloadSuccess, noteRealDebridDownloadWithoutData, noteRealDebridLinkError, refusesRealDebridDownload } from "./realdebrid-download-rejections";
 import { RealDebridDownloadBackoffError, RealDebridRepresentationChangedError, concernsOnlyTheLink, getRealDebridDownloadRetryDelay, readLinkError, shouldRelinkAfterRepresentationChange } from "./download-server-backoff";
@@ -113,7 +114,7 @@ import {
   type PackageActivity,
   type PackageExtractProgress
 } from "../shared/status-model";
-import { AllDebridWebUnrestrictor, BestDebridWebUnrestrictor, DebridService, MegaWebUnrestrictor, RealDebridWebUnrestrictor, checkDdownloadOnline, checkOneFichierLinks, checkRapidgatorOnline, fetchAllDebridHostInfo, filenameFromDdownloadUrlPath, getAvailableDebridLinkApiKeys, getAvailableMegaDebridAccounts, getAvailableRealDebridAccounts, getMegaDebridAccountCooldownState, getMegaDebridInFlightCountForMode, getRealDebridAccountAttemptTimeoutMs, getRealDebridParisDayKey, getRealDebridPoolLimitStatus, isDdownloadLink, isOneFichierLink, isRealDebridAccountBlockedForStart, isRealDebridFairUseProbing, isRealDebridSustainedFairUse, msUntilNextRealDebridDailyReset, pruneExpiredDebridLinkRuntimeState, pruneExpiredMegaDebridRuntimeState, pruneExpiredRealDebridRuntimeState, releaseRealDebridAccountCooldown, resetRealDebridFairUseRuntimeState, REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS, REAL_DEBRID_FAIR_USAGE_PACING_MAX_WAIT_MS, REAL_DEBRID_FAIR_USAGE_RETRY_MS, type DdownloadCheckResult, type OneFichierCheckResult } from "./debrid";
+import { AllDebridWebUnrestrictor, BestDebridWebUnrestrictor, DebridService, MegaWebUnrestrictor, RealDebridWebUnrestrictor, DDOWNLOAD_CHECK_CONCURRENCY, RAPIDGATOR_CHECK_CONCURRENCY, checkDdownloadOnline, checkOneFichierLinks, checkRapidgatorOnline, fetchAllDebridHostInfo, filenameFromDdownloadUrlPath, getAvailableDebridLinkApiKeys, getAvailableMegaDebridAccounts, getAvailableRealDebridAccounts, getMegaDebridAccountCooldownState, getMegaDebridInFlightCountForMode, getRealDebridAccountAttemptTimeoutMs, getRealDebridParisDayKey, getRealDebridPoolLimitStatus, isDdownloadLink, isOneFichierLink, isRealDebridAccountBlockedForStart, isRealDebridFairUseProbing, isRealDebridSustainedFairUse, msUntilNextRealDebridDailyReset, pruneExpiredDebridLinkRuntimeState, pruneExpiredMegaDebridRuntimeState, pruneExpiredRealDebridRuntimeState, releaseRealDebridAccountCooldown, resetRealDebridFairUseRuntimeState, REAL_DEBRID_FAIR_USAGE_MAX_ATTEMPTS, REAL_DEBRID_FAIR_USAGE_PACING_MAX_WAIT_MS, REAL_DEBRID_FAIR_USAGE_RETRY_MS, type DdownloadCheckResult, type OneFichierCheckResult } from "./debrid";
 import { cleanupArchives, clearExtractResumeState, collectArchiveCleanupTargets, detectArchiveSignature, extractPackageArchives, findArchiveCandidates, findNestedArchiveCandidates, hasAnyFilesRecursive, isAuxiliaryArchivePath, removeEmptyDirectoryTree, resetExtractorCachesForPasswordChange, type ExtractArchiveFailureInfo, type ExtractOptions, type ExtractProgressUpdate, type NestedArchivesOfOuter } from "./extractor";
 import { canDownloadArchiveAgain, PackageRepairs } from "./package-repairs";
 import type { RarRepair } from "./rar-repair";
@@ -6072,22 +6073,28 @@ export class DownloadManager extends EventEmitter {
 
   private async checkRapidgatorLinks(itemIds: string[]): Promise<void> {
     const itemsToCheck: Array<{ itemId: string; url: string }> = [];
+    let alreadyKnown = 0;
 
     for (const itemId of itemIds) {
       const item = this.session.items[itemId];
-      if (!item || item.status !== "queued") continue;
+      if (!item || item.status !== "queued" || !isRapidgatorSourceLink(item.url)) continue;
+      const known = recallOnlineLink(item.url);
+      if (known) {
+        this.applyRapidgatorCheckResult(item, known);
+        alreadyKnown += 1;
+        continue;
+      }
       item.onlineStatus = "checking";
       this.markItemDirty(item.id, item.packageId);
       itemsToCheck.push({ itemId, url: item.url });
     }
-    if (itemsToCheck.length > 0) {
-      this.emitState();
-    }
+    if (itemsToCheck.length === 0 && alreadyKnown === 0) return;
+    this.emitState();
 
     const checkedUrls = new Map<string, ReturnType<typeof checkRapidgatorOnline>>();
     let lastEmitAt = 0;
 
-    await runWithLimitedConcurrency(itemsToCheck, 8, async ({ itemId, url }) => {
+    await runWithLimitedConcurrency(itemsToCheck, RAPIDGATOR_CHECK_CONCURRENCY, async ({ itemId, url }) => {
       const item = this.session.items[itemId];
       if (!item) return;
 
@@ -6524,19 +6531,26 @@ export class DownloadManager extends EventEmitter {
 
   private async checkDdownloadItems(itemIds: string[]): Promise<void> {
     const itemsToCheck: Array<{ itemId: string; url: string }> = [];
+    let alreadyKnown = 0;
     for (const itemId of itemIds) {
       const item = this.session.items[itemId];
       if (!item || !isDdownloadLink(item.url)) continue;
       if (item.status !== "queued" && item.status !== "reconnect_wait" && item.status !== "completed" && item.status !== "failed") continue;
+      const known = item.status === "queued" ? recallOnlineLink(item.url) : null;
+      if (known) {
+        this.applyDdownloadCheckResult(item, known);
+        alreadyKnown += 1;
+        continue;
+      }
       item.onlineStatus = "checking";
       this.markItemDirty(item.id, item.packageId);
       itemsToCheck.push({ itemId, url: item.url });
     }
-    if (itemsToCheck.length === 0) return;
+    if (itemsToCheck.length === 0 && alreadyKnown === 0) return;
     this.emitState();
     const checkedUrls = new Map<string, Promise<DdownloadCheckResult | null>>();
     let lastEmitAt = 0;
-    await runWithLimitedConcurrency(itemsToCheck, 8, async ({ itemId, url }) => {
+    await runWithLimitedConcurrency(itemsToCheck, DDOWNLOAD_CHECK_CONCURRENCY, async ({ itemId, url }) => {
       let pending = checkedUrls.get(url);
       if (!pending) {
         pending = checkDdownloadOnline(url);
@@ -6606,19 +6620,30 @@ export class DownloadManager extends EventEmitter {
 
   private async checkOneFichierItems(itemIds: string[]): Promise<void> {
     const itemIdsByUrl = new Map<string, string[]>();
+    let alreadyKnown = 0;
     for (const itemId of itemIds) {
       const item = this.session.items[itemId];
       if (!item || !isOneFichierLink(item.url)) continue;
       if (item.status !== "queued" && item.status !== "reconnect_wait" && item.status !== "completed") continue;
+      const known = item.status === "queued" ? recallOnlineLink(item.url) : null;
+      if (known) {
+        this.applyOneFichierCheckResult(item, { ...known, accessRestricted: false });
+        alreadyKnown += 1;
+        continue;
+      }
       item.onlineStatus = "checking";
       this.markItemDirty(item.id, item.packageId);
       const existing = itemIdsByUrl.get(item.url) ?? [];
       existing.push(itemId);
       itemIdsByUrl.set(item.url, existing);
     }
-    if (itemIdsByUrl.size === 0) return;
+    if (itemIdsByUrl.size === 0 && alreadyKnown === 0) return;
 
     this.emitState();
+    if (itemIdsByUrl.size === 0) {
+      this.persistSoon();
+      return;
+    }
     let results: Map<string, OneFichierCheckResult>;
     try {
       results = await checkOneFichierLinks(Array.from(itemIdsByUrl.keys()));

@@ -18,11 +18,19 @@ import { RealDebridApiError, RealDebridClient, UnrestrictedLink } from "./realde
 import { resolveDirectHttpDownload, shouldTryDirectHttpFallback } from "./direct-http-fallback";
 import { MEGA_DEBRID_NO_SERVER_RE } from "./mega-web-fallback";
 import { isMegaFileUrl, resolveMegaFilename } from "./mega-public-api";
+import type { RapidgatorCheckPacer } from "./rapidgator-check-pacer";
 import { compactErrorText, filenameFromUrl, isProxyConnectionFailureText, looksLikeOpaqueFilename, sleep } from "./utils";
 
 const API_TIMEOUT_MS = 30000;
 const DEBRID_USER_AGENT = `MDD-Node-Downloader/${APP_VERSION}`;
 const RAPIDGATOR_SCAN_MAX_BYTES = 512 * 1024;
+export const RAPIDGATOR_CHECK_CONCURRENCY = 32;
+export const DDOWNLOAD_CHECK_CONCURRENCY = 24;
+let rapidgatorCheckPacer: Pick<RapidgatorCheckPacer, "acquire"> | null = null;
+
+export function setRapidgatorCheckPacer(pacer: Pick<RapidgatorCheckPacer, "acquire"> | null): void {
+  rapidgatorCheckPacer = pacer;
+}
 
 const BEST_DEBRID_API_BASE = "https://bestdebrid.com/api/v1";
 const ALL_DEBRID_API_BASE = "https://api.alldebrid.com/v4";
@@ -2437,15 +2445,19 @@ export async function checkRapidgatorOnline(
   };
 
   for (let attempt = 1; attempt <= REQUEST_RETRIES + 1; attempt += 1) {
+    let lane: Awaited<ReturnType<RapidgatorCheckPacer["acquire"]>> | undefined;
     try {
       if (signal?.aborted) throw new Error("aborted:debrid");
 
+      lane = await rapidgatorCheckPacer?.acquire(signal);
       const response = await fetch(link, {
         method: "GET",
         redirect: "follow",
         headers,
-        signal: withTimeoutSignal(signal, API_TIMEOUT_MS)
-      });
+        signal: withTimeoutSignal(signal, API_TIMEOUT_MS),
+        ...(lane?.dispatcher ? { dispatcher: lane.dispatcher } : {})
+      } as RequestInit);
+      lane?.report(response.status === 429 ? "throttled" : "ok");
 
       if (response.status === 404 || response.status === 410) {
         try { await response.body?.cancel(); } catch {  }
@@ -2465,6 +2477,7 @@ export async function checkRapidgatorOnline(
     } catch (error) {
       const errorText = compactErrorText(error);
       if (signal?.aborted || (/aborted/i.test(errorText) && !/timeout/i.test(errorText))) throw error;
+      lane?.report("failed");
       if (attempt > REQUEST_RETRIES || !isRetryableErrorText(errorText)) {
         return null;
       }
