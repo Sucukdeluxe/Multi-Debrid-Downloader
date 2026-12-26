@@ -52,6 +52,9 @@ describe("package progress", () => {
     expect(packageDownloadPercent(entry(), [item(700, null), item(0, null, "queued")])).toBe(0);
     expect(packageDownloadPercent(entry({ cleanedDownloadedBytes: 300, cleanedTotalBytes: 300, cleanedCompletedItemCount: 3 }), [item(0, null, "queued")])).toBe(75);
     expect(packageDownloadPercent(entry(), [item(1_000, 1_000, "completed"), item(0, null, "failed")])).toBe(100);
+    const stoppedUnsized = { ...item(0, null, "cancelled"), statusInfo: { phase: "stopped" as const }, fullStatus: "Gestoppt" };
+    expect(packageDownloadPercent(entry(), [stoppedUnsized, item(0, null, "queued")])).toBe(0);
+    expect(packageDownloadPercent(entry(), [item(1_000, 1_000, "completed"), stoppedUnsized])).toBe(50);
   });
 
   it("measures the sizes of the whole package together with the same share", () => {

@@ -34,6 +34,7 @@ export function buildPackageStatusSummary(
   let failed = 0;
   let offline = 0;
   let cancelled = 0;
+  let stopped = 0;
   let transferring = false;
   let receiving = false;
   let waitsForBusyDisk = false;
@@ -48,7 +49,10 @@ export function buildPackageStatusSummary(
   for (const item of items) {
     const info = resolveItemStatus(item);
     if (item.status === "completed") done += 1;
-    else if (item.status === "cancelled") cancelled += 1;
+    else if (item.status === "cancelled") {
+      if (info.phase === "stopped") stopped += 1;
+      else cancelled += 1;
+    }
     else if (item.status === "failed") {
       if (item.onlineStatus === "offline" || info.phase === "offline") offline += 1;
       else failed += 1;
@@ -78,6 +82,7 @@ export function buildPackageStatusSummary(
     total,
     failed,
     cancelled,
+    stopped,
     offline,
     downloadPercent,
     downloading: !finished && (diskBusy || transferring || pkg.status === "downloading" || pkg.status === "validating"),

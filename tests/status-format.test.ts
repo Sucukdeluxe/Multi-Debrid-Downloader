@@ -326,6 +326,16 @@ describe("package status", () => {
     expect(formatPackageStatus({ ...base, offline: 0, done: 18, finished: true }, "de").label).toBe("Fertig (18/18)");
   });
 
+  it("shows stopped downloads separately with paused tone instead of cancelled", () => {
+    expect(formatPackageStatus({ ...base, done: 2, total: 10, stopped: 3 }, "de")).toMatchObject({ label: "2/10 · 3 gestoppt", tone: "paused" });
+    expect(formatPackageStatus({ ...base, done: 2, total: 10, stopped: 3 }, "en")).toMatchObject({ label: "2/10 · 3 stopped", tone: "paused" });
+    expect(formatPackageStatus({ ...base, done: 15, total: 18, failed: 1, stopped: 2 }, "de")).toMatchObject({ label: "15/18 · 1 Fehler · 2 gestoppt", tone: "error" });
+    expect(formatPackageStatus({ ...base, done: 18, total: 18, stopped: 1, finished: true }, "de")).toMatchObject({ label: "18/18 · 1 gestoppt", tone: "paused" });
+    expect(shortPackageStatusLabel({ ...base, done: 2, total: 10, stopped: 3 }, "de")).toBe("3 gestoppt");
+    expect(shortPackageStatusLabel({ ...base, done: 2, total: 10, stopped: 3 }, "en")).toBe("3 stopped");
+    expect(shortPackageStatusLabel({ ...base, done: 15, total: 18, failed: 1, stopped: 2 }, "de")).toBe("15/18 · 1 Fehler · 2 gestoppt");
+  });
+
   it("breaks the progress down into download and extraction", () => {
     expect(formatPackageProgress({ downloadPercent: 100, extractProgress: { percent: 59, completed: 5, active: 1, total: 10 } }, "de")).toBe("Download: 100% · Entpacken: 59% (5/10 Archive)");
     expect(formatPackageProgress({ downloadPercent: 100, extractProgress: { percent: 59, completed: 0, active: 1, total: 1 } }, "de")).toBe("Download: 100% · Entpacken: 59% (0/1 Archiv)");

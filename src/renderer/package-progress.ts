@@ -1,4 +1,5 @@
 import type { PackageExtractProgress } from "../shared/status-model";
+import { resolveItemStatus } from "../shared/status-format";
 import type { DownloadItem, PackageEntry } from "../shared/types";
 
 export interface PackageDownloadProgress {
@@ -8,7 +9,8 @@ export interface PackageDownloadProgress {
 }
 
 function isSettled(item: DownloadItem): boolean {
-  return item.status === "completed" || item.status === "failed" || item.status === "cancelled";
+  if (item.status === "completed" || item.status === "failed") return true;
+  return item.status === "cancelled" && resolveItemStatus(item).phase !== "stopped";
 }
 
 export function measurePackageDownload(pkg: PackageEntry, items: readonly DownloadItem[]): PackageDownloadProgress {

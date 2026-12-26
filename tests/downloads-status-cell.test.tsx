@@ -262,6 +262,20 @@ describe("package status cell", () => {
     expect(statusCell(render(packageCard(pkg({ status: "failed" }), [error, finishedPart]), "en")).label).toBe("1/2 · 1 error");
   });
 
+  it("shows stopped downloads as gestoppt in paused tone while keeping skipped items as abgebrochen", () => {
+    const stoppedA = typed({ phase: "stopped" }, { id: "s1", status: "cancelled", downloadedBytes: 40, progressPercent: 40 });
+    const stoppedB = typed({ phase: "stopped" }, { id: "s2", status: "cancelled", downloadedBytes: 20, progressPercent: 20 });
+    const legacyStopped = item({ id: "s3", status: "cancelled", fullStatus: "Gestoppt", downloadedBytes: 10, progressPercent: 10 });
+    const queued = typed({ phase: "queued" }, { id: "q1", status: "queued", downloadedBytes: 0, progressPercent: 0 });
+    const stoppedCard = packageCard(pkg({ status: "queued" }), [stoppedA, stoppedB, legacyStopped, queued], { sessionRunning: false });
+    const de = statusCell(render(stoppedCard, "de"));
+    expect(de).toMatchObject({ label: "0/4 · 3 gestoppt", short: "3 gestoppt", tone: "paused" });
+    expect(de.title).toContain("Dateien: 0/4 · 3 gestoppt");
+    expect(statusCell(render(stoppedCard, "en"))).toMatchObject({ label: "0/4 · 3 stopped", short: "3 stopped", tone: "paused" });
+    const skipped = typed({ phase: "skipped" }, { id: "k1", status: "cancelled", downloadedBytes: 0, progressPercent: 0 });
+    expect(statusCell(render(packageCard(pkg({ status: "queued" }), [skipped, finishedPart], { sessionRunning: false })))).toMatchObject({ label: "1/2 · 1 abgebrochen", tone: "error" });
+  });
+
   it("keeps the audio summary in the title and translates it", () => {
     const summary: AudioStripSummary = {
       at: now, candidates: 2, remuxed: 1, keptSingle: 0, skippedNoGerman: 0, skippedNoTool: 0, failed: 1,
