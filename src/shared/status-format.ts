@@ -1015,6 +1015,7 @@ export interface PackageStatusSummary {
   total: number;
   failed: number;
   cancelled: number;
+  stopped?: number;
   offline?: number;
   downloadPercent: number;
   downloading: boolean;
@@ -1049,7 +1050,8 @@ function packageProblems(summary: PackageStatusSummary, language: AppLanguage): 
 }
 
 function packageCounters(summary: PackageStatusSummary, language: AppLanguage): string {
-  return [`${summary.done}/${summary.total}`, ...packageProblems(summary, language)].join(SEPARATOR);
+  const stopped = summary.stopped ? pick(language, `${summary.stopped} gestoppt`, `${summary.stopped} stopped`) : "";
+  return [`${summary.done}/${summary.total}`, ...packageProblems(summary, language), stopped].filter(Boolean).join(SEPARATOR);
 }
 
 function packageHeadline(summary: PackageStatusSummary): PackageHeadline {
@@ -1061,7 +1063,7 @@ function packageHeadline(summary: PackageStatusSummary): PackageHeadline {
   if (summary.extractQueued || activity) return { kind: "extract_queued" };
   if (summary.extractPaused) return { kind: "extract_paused" };
   if (summary.waitingParts) return { kind: "waiting_parts" };
-  const troubled = summary.failed > 0 || summary.cancelled > 0 || Boolean(summary.offline);
+  const troubled = summary.failed > 0 || summary.cancelled > 0 || Boolean(summary.offline) || Boolean(summary.stopped);
   return { kind: summary.finished && !troubled ? "finished" : "counters" };
 }
 
@@ -1090,7 +1092,9 @@ function packageHeadlineTone(headline: PackageHeadline, summary: PackageStatusSu
   if (headline.kind === "failure") return "error";
   if (headline.kind === "finished") return "success";
   const info = headlineInfo(headline.kind);
-  return info ? TONES[info.phase] : packageProblems(summary, language).length > 0 ? "error" : "neutral";
+  if (info) return TONES[info.phase];
+  if (packageProblems(summary, language).length > 0) return "error";
+  return summary.stopped ? "paused" : "neutral";
 }
 
 export function formatPackageProgress(summary: Pick<PackageStatusSummary, "downloadPercent" | "extractProgress">, language: AppLanguage): string {
@@ -1131,5 +1135,9 @@ export function shortPackageStatusLabel(summary: PackageStatusSummary, language:
   if (headline.kind === "activity") return shortPackageActivityLabel(headline.activity, language);
   if (headline.kind === "finished") return pick(language, "Fertig", "Done");
   const info = headline.kind === "failure" ? headline.failure : headlineInfo(headline.kind);
-  return info ? shortItemStatusLabel(info, language) : packageHeadlineLabel(headline, summary, language);
+  if (info) return shortItemStatusLabel(info, language);
+  if (summary.stopped && packageProblems(summary, language).length === 0) {
+    return pick(language, `${summary.stopped} gestoppt`, `${summary.stopped} stopped`);
+  }
+  return packageHeadlineLabel(headline, summary, language);
 }
