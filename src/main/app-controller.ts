@@ -567,7 +567,7 @@ export class AppController {
   }
 
   private throwProxyOnlyAccountFailure(failureText: string, checkFailure?: DebridAccountStatus["checkFailure"]): void {
-    if (checkFailure === "aborted") return;
+    if (checkFailure === "aborted" || checkFailure === "service") return;
     const code = resolveProxyOnlyAccountErrorCode(this.settings, getNetworkProxyState(), checkFailure === "transport" ? "network" : failureText);
     if (code) throw createProxyOnlyAccountError(code);
   }
@@ -1329,11 +1329,14 @@ export class AppController {
     );
     signal?.throwIfAborted();
     const statuses = retainConfiguredRealDebridStatuses(this.settings, checkedStatuses);
-    const proxyFailure = statuses.find((status) => !status.valid && resolveProxyOnlyAccountErrorCode(
-      this.settings,
-      getNetworkProxyState(),
-      status.checkFailure === "transport" ? "network" : status.checkFailure === "aborted" ? "" : status.message || ""
-    ));
+    const proxyFailure = statuses.find((status) => !status.valid
+      && status.checkFailure !== "aborted"
+      && status.checkFailure !== "service"
+      && resolveProxyOnlyAccountErrorCode(
+        this.settings,
+        getNetworkProxyState(),
+        status.checkFailure === "transport" ? "network" : status.message || ""
+      ));
     this.manager.applyDebridAccountStatuses(statuses);
     if (proxyFailure) this.throwProxyOnlyAccountFailure(proxyFailure.message || "", proxyFailure.checkFailure);
     this.audit("INFO", "Debrid-Accounts geprüft", {

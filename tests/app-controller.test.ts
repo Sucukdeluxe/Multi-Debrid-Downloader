@@ -469,6 +469,38 @@ describe("AppController Proxy-only account validation", () => {
       secret: "test-token"
     })).rejects.toThrow("proxy_only_account:proxy_list_missing");
   });
+
+  it("does not misclassify a service HTTP 403 mentioning Proxy as proxy_unreachable", async () => {
+    const controller = createController({
+      ...defaultSettings(),
+      realDebridApiTokens: serializeRealDebridApiAccounts([{ id: "rda_ok", token: "fixture-token" }]),
+      ddownloadLogin: "demo-user",
+      ddownloadPassword: "xfss=fixture-cookie",
+      proxyDownloadEnabled: true
+    }) as any;
+    const proxyPath = path.join(controller.storagePaths.baseDir, "proxies.txt");
+    fs.writeFileSync(proxyPath, "192.0.2.1:8080\n");
+    controller.settings.proxyListPath = proxyPath;
+    controller.applyNetworkProxyConfiguration();
+    controller.manager.applyDebridAccountStatuses = vi.fn();
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL) => {
+      if (String(input).includes("api.real-debrid.com")) {
+        return new Response(JSON.stringify({ username: "tester", type: "premium", premium: 864000, expiration: "2027-01-10T00:00:00Z" }), { status: 200 });
+      }
+      return new Response("Forbidden", { status: 403 });
+    }));
+
+    const single = await controller.checkAccountCredentials({ kind: "ddownload-login" });
+    expect(single.valid).toBe(false);
+    expect(single.checkFailure).toBe("service");
+    expect(single.message).toContain("HTTP 403");
+
+    const all = await controller.checkDebridAccounts("all");
+    expect(all.find((status: { accountId: string }) => status.accountId === "rda_ok")?.valid).toBe(true);
+    const ddownload = all.find((status: { accountId: string }) => status.accountId === "svc-ddownload");
+    expect(ddownload?.checkFailure).toBe("service");
+    expect(ddownload?.message).toContain("HTTP 403");
+  });
 });
 
 describe("AppController settings-only backup transactions", () => {
