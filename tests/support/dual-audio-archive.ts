@@ -7,17 +7,37 @@ export const mediaToolsAvailable = Boolean(rarCommand)
   && spawnSync("ffmpeg", ["-version"], { windowsHide: true }).status === 0
   && spawnSync("ffprobe", ["-version"], { windowsHide: true }).status === 0;
 
-export type MovieOptions = { seconds?: number; audioLanguages?: string[]; layout?: "ffmpeg" | "tags-at-end" | "chapters-at-end"; bitrate?: string; foreignSeconds?: number; taggedDuration?: string };
+export type MovieOptions = {
+  seconds?: number;
+  audioLanguages?: string[];
+  layout?:
+    | "ffmpeg"
+    | "tags-at-end"
+    | "chapters-at-end"
+    | "tags-before-chapters-at-end"
+    | "secondary-seekhead-front-chapters"
+    | "secondary-seekhead-no-chapters"
+    | "secondary-seekhead-chapters-before-tail"
+    | "info-at-end";
+  bitrate?: string;
+  foreignSeconds?: number;
+  taggedDuration?: string;
+};
 
 export function createMovie(filePath: string, options: MovieOptions = {}): void {
   const { seconds = 6, audioLanguages = ["eng", "ger"], layout = "ffmpeg", bitrate = "2M", foreignSeconds = seconds, taggedDuration = "" } = options;
   const directory = path.dirname(filePath);
   const chapters = path.join(directory, "chapters.txt");
   const subtitles = path.join(directory, "subtitles.srt");
+  const includeChapters = layout !== "secondary-seekhead-no-chapters";
   fs.writeFileSync(chapters, [
     ";FFMETADATA1", "title=Testfilm",
-    "[CHAPTER]", "TIMEBASE=1/1000", "START=0", `END=${seconds * 500}`, "title=Kapitel 1",
-    "[CHAPTER]", "TIMEBASE=1/1000", `START=${seconds * 500}`, `END=${seconds * 1000}`, "title=Kapitel 2", ""
+    ...(includeChapters
+      ? [
+        "[CHAPTER]", "TIMEBASE=1/1000", "START=0", `END=${seconds * 500}`, "title=Kapitel 1",
+        "[CHAPTER]", "TIMEBASE=1/1000", `START=${seconds * 500}`, `END=${seconds * 1000}`, "title=Kapitel 2", ""
+      ]
+      : [""])
   ].join("\n"));
   fs.writeFileSync(subtitles, "1\n00:00:01,000 --> 00:00:02,000\nText\n");
   const inputs = audioLanguages.flatMap((_, index) => ["-f", "lavfi", "-i", `sine=f=${440 * (index + 1)}:d=${index === 0 ? foreignSeconds : seconds}`]);
@@ -33,7 +53,7 @@ export function createMovie(filePath: string, options: MovieOptions = {}): void 
   ], { windowsHide: true });
   fs.rmSync(chapters);
   fs.rmSync(subtitles);
-  if (layout !== "ffmpeg") moveMetadataToEnd(filePath, layout === "chapters-at-end", taggedDuration);
+  if (layout !== "ffmpeg") moveMetadataToEnd(filePath, layout, taggedDuration);
 }
 
 type Element = { id: number; start: number; payload: number; end: number };
@@ -70,7 +90,7 @@ function unsigned(id: string, value: number): Buffer {
   return element(id, payload);
 }
 
-function moveMetadataToEnd(filePath: string, chaptersAtEnd: boolean, taggedDuration: string): void {
+function moveMetadataToEnd(filePath: string, layout: NonNullable<MovieOptions["layout"]>, taggedDuration: string): void {
   const buffer = fs.readFileSync(filePath);
   const [header, segment] = elements(buffer, 0, buffer.length);
   const parts = elements(buffer, segment.payload, segment.end);
@@ -87,24 +107,70 @@ function moveMetadataToEnd(filePath: string, chaptersAtEnd: boolean, taggedDurat
     statistic("NUMBER_OF_FRAMES", String(2000 + index)),
     statistic("_STATISTICS_WRITING_APP", "mkvmerge v90.0")
   ])))));
+  const info = raw(0x1549a966)[0];
+  const tracksRaw = raw(0x1654ae6b)[0];
   const chapters = raw(0x1043a770);
-  const front = [["1549a966", raw(0x1549a966)[0]], ["1654ae6b", raw(0x1654ae6b)[0]], ...(chaptersAtEnd ? [] : chapters.map(value => ["1043a770", value]))] as Array<[string, Buffer]>;
-  const back = [...(chaptersAtEnd ? chapters.map(value => ["1043a770", value]) : []), ["1254c367", tags]] as Array<[string, Buffer]>;
   const clusters = raw(0x1f43b675);
   const reserved = 1024;
   let position = reserved;
   const seeks: Buffer[] = [];
-  const place = ([id, value]: [string, Buffer]): Buffer => {
-    seeks.push(element("4dbb", Buffer.concat([element("53ab", Buffer.from(id, "hex")), unsigned("53ac", position)])));
+  const place = ([id, value]: [string, Buffer], recordSeek = true): Buffer => {
+    if (recordSeek) {
+      seeks.push(element("4dbb", Buffer.concat([element("53ab", Buffer.from(id, "hex")), unsigned("53ac", position)])));
+    }
     position += value.length;
     return value;
   };
-  const body = [...front.map(place)];
+  const infoAtEnd = layout === "info-at-end";
+  const chaptersAtEnd = layout === "chapters-at-end" || layout === "tags-before-chapters-at-end" || layout === "secondary-seekhead-chapters-before-tail";
+  const front: Array<[string, Buffer]> = [
+    ...(infoAtEnd ? [] : [["1549a966", info] as [string, Buffer]]),
+    ["1654ae6b", tracksRaw],
+    ...(chaptersAtEnd ? [] : chapters.map(value => ["1043a770", value] as [string, Buffer]))
+  ];
+  const body = [...front.map(entry => place(entry))];
   for (const cluster of clusters) {
     body.push(cluster);
     position += cluster.length;
   }
-  body.push(...back.map(place));
+  if (layout === "secondary-seekhead-front-chapters" || layout === "secondary-seekhead-no-chapters") {
+    const secondaryEntries = [element("4dbb", Buffer.concat([element("53ab", Buffer.from("1254c367", "hex")), unsigned("53ac", position)]))];
+    const secondarySeekHead = element("114d9b74", Buffer.concat(secondaryEntries));
+    const secondaryOffset = position;
+    const tagsOffset = secondaryOffset + secondarySeekHead.length;
+    const finalSecondary = element("114d9b74", Buffer.concat([
+      element("4dbb", Buffer.concat([element("53ab", Buffer.from("1254c367", "hex")), unsigned("53ac", tagsOffset)]))
+    ]));
+    body.push(place(["114d9b74", finalSecondary]));
+    body.push(place(["1254c367", tags], false));
+  } else if (layout === "secondary-seekhead-chapters-before-tail") {
+    const chapterPositions: number[] = [];
+    for (const chapter of chapters) {
+      chapterPositions.push(position);
+      body.push(place(["1043a770", chapter], false));
+    }
+    body.push(place(["ec", element("ec", Buffer.alloc(4096))], false));
+    const secondarySeekHead = element("114d9b74", Buffer.concat([
+      ...chapterPositions.map(pos => element("4dbb", Buffer.concat([element("53ab", Buffer.from("1043a770", "hex")), unsigned("53ac", pos)]))),
+      element("4dbb", Buffer.concat([element("53ab", Buffer.from("1254c367", "hex")), unsigned("53ac", position + 256)]))
+    ]));
+    body.push(place(["114d9b74", secondarySeekHead]));
+    body.push(place(["1254c367", tags], false));
+  } else if (layout === "tags-before-chapters-at-end") {
+    const back: Array<[string, Buffer]> = [
+      ["1254c367", tags],
+      ["ec", element("ec", Buffer.alloc(12 * 1024))],
+      ...chapters.map(value => ["1043a770", value] as [string, Buffer])
+    ];
+    body.push(...back.map(([id, value]) => place([id, value], id !== "ec")));
+  } else {
+    const back: Array<[string, Buffer]> = [
+      ...(infoAtEnd ? [["1549a966", info] as [string, Buffer]] : []),
+      ...(chaptersAtEnd ? chapters.map(value => ["1043a770", value] as [string, Buffer]) : []),
+      ["1254c367", tags]
+    ];
+    body.push(...back.map(entry => place(entry)));
+  }
   const seekHead = element("114d9b74", Buffer.concat(seeks));
   const content = Buffer.concat([seekHead, element("ec", Buffer.alloc(reserved - seekHead.length - 9)), ...body]);
   fs.writeFileSync(filePath, Buffer.concat([buffer.subarray(header.start, header.end), element("18538067", content)]));

@@ -202,7 +202,7 @@ describe("Paketstatus in Entpack-Warteschlange statt Download läuft", () => {
 });
 
 describe("Download-Backpressure bei vollem Entpack-Stau", () => {
-  it("lässt angefangene Pakete fertig laufen, hält neue Pakete aber nur bei knappem Speicher zurück", async () => {
+  it("lässt angefangene Pakete und CRC-Nachladungen fertig laufen, hält neue Pakete ab 1 wartendem Paket zurück und gibt nach Abbau sofort frei", async () => {
     const root = createRoot();
     const storagePaths = createStoragePaths(root);
     const settings = {
@@ -217,11 +217,11 @@ describe("Download-Backpressure bei vollem Entpack-Stau", () => {
     const session = emptySession();
     session.running = true;
 
-    for (let idx = 1; idx <= 4; idx += 1) {
+    for (let idx = 1; idx <= 2; idx += 1) {
       const pid = `done-${idx}`;
       const iid = `${pid}-1`;
       session.items[iid] = makeItem(iid, pid, "completed", "Entpacken - Ausstehend");
-      session.packages[pid] = makePackage(pid, "downloading", [iid]);
+      session.packages[pid] = makePackage(pid, idx === 1 ? "downloading" : "queued", [iid]);
       session.packageOrder.push(pid);
     }
 
@@ -229,6 +229,10 @@ describe("Download-Backpressure bei vollem Entpack-Stau", () => {
     session.items["started-2"] = makeItem("started-2", "started", "queued", "Wartet");
     session.packages["started"] = makePackage("started", "downloading", ["started-1", "started-2"]);
     session.packageOrder.push("started");
+
+    session.items["crc-1"] = { ...makeItem("crc-1", "crc", "queued", "Wartet"), archiveRecoveryRedownloads: 1 };
+    session.packages["crc"] = makePackage("crc", "queued", ["crc-1"]);
+    session.packageOrder.push("crc");
 
     session.items["fresh-1"] = makeItem("fresh-1", "fresh", "queued", "Wartet");
     session.packages["fresh"] = makePackage("fresh", "queued", ["fresh-1"]);
@@ -240,31 +244,110 @@ describe("Download-Backpressure bei vollem Entpack-Stau", () => {
       packagePostProcessWaiters: Array<{ packageId: string; resolve: () => void }>;
       acquirePostProcessSlot: (packageId: string) => Promise<void>;
       findNextQueuedItem: () => { packageId: string; itemId: string } | null;
-      lastDiskReserveTight: boolean;
+      shouldHoldNewPackagesForExtractBacklog: () => boolean;
+      lastSchedulerBlockedWakeAt: number;
       releasePostProcessSlot: () => void;
     };
 
     internal.packagePostProcessWaiters = [];
     internal.packagePostProcessActive = 1;
-    const waitPromises = ["done-1", "done-2", "done-3", "done-4"].map((pid) => internal.acquirePostProcessSlot(pid));
+    const waitPromises = ["done-1", "done-2"].map((pid) => internal.acquirePostProcessSlot(pid));
 
-    expect(internal.packagePostProcessWaiters).toHaveLength(4);
+    expect(internal.packagePostProcessWaiters).toHaveLength(2);
     expect(session.packages["done-1"].postProcess).toEqual({ phase: "queued" });
+    expect(internal.shouldHoldNewPackagesForExtractBacklog()).toBe(true);
     expect(internal.findNextQueuedItem()).toEqual({ packageId: "started", itemId: "started-2" });
 
     session.items["started-2"].status = "completed";
-    expect(internal.findNextQueuedItem()).toEqual({ packageId: "fresh", itemId: "fresh-1" });
+    expect(internal.findNextQueuedItem()).toEqual({ packageId: "crc", itemId: "crc-1" });
 
-    internal.lastDiskReserveTight = true;
+    session.items["crc-1"].status = "completed";
     expect(internal.findNextQueuedItem()).toBeNull();
-    internal.lastDiskReserveTight = false;
+    expect(internal.lastSchedulerBlockedWakeAt).toBeGreaterThan(0);
+
+    process.env.MDD_DISABLE_EXTRACT_BACKLOG_GATE = "1";
+    try {
+      expect(internal.shouldHoldNewPackagesForExtractBacklog()).toBe(false);
+      expect(internal.findNextQueuedItem()).toEqual({ packageId: "fresh", itemId: "fresh-1" });
+    } finally {
+      delete process.env.MDD_DISABLE_EXTRACT_BACKLOG_GATE;
+    }
 
     internal.releasePostProcessSlot();
     await waitPromises[0];
-    expect(internal.packagePostProcessWaiters).toHaveLength(3);
-    expect(internal.findNextQueuedItem()).toEqual({ packageId: "fresh", itemId: "fresh-1" });
+    expect(internal.packagePostProcessWaiters).toHaveLength(1);
+    expect(internal.findNextQueuedItem()).toBeNull();
 
-    for (const w of internal.packagePostProcessWaiters.splice(0)) w.resolve();
-    await Promise.all(waitPromises);
+    internal.releasePostProcessSlot();
+    await waitPromises[1];
+    expect(internal.packagePostProcessWaiters).toHaveLength(0);
+    expect(internal.shouldHoldNewPackagesForExtractBacklog()).toBe(false);
+    expect(internal.findNextQueuedItem()).toEqual({ packageId: "fresh", itemId: "fresh-1" });
+  });
+
+  it("hält neue Pakete auch bei Tonspur-Stau (>= 4) zurück und fokussiert bei ausgelastetem Entpacker auf 1 Paket", async () => {
+    const root = createRoot();
+    const storagePaths = createStoragePaths(root);
+    const settings = {
+      ...defaultSettings(),
+      outputDir: root,
+      extractDir: path.join(root, "_entpackt"),
+      token: "rd-test-token",
+      maxParallel: 6,
+      maxParallelExtract: 2,
+      spreadDownloadsAcrossPackages: true,
+      keepGermanAudioOnly: true
+    };
+    const session = emptySession();
+    session.running = true;
+
+    for (const pid of ["p1", "p2"]) {
+      const i1 = `${pid}-1`;
+      const i2 = `${pid}-2`;
+      session.items[i1] = makeItem(i1, pid, "queued", "Wartet");
+      session.items[i2] = makeItem(i2, pid, "queued", "Wartet");
+      session.packages[pid] = makePackage(pid, "queued", [i1, i2]);
+      session.packageOrder.push(pid);
+    }
+
+    const manager = new DownloadManager(settings, session, storagePaths);
+    const internal = manager as unknown as {
+      packagePostProcessActive: number;
+      activeTasks: Map<string, { itemId: string; packageId: string }>;
+      deferredAudioStripLimiter: { acquire: (limit?: number, signal?: AbortSignal) => Promise<() => void> };
+      findNextQueuedItem: () => { packageId: string; itemId: string } | null;
+      shouldHoldNewPackagesForExtractBacklog: () => boolean;
+      runGlobalStallWatchdog: (now: number) => void;
+    };
+
+    internal.packagePostProcessActive = 2;
+    const first = internal.findNextQueuedItem();
+    expect(first).toEqual({ packageId: "p1", itemId: "p1-1" });
+    internal.activeTasks.set("p1-1", { itemId: "p1-1", packageId: "p1" });
+    expect(internal.findNextQueuedItem()).toEqual({ packageId: "p1", itemId: "p1-2" });
+    internal.activeTasks.clear();
+
+    const releaseFirst = await internal.deferredAudioStripLimiter.acquire(1);
+    const controllers = Array.from({ length: 4 }, () => new AbortController());
+    const waiting = controllers.map((controller) => internal.deferredAudioStripLimiter.acquire(1, controller.signal));
+    let wokeCount = 0;
+    const managerInternal = internal as unknown as { schedulerWakeResolve: (() => void) | null };
+    try {
+      expect(internal.shouldHoldNewPackagesForExtractBacklog()).toBe(true);
+      expect(internal.findNextQueuedItem()).toBeNull();
+      expect(() => internal.runGlobalStallWatchdog(Date.now() + 120_000)).not.toThrow();
+      managerInternal.schedulerWakeResolve = () => { wokeCount += 1; };
+      controllers[0].abort();
+      await Promise.allSettled([waiting[0]]);
+      expect(wokeCount).toBe(1);
+      expect(internal.shouldHoldNewPackagesForExtractBacklog()).toBe(false);
+      expect(internal.findNextQueuedItem()).toEqual({ packageId: "p1", itemId: "p1-1" });
+    } finally {
+      for (const controller of controllers.slice(1)) controller.abort();
+      await Promise.allSettled(waiting.slice(1));
+      releaseFirst();
+    }
+    expect(internal.shouldHoldNewPackagesForExtractBacklog()).toBe(false);
+    expect(internal.findNextQueuedItem()).toEqual({ packageId: "p1", itemId: "p1-1" });
   });
 });

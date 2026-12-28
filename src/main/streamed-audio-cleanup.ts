@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { SAMPLE_DIR_NAMES, SAMPLE_TOKEN_RE, SAMPLE_VIDEO_EXTENSIONS } from "./constants";
 import { toWindowsLongPathIfNeeded } from "./fs-retry";
-import { planMatroskaStream, readKeptTracksDuration, restoreTrailingMatroskaTags } from "./matroska-metadata";
+import { MATROSKA_MAX_TAIL_BYTES, planMatroskaStream, readKeptTracksDuration, restoreTrailingMatroskaMetadata } from "./matroska-metadata";
 import { execFileHosted, spawnHostedPipeline, type HostedChildProcess, type HostedPipelineCommand, type HostedPipelineOptions, type HostedPipelineTransfer } from "./process-host";
 import { acquireAffinitySlot } from "./win-io-priority";
 import {
@@ -295,22 +295,24 @@ function lastMessage(text: string): string {
   return lines.slice(-2).join(" | ").slice(0, 400);
 }
 
-async function verifyOutput(ffprobe: string, filePath: string, expectedSeconds: number, keptTracksSeconds: number, request: StreamedExtractionRequest): Promise<string> {
+type VerifyOutputResult = { problem: string; durationMismatch: boolean };
+
+async function verifyOutput(ffprobe: string, filePath: string, expectedSeconds: number, keptTracksSeconds: number, request: StreamedExtractionRequest): Promise<VerifyOutputResult> {
   const probeOutput = () => runVideoProcess(ffprobe, [
     "-v", "error", "-show_entries", "stream=codec_type:format=duration", "-of", "json", filePath
   ], { signal: request.signal, timeoutMs: streamedCleanupStepTimeoutMs(request.archiveBytes), cpuPriority: request.cpuPriority });
   let probe = await probeOutput();
   for (let attempt = 1; probe.timedOut && attempt < VERIFY_ATTEMPTS; attempt += 1) probe = await probeOutput();
   if (probe.aborted) throw new Error("aborted:extract");
-  if (probe.timedOut) return "Prüfung der Ausgabe nicht rechtzeitig fertig";
-  if (!probe.ok) return `Ausgabe nicht lesbar: ${lastMessage(probe.stderr)}`;
+  if (probe.timedOut) return { problem: "Prüfung der Ausgabe nicht rechtzeitig fertig", durationMismatch: false };
+  if (!probe.ok) return { problem: `Ausgabe nicht lesbar: ${lastMessage(probe.stderr)}`, durationMismatch: false };
   const types = ((JSON.parse(probe.stdout) as { streams?: Array<{ codec_type?: string }> }).streams || []).map(stream => stream.codec_type);
-  if (types.join(",") !== "video,audio") return `unerwartete Spuren in der Ausgabe: ${types.join(",")}`;
+  if (types.join(",") !== "video,audio") return { problem: `unerwartete Spuren in der Ausgabe: ${types.join(",")}`, durationMismatch: false };
   const seconds = readDuration(probe.stdout);
   if (Number.isFinite(expectedSeconds) && !isSameDuration(seconds, expectedSeconds) && !isSameDuration(seconds, keptTracksSeconds)) {
-    return `Laufzeit weicht ab: ${seconds} statt ${expectedSeconds} Sekunden`;
+    return { problem: `Laufzeit weicht ab: ${seconds} statt ${expectedSeconds} Sekunden`, durationMismatch: true };
   }
-  return "";
+  return { problem: "", durationMismatch: false };
 }
 
 type StreamSelection = {
@@ -321,6 +323,11 @@ type StreamSelection = {
   audioReason: string;
   audioLanguages: string[];
   tailBytes: number;
+  hasTrailingTags: boolean;
+  hasTrailingChapters: boolean;
+  expectTrailingChapters: boolean;
+  expectTrailingSeekHead: boolean;
+  tagsTailBytes: number;
   seconds: number;
   head: Buffer;
 };
@@ -405,6 +412,11 @@ async function selectStream(request: StreamedExtractionRequest, ffprobe: string,
       audioReason: decision.reason,
       audioLanguages: streams.map(stream => stream.language.trim() || "und"),
       tailBytes: plan.tailBytes,
+      hasTrailingTags: plan.hasTrailingTags,
+      hasTrailingChapters: plan.hasTrailingChapters,
+      expectTrailingChapters: plan.expectTrailingChapters,
+      expectTrailingSeekHead: plan.expectTrailingSeekHead,
+      tagsTailBytes: plan.tagsTailBytes,
       seconds: readDuration(probe.targetOutput),
       head: probe.transfer.head
     };
@@ -441,62 +453,100 @@ export async function extractVideoWithSingleAudioTrack(request: StreamedExtracti
     }
 
     const temporaryPath = path.join(request.outputDir, `~rd${process.pid.toString(36)}${crypto.randomBytes(3).toString("hex")}.mkv`);
-    const affinity = acquireAffinitySlot();
     const isStoredArchive = video.compressionMethod === 0;
-    const useDirectPipe = selection.tailBytes === 0 && Number.isFinite(selection.seconds) && selection.seconds > 0;
-    let progressTimer: NodeJS.Timeout | null = null;
-    let progressPolling = false;
-    if (useDirectPipe && video.size > 0 && request.onProgressPercent) {
-      const reportProgress = request.onProgressPercent;
-      const tempLongPath = toWindowsLongPathIfNeeded(temporaryPath);
-      progressTimer = setInterval(() => {
-        if (progressPolling) return;
-        progressPolling = true;
-        void fs.stat(tempLongPath).then((stat) => {
-          const percent = Math.min(99, Math.floor((stat.size / video.size) * 100));
-          if (percent > 0) reportProgress(percent);
-        }, () => {}).finally(() => {
-          progressPolling = false;
-        });
-      }, DIRECT_PIPE_PROGRESS_POLL_MS);
-      progressTimer.unref?.();
-    }
-    let run: PipelineRun;
-    try {
-      run = await measureStep(timings, "streamMs", () => runPipeline(request, printArguments(request, password, video.name, isStoredArchive ? affinity.mask : undefined), {
-        command: tooling.ffmpeg,
-        cpuPriority: request.cpuPriority,
-        affinityMask: affinity.mask,
-        args: ["-v", "error", ...buildFfmpegRemuxArgs({ input: "pipe:0", output: temporaryPath, audioRelIndex: selection.audioRelIndex, reproducible: true })]
-      }, { tailBytes: selection.tailBytes, highWaterMark: STREAM_PIPELINE_HIGH_WATER_MARK, directPipe: useDirectPipe }, request.timeoutMs, request.onExtractorOutput));
-    } finally {
-      if (progressTimer) clearInterval(progressTimer);
-      affinity.release();
-    }
-    if (run.timedOut) {
-      outcome = "timeout";
-      return failed("Zeitüberschreitung");
-    }
-    if (run.targetCode !== 0) return failed(`ffmpeg Code ${String(run.targetCode)} ${lastMessage(run.targetError)}`);
-    if (run.sourceCode !== 0) {
-      if (run.sourceCode === 3) outcome = "crc_error";
-      return failed(`Entpacker Code ${String(run.sourceCode)} ${lastMessage(run.sourceError)}`);
-    }
-    if (run.transfer.directPipe) {
-      const staged = await fs.stat(toWindowsLongPathIfNeeded(temporaryPath)).catch(() => null);
-      if (!staged || staged.size <= 0) {
-        return failed("bereinigte Ausgabe ist leer");
+    const preserveTrailingTags = process.env.MDD_PRESERVE_TRAILING_MKV_TAGS === "1";
+    const executeRemuxPass = async (useDirectPipe: boolean, tailBytes: number): Promise<PipelineRun> => {
+      const affinity = acquireAffinitySlot();
+      let progressTimer: NodeJS.Timeout | null = null;
+      let progressPolling = false;
+      if (useDirectPipe && video.size > 0 && request.onProgressPercent) {
+        const reportProgress = request.onProgressPercent;
+        const tempLongPath = toWindowsLongPathIfNeeded(temporaryPath);
+        progressTimer = setInterval(() => {
+          if (progressPolling) return;
+          progressPolling = true;
+          void fs.stat(tempLongPath).then((stat) => {
+            const percent = Math.min(99, Math.floor((stat.size / video.size) * 100));
+            if (percent > 0) reportProgress(percent);
+          }, () => {}).finally(() => {
+            progressPolling = false;
+          });
+        }, DIRECT_PIPE_PROGRESS_POLL_MS);
+        progressTimer.unref?.();
       }
-    } else if (run.transfer.bytes !== video.size || run.transfer.delivered !== video.size) {
-      return failed(`${run.transfer.delivered} von ${video.size} Bytes verarbeitet`);
-    }
+      try {
+        return await measureStep(timings, "streamMs", () => runPipeline(request, printArguments(request, password, video.name, isStoredArchive ? affinity.mask : undefined), {
+          command: tooling.ffmpeg,
+          cpuPriority: request.cpuPriority,
+          affinityMask: affinity.mask,
+          args: ["-v", "error", ...buildFfmpegRemuxArgs({ input: "pipe:0", output: temporaryPath, audioRelIndex: selection.audioRelIndex, reproducible: true })]
+        }, { tailBytes, highWaterMark: STREAM_PIPELINE_HIGH_WATER_MARK, directPipe: useDirectPipe }, request.timeoutMs, request.onExtractorOutput));
+      } finally {
+        if (progressTimer) clearInterval(progressTimer);
+        affinity.release();
+      }
+    };
+    const validatePassRun = async (run: PipelineRun): Promise<string | null> => {
+      if (run.timedOut) {
+        outcome = "timeout";
+        return "Zeitüberschreitung";
+      }
+      if (run.targetCode !== 0) return `ffmpeg Code ${String(run.targetCode)} ${lastMessage(run.targetError)}`;
+      if (run.sourceCode !== 0) {
+        if (run.sourceCode === 3) outcome = "crc_error";
+        return `Entpacker Code ${String(run.sourceCode)} ${lastMessage(run.sourceError)}`;
+      }
+      if (run.transfer.directPipe) {
+        const staged = await fs.stat(toWindowsLongPathIfNeeded(temporaryPath)).catch(() => null);
+        if (!staged || staged.size <= 0) {
+          return "bereinigte Ausgabe ist leer";
+        }
+      } else if (run.transfer.bytes !== video.size || run.transfer.delivered !== video.size) {
+        return `${run.transfer.delivered} von ${video.size} Bytes verarbeitet`;
+      }
+      return null;
+    };
+
+    const initialUseDirectPipe = selection.tailBytes === 0 && Number.isFinite(selection.seconds) && selection.seconds > 0;
+    const initialTailBytes = initialUseDirectPipe ? 0 : selection.tailBytes;
+    const shouldRestoreMetadata = selection.hasTrailingChapters || selection.expectTrailingSeekHead || (preserveTrailingTags && selection.hasTrailingTags);
+    const restoreMetadataIfNeeded = async (passRun: PipelineRun): Promise<void> => {
+      if (passRun.transfer.directPipe || !shouldRestoreMetadata) return;
+      await restoreTrailingMatroskaMetadata(temporaryPath, selection.head, passRun.transfer.tail, selection.audioRelIndex, {
+        restoreTags: preserveTrailingTags && selection.hasTrailingTags,
+        restoreChapters: selection.hasTrailingChapters,
+        expectChapters: selection.expectTrailingChapters,
+        expectSeekHead: selection.expectTrailingSeekHead
+      });
+    };
+
+    let run = await executeRemuxPass(initialUseDirectPipe, initialTailBytes);
+    const initialRunFailure = await validatePassRun(run);
+    if (initialRunFailure) return failed(initialRunFailure);
+
     request.onPhase?.("verify_output");
-    if (selection.tailBytes > 0) {
-      await restoreTrailingMatroskaTags(temporaryPath, selection.head, run.transfer.tail, selection.audioRelIndex);
+    await restoreMetadataIfNeeded(run);
+    let keptTracksSeconds = readKeptTracksDuration(selection.head, run.transfer.tail, selection.audioRelIndex);
+    let verification = await measureStep(timings, "verifyMs", () => verifyOutput(tooling.ffprobe, temporaryPath, selection.seconds, keptTracksSeconds, request));
+    const retryTailBytes = Math.max(selection.tailBytes, selection.tagsTailBytes);
+    if (
+      verification.durationMismatch
+      && initialTailBytes < selection.tagsTailBytes
+      && selection.hasTrailingTags
+      && retryTailBytes > 0
+      && retryTailBytes <= MATROSKA_MAX_TAIL_BYTES
+    ) {
+      await fs.rm(toWindowsLongPathIfNeeded(temporaryPath), { force: true }).catch(() => {});
+      request.onPhase?.("extracting");
+      run = await executeRemuxPass(false, retryTailBytes);
+      const retryRunFailure = await validatePassRun(run);
+      if (retryRunFailure) return failed(retryRunFailure);
+      request.onPhase?.("verify_output");
+      await restoreMetadataIfNeeded(run);
+      keptTracksSeconds = readKeptTracksDuration(selection.head, run.transfer.tail, selection.audioRelIndex);
+      verification = await measureStep(timings, "verifyMs", () => verifyOutput(tooling.ffprobe, temporaryPath, selection.seconds, keptTracksSeconds, request));
     }
-    const keptTracksSeconds = readKeptTracksDuration(selection.head, run.transfer.tail, selection.audioRelIndex);
-    const problem = await measureStep(timings, "verifyMs", () => verifyOutput(tooling.ffprobe, temporaryPath, selection.seconds, keptTracksSeconds, request));
-    if (problem) return failed(problem);
+    if (verification.problem) return failed(verification.problem);
 
     const outputPath = path.join(request.outputDir, video.name);
     await fs.mkdir(toWindowsLongPathIfNeeded(path.dirname(outputPath)), { recursive: true });

@@ -290,14 +290,14 @@ describe("paced download writes", () => {
 describe("pacing state", () => {
   it("holds the cap for a moment after an extraction so that the next archive does not toggle it", async () => {
     const releaseFirst = await extractionLimiter.acquire(1);
-    expect(getProxyWorkerDiskPacingState()).toMatchObject({ activeExtractions: 1, maxWriteBps: 150 * MIB });
+    expect(getProxyWorkerDiskPacingState()).toMatchObject({ activeExtractions: 1, maxWriteBps: 100 * MIB });
     releaseFirst();
-    expect(getDiskPacingPerformance()).toMatchObject({ activeExtractions: 0, capBps: 150 * MIB, releasePending: true });
+    expect(getDiskPacingPerformance()).toMatchObject({ activeExtractions: 0, capBps: 100 * MIB, releasePending: true });
     await delay(700);
     const releaseSecond = await extractionLimiter.acquire(1);
     expect(getDiskPacingPerformance().releasePending).toBe(false);
     await delay(1_200);
-    expect(getProxyWorkerDiskPacingState().maxWriteBps).toBe(150 * MIB);
+    expect(getProxyWorkerDiskPacingState().maxWriteBps).toBe(100 * MIB);
     releaseSecond();
     await expect.poll(() => getProxyWorkerDiskPacingState().maxWriteBps, { timeout: 3_000 }).toBe(0);
     expect(getDiskPacingPerformance()).toMatchObject({ mode: "off", releasePending: false });
@@ -309,7 +309,7 @@ describe("pacing state", () => {
       setDiskPacingDirectories({ downloadDirs: ["C:\\Downloads"], extractDirs: ["D:\\Entpackt"] });
       expect(getDiskPacingPerformance()).toMatchObject({ separateVolumes: true, capBps: 0 });
       setDiskPacingDirectories({ downloadDirs: ["C:\\Downloads", "D:\\Andere"], extractDirs: ["D:\\Entpackt"] });
-      expect(getDiskPacingPerformance()).toMatchObject({ separateVolumes: false, capBps: 150 * MIB });
+      expect(getDiskPacingPerformance()).toMatchObject({ separateVolumes: false, capBps: 100 * MIB });
       setDiskPacingDirectories({ downloadDirs: ["C:\\Downloads"], extractDirs: [] });
       expect(getDiskPacingPerformance().separateVolumes).toBe(false);
     } finally {

@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { extractPackageArchives, type ExtractOptions } from "../src/main/extractor";
 import { isVerifiedExtractionOutput } from "../src/main/extraction-output";
+import { MATROSKA_MAX_TAIL_BYTES, planMatroskaStream, restoreTrailingMatroskaMetadata } from "../src/main/matroska-metadata";
 import { parseRarListing, StreamedAudioSkipCache, type AudioCleanupDuringExtraction, type CleanedVideo } from "../src/main/streamed-audio-cleanup";
 import { processVideoFile } from "../src/main/video-processor";
 import { createArchive, createMovie, describeMovie, mediaToolsAvailable, packetHash } from "./support/dual-audio-archive";
@@ -124,16 +125,158 @@ it("arms StreamedAudioSkipCache only after 2 consecutive identical trailing-meta
   expect(cache.getCachedReason()).toBe("Angaben am Ende der Videodatei sind nicht zwischenspeicherbar");
 });
 
+it("plans trailing tags as directPipe-eligible by default even beyond 16 MiB and ignores duplicate EOF info/tracks", () => {
+  const ebml = (idHex: string, payload: Buffer): Buffer => {
+    const size = Buffer.alloc(8);
+    size.writeUIntBE(payload.length, 2, 6);
+    size[0] = 1;
+    return Buffer.concat([Buffer.from(idHex, "hex"), size, payload]);
+  };
+  const uint = (idHex: string, value: number): Buffer => {
+    const buf = Buffer.alloc(6);
+    buf.writeUIntBE(value, 0, 6);
+    return ebml(idHex, buf);
+  };
+  const buildHead = (seekEntries: Array<[string, number]>, opts: { frontInfo?: boolean; frontChapters?: boolean } = {}): Buffer => {
+    const { frontInfo = true, frontChapters = false } = opts;
+    const trackEntry = ebml("ae", Buffer.concat([uint("73c5", 1), uint("83", 1)]));
+    const tracks = ebml("1654ae6b", trackEntry);
+    const info = ebml("1549a966", Buffer.alloc(8));
+    const chapters = ebml("1043a770", Buffer.alloc(8));
+    const seekHead = ebml("114d9b74", Buffer.concat(
+      seekEntries.map(([id, pos]) => ebml("4dbb", Buffer.concat([ebml("53ab", Buffer.from(id, "hex")), uint("53ac", pos)])))
+    ));
+    const cluster = ebml("1f43b675", Buffer.alloc(16));
+    const segmentBody = Buffer.concat([
+      seekHead,
+      ...(frontInfo ? [info] : []),
+      tracks,
+      ...(frontChapters ? [chapters] : []),
+      cluster
+    ]);
+    return Buffer.concat([ebml("1a45dfa3", Buffer.alloc(4)), ebml("18538067", segmentBody)]);
+  };
+
+  const hugeFile = 100 * 1024 * 1024;
+  const tagsBeforeHugeCues = buildHead([["1254c367", hugeFile - (MATROSKA_MAX_TAIL_BYTES + 2 * 1024 * 1024)]]);
+  expect(planMatroskaStream(tagsBeforeHugeCues, hugeFile, { preserveTrailingTags: false })).toMatchObject({
+    ok: true,
+    tailBytes: 0,
+    hasTrailingTags: true
+  });
+  expect(planMatroskaStream(tagsBeforeHugeCues, hugeFile, { preserveTrailingTags: true })).toMatchObject({
+    ok: false,
+    code: "trailing_metadata"
+  });
+
+  const duplicateEofInfo = buildHead([["1549a966", hugeFile - 4096], ["1654ae6b", hugeFile - 2048]], { frontInfo: true });
+  expect(planMatroskaStream(duplicateEofInfo, hugeFile, { preserveTrailingTags: false })).toMatchObject({
+    ok: true,
+    tailBytes: 0
+  });
+
+  const missingFrontInfo = buildHead([["1549a966", hugeFile - 4096]], { frontInfo: false });
+  expect(planMatroskaStream(missingFrontInfo, hugeFile, { preserveTrailingTags: false })).toMatchObject({
+    ok: false,
+    code: "trailing_metadata"
+  });
+
+  const harmlessSeekHead = buildHead([["114d9b74", hugeFile - 4096]], { frontInfo: true, frontChapters: true });
+  expect(planMatroskaStream(harmlessSeekHead, hugeFile, { preserveTrailingTags: false })).toMatchObject({
+    ok: true,
+    tailBytes: 0,
+    hasTrailingChapters: false,
+    expectTrailingSeekHead: false
+  });
+  expect(planMatroskaStream(harmlessSeekHead, hugeFile, { preserveTrailingTags: true })).toMatchObject({
+    ok: false,
+    code: "trailing_metadata"
+  });
+});
+
+it("rejects unverified or chained trailing seekHead and prevents 2-byte Segment VINT overflow before writing", async () => {
+  const ebml = (idHex: string, payload: Buffer): Buffer => {
+    const size = Buffer.alloc(8);
+    size.writeUIntBE(payload.length, 2, 6);
+    size[0] = 1;
+    return Buffer.concat([Buffer.from(idHex, "hex"), size, payload]);
+  };
+  const uint = (idHex: string, value: number): Buffer => {
+    const buf = Buffer.alloc(6);
+    buf.writeUIntBE(value, 0, 6);
+    return ebml(idHex, buf);
+  };
+  const trackEntry = (uid: number, type: number) => ebml("ae", Buffer.concat([uint("73c5", uid), uint("83", type)]));
+  const tracks = ebml("1654ae6b", Buffer.concat([trackEntry(1, 1), trackEntry(2, 2)]));
+  const info = ebml("1549a966", Buffer.alloc(8));
+  const seekHead = ebml("114d9b74", ebml("4dbb", Buffer.concat([ebml("53ab", Buffer.from("1549a966", "hex")), uint("53ac", 128)])));
+  const voidPad = ebml("ec", Buffer.alloc(128));
+  const cluster = ebml("1f43b675", Buffer.alloc(16));
+  const sourceHead = Buffer.concat([ebml("1a45dfa3", Buffer.alloc(4)), ebml("18538067", Buffer.concat([seekHead, voidPad, info, tracks, cluster]))]);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mdd-mkv-guard-"));
+  temporary.push(dir);
+  const dummyPath = path.join(dir, "dummy.mkv");
+  fs.writeFileSync(dummyPath, sourceHead);
+
+  await expect(restoreTrailingMatroskaMetadata(dummyPath, sourceHead, Buffer.alloc(0), 0, {
+    restoreChapters: true,
+    expectSeekHead: true
+  })).rejects.toThrow("Verzeichnis am Ende der Videodatei nicht gefunden");
+
+  const chainedSeekHead = ebml("114d9b74", ebml("4dbb", Buffer.concat([
+    ebml("53ab", Buffer.from("114d9b74", "hex")),
+    uint("53ac", 9999)
+  ])));
+  await expect(restoreTrailingMatroskaMetadata(dummyPath, sourceHead, chainedSeekHead, 0, {
+    restoreChapters: true,
+    expectSeekHead: true
+  })).rejects.toThrow("Verkettetes Verzeichnis am Ende der Videodatei nicht prüfbar");
+
+  const twoByteSize = (size: number): Buffer => {
+    const buf = Buffer.alloc(2);
+    buf.writeUIntBE(size, 0, 2);
+    buf[0] |= 0x40;
+    return buf;
+  };
+  const headerPart = Buffer.concat([seekHead, voidPad, info, tracks]);
+  const bigCluster = ebml("1f43b675", Buffer.alloc(16000 - headerPart.length - 12));
+  const segBody = Buffer.concat([headerPart, bigCluster]);
+  expect(segBody.length).toBe(16000);
+  const shortSegMkv = Buffer.concat([
+    ebml("1a45dfa3", Buffer.alloc(4)),
+    Buffer.from("18538067", "hex"),
+    twoByteSize(segBody.length),
+    segBody
+  ]);
+  const overflowPath = path.join(dir, "overflow.mkv");
+  fs.writeFileSync(overflowPath, shortSegMkv);
+  const chaptersTail = ebml("1043a770", Buffer.alloc(1000));
+  await expect(restoreTrailingMatroskaMetadata(overflowPath, sourceHead, chaptersTail, 0, {
+    restoreChapters: true,
+    expectChapters: true
+  })).rejects.toThrow("Dateigröße passt nicht in den Matroska-Header");
+  expect(fs.readFileSync(overflowPath).equals(shortSegMkv)).toBe(true);
+});
+
 describe.skipIf(!mediaToolsAvailable)("audio cleanup while extracting", () => {
   beforeAll(() => {
     shared = fs.mkdtempSync(path.join(os.tmpdir(), "mdd-stream-shared-"));
-    for (const layout of ["ffmpeg", "tags-at-end", "chapters-at-end"] as const) {
+    for (const layout of [
+      "ffmpeg",
+      "tags-at-end",
+      "chapters-at-end",
+      "secondary-seekhead-front-chapters",
+      "secondary-seekhead-no-chapters",
+      "secondary-seekhead-chapters-before-tail",
+      "info-at-end"
+    ] as const) {
       fs.mkdirSync(path.join(shared, layout));
       createMovie(path.join(shared, layout, MOVIE), { layout });
       fs.writeFileSync(path.join(shared, layout, "info.nfo"), "nfo");
       fs.utimesSync(path.join(shared, layout, MOVIE), new Date(2026, 5, 1, 12, 30, 15), new Date(2026, 5, 1, 12, 30, 15));
     }
-  }, 60_000);
+  }, 90_000);
 
   afterEach(() => {
     faults.ffmpeg = false;
@@ -174,7 +317,9 @@ describe.skipIf(!mediaToolsAvailable)("audio cleanup while extracting", () => {
         duration: format.duration,
         title: format.tags?.title,
         streams: streams.map(({ codec_name, codec_type, start_time, disposition, avg_frame_rate, tags }) => {
-          const { ENCODER: _encoder, ...rest } = tags || {};
+          const rest = Object.fromEntries(
+            Object.entries(tags || {}).filter(([key]) => !/^(?:ENCODER|BPS|NUMBER_OF_FRAMES|NUMBER_OF_BYTES|_STATISTICS_)/i.test(key))
+          );
           return { codec_name, codec_type, start_time, disposition, avg_frame_rate, tags: rest };
         })
       };
@@ -210,6 +355,37 @@ describe.skipIf(!mediaToolsAvailable)("audio cleanup while extracting", () => {
     fs.copyFileSync(path.join(source, MOVIE), reference);
     expect(await processVideoFile(reference, { mode: "tag" })).toMatchObject({ action: "remuxed" });
     expect(packetHash(output)).toBe(packetHash(reference));
+  }, 60_000);
+
+  it("retries with tail tags on shorter kept tracks even under MDD_DISABLE_DIRECT_PIPE=1 and when trailing tags precede trailing chapters", async () => {
+    vi.stubEnv("MDD_DISABLE_DIRECT_PIPE", "1");
+    try {
+      const dirs = workspace();
+      const source = path.join(dirs.root, "quelle-disabled");
+      fs.mkdirSync(source);
+      createMovie(path.join(source, MOVIE), { layout: "tags-at-end", foreignSeconds: 12, taggedDuration: "00:00:06.000000000" });
+      createArchive(path.join(dirs.packageDir, "film.rar"), source, [MOVIE], ["-m0"]);
+      const attempt = run(dirs);
+      expect(await attempt.result).toMatchObject({ extracted: 1, failed: 0 });
+      expect(attempt.cleaned).toHaveLength(1);
+      expect(audioLanguages(path.join(dirs.targetDir, MOVIE))).toEqual(["ger"]);
+      expect(attempt.log.filter(line => line.includes("fehlgeschlagen"))).toEqual([]);
+    } finally {
+      vi.stubEnv("MDD_DISABLE_DIRECT_PIPE", "");
+    }
+
+    const dirs2 = workspace();
+    const source2 = path.join(dirs2.root, "quelle-tags-before-chapters");
+    fs.mkdirSync(source2);
+    createMovie(path.join(source2, MOVIE), { layout: "tags-before-chapters-at-end", foreignSeconds: 12, taggedDuration: "00:00:06.000000000" });
+    createArchive(path.join(dirs2.packageDir, "film2.rar"), source2, [MOVIE], ["-m0"]);
+    const attempt2 = run(dirs2);
+    expect(await attempt2.result).toMatchObject({ extracted: 1, failed: 0 });
+    expect(attempt2.cleaned).toHaveLength(1);
+    const out2 = path.join(dirs2.targetDir, MOVIE);
+    expect(audioLanguages(out2)).toEqual(["ger"]);
+    expect(describeMovie(out2).chapters).toHaveLength(2);
+    expect(attempt2.log.filter(line => line.includes("fehlgeschlagen"))).toEqual([]);
   }, 60_000);
 
   it.each([
@@ -377,7 +553,8 @@ describe.skipIf(!mediaToolsAvailable)("audio cleanup while extracting", () => {
   it.each([
     { name: "the final name has no .DL. marker", layout: "ffmpeg", finalName: "Film.German.1080p.mkv", extra: "" },
     { name: "the archive contains a second video", layout: "ffmpeg", finalName: MOVIE, extra: "zweites.mkv" },
-    { name: "the chapters are stored at the end", layout: "chapters-at-end", finalName: MOVIE, extra: "" }
+    { name: "the info block is stored at the end", layout: "info-at-end", finalName: MOVIE, extra: "" },
+    { name: "a trailing secondary seekHead points to chapters before the tail buffer", layout: "secondary-seekhead-chapters-before-tail", finalName: MOVIE, extra: "" }
   ] as const)("keeps the previous way when $name", async ({ layout, finalName, extra }) => {
     const dirs = workspace();
     const files = [MOVIE];
@@ -393,9 +570,58 @@ describe.skipIf(!mediaToolsAvailable)("audio cleanup while extracting", () => {
     expect(audioLanguages(path.join(dirs.targetDir, MOVIE))).toEqual(["eng", "ger"]);
   }, 60_000);
 
+  it("cleans chapters-at-end MKVs in one pass and restores trailing chapters verbatim", async () => {
+    const dirs = workspace();
+    createArchive(path.join(dirs.packageDir, "film.rar"), path.join(shared, "chapters-at-end"), [MOVIE], ["-m0"]);
+    const attempt = run(dirs);
+    expect(await attempt.result).toMatchObject({ extracted: 1, failed: 0 });
+    expect(attempt.cleaned).toHaveLength(1);
+    expect(attempt.log.some(line => line.includes("Tonspur beim Entpacken bereinigt") && line.includes("directPipe=false"))).toBe(true);
+    const output = path.join(dirs.targetDir, MOVIE);
+    expect(audioLanguages(output)).toEqual(["ger"]);
+    const reference = path.join(dirs.root, "ref-chapters.German.DL.mkv");
+    fs.copyFileSync(path.join(shared, "chapters-at-end", MOVIE), reference);
+    expect(await processVideoFile(reference, { mode: "tag" })).toMatchObject({ action: "remuxed" });
+    expect(describeMovie(output).chapters).toEqual(describeMovie(reference).chapters);
+    expect(describeMovie(output).chapters).toHaveLength(2);
+    expect(packetHash(output)).toBe(packetHash(reference));
+  }, 60_000);
+
+  it("streams harmless trailing secondary SeekHead with front chapters via directPipe=true and cleans no-chapter secondary SeekHead in one pass", async () => {
+    const frontDirs = workspace();
+    createArchive(path.join(frontDirs.packageDir, "front.rar"), path.join(shared, "secondary-seekhead-front-chapters"), [MOVIE], ["-m0"]);
+    const frontRun = run(frontDirs);
+    expect(await frontRun.result).toMatchObject({ extracted: 1, failed: 0 });
+    expect(frontRun.cleaned).toHaveLength(1);
+    expect(frontRun.log.some(line => line.includes("Tonspur beim Entpacken bereinigt") && line.includes("directPipe=true"))).toBe(true);
+    const frontOut = path.join(frontDirs.targetDir, MOVIE);
+    expect(audioLanguages(frontOut)).toEqual(["ger"]);
+    expect(describeMovie(frontOut).chapters).toHaveLength(2);
+
+    const noChapDirs = workspace();
+    createArchive(path.join(noChapDirs.packageDir, "nochap.rar"), path.join(shared, "secondary-seekhead-no-chapters"), [MOVIE], ["-m0"]);
+    const noChapRun = run(noChapDirs);
+    expect(await noChapRun.result).toMatchObject({ extracted: 1, failed: 0 });
+    expect(noChapRun.cleaned).toHaveLength(1);
+    expect(audioLanguages(path.join(noChapDirs.targetDir, MOVIE))).toEqual(["ger"]);
+
+    vi.stubEnv("MDD_PRESERVE_TRAILING_MKV_TAGS", "1");
+    try {
+      const preserveSeekDirs = workspace();
+      createArchive(path.join(preserveSeekDirs.packageDir, "front-preserve.rar"), path.join(shared, "secondary-seekhead-front-chapters"), [MOVIE], ["-m0"]);
+      const preserveSeekRun = run(preserveSeekDirs);
+      expect(await preserveSeekRun.result).toMatchObject({ extracted: 1, failed: 0 });
+      expect(preserveSeekRun.cleaned).toEqual([]);
+      const refStreams = describeMovie(path.join(preserveSeekDirs.targetDir, MOVIE)).streams;
+      expect(refStreams[0].tags?.["_STATISTICS_WRITING_APP-eng"] ?? refStreams[0].tags?._STATISTICS_WRITING_APP).toBe("mkvmerge v90.0");
+    } finally {
+      vi.stubEnv("MDD_PRESERVE_TRAILING_MKV_TAGS", "");
+    }
+  }, 60_000);
+
   it("caches trailing-metadata skips per package after 2 consecutive skips so remaining episodes skip listing and probing", async () => {
     const dirs = workspace();
-    const src = path.join(shared, "chapters-at-end");
+    const src = path.join(shared, "info-at-end");
     for (const ep of ["ep01.rar", "ep02.rar", "ep03.rar"]) {
       createArchive(path.join(dirs.packageDir, ep), src, [MOVIE], ["-m0"]);
     }
@@ -413,7 +639,7 @@ describe.skipIf(!mediaToolsAvailable)("audio cleanup while extracting", () => {
     expect(skipLines[2]).toContain("listMs=0, probeMs=0, streamMs=0, verifyMs=0");
   }, 60_000);
 
-  it("uses directPipe=true when tailBytes === 0, directPipe=false when tailBytes > 0, and reports live progress", async () => {
+  it("uses directPipe=true for both plain and trailing-tags MKVs by default, restores raw tags only when MDD_PRESERVE_TRAILING_MKV_TAGS=1, and honors MDD_DISABLE_DIRECT_PIPE=1", async () => {
     const directDirs = workspace();
     createArchive(path.join(directDirs.packageDir, "direct.rar"), path.join(shared, "ffmpeg"), [MOVIE], ["-m0"]);
     const percents: number[] = [];
@@ -429,12 +655,26 @@ describe.skipIf(!mediaToolsAvailable)("audio cleanup while extracting", () => {
     expect(directRun.log.some(line => line.includes("Tonspur beim Entpacken bereinigt") && line.includes("directPipe=true"))).toBe(true);
     expect(percents.length).toBeGreaterThan(0);
 
-    const tailDirs = workspace();
-    createArchive(path.join(tailDirs.packageDir, "tail.rar"), path.join(shared, "tags-at-end"), [MOVIE], ["-m0"]);
-    const tailRun = run(tailDirs);
-    expect(await tailRun.result).toMatchObject({ extracted: 1, failed: 0 });
-    expect(tailRun.cleaned).toHaveLength(1);
-    expect(tailRun.log.some(line => line.includes("Tonspur beim Entpacken bereinigt") && line.includes("directPipe=false"))).toBe(true);
+    const tailDefaultDirs = workspace();
+    createArchive(path.join(tailDefaultDirs.packageDir, "tail-direct.rar"), path.join(shared, "tags-at-end"), [MOVIE], ["-m0"]);
+    const tailDefaultRun = run(tailDefaultDirs);
+    expect(await tailDefaultRun.result).toMatchObject({ extracted: 1, failed: 0 });
+    expect(tailDefaultRun.cleaned).toHaveLength(1);
+    expect(tailDefaultRun.log.some(line => line.includes("Tonspur beim Entpacken bereinigt") && line.includes("directPipe=true"))).toBe(true);
+
+    vi.stubEnv("MDD_PRESERVE_TRAILING_MKV_TAGS", "1");
+    try {
+      const preserveDirs = workspace();
+      createArchive(path.join(preserveDirs.packageDir, "tail-preserve.rar"), path.join(shared, "tags-at-end"), [MOVIE], ["-m0"]);
+      const preserveRun = run(preserveDirs);
+      expect(await preserveRun.result).toMatchObject({ extracted: 1, failed: 0 });
+      expect(preserveRun.cleaned).toHaveLength(1);
+      expect(preserveRun.log.some(line => line.includes("Tonspur beim Entpacken bereinigt") && line.includes("directPipe=false"))).toBe(true);
+      const preservedStreams = describeMovie(path.join(preserveDirs.targetDir, MOVIE)).streams;
+      expect(preservedStreams[0].tags?.["_STATISTICS_WRITING_APP-eng"] ?? preservedStreams[0].tags?._STATISTICS_WRITING_APP).toBe("mkvmerge v90.0");
+    } finally {
+      vi.stubEnv("MDD_PRESERVE_TRAILING_MKV_TAGS", "");
+    }
 
     vi.stubEnv("MDD_DISABLE_DIRECT_PIPE", "1");
     try {
@@ -447,5 +687,5 @@ describe.skipIf(!mediaToolsAvailable)("audio cleanup while extracting", () => {
     } finally {
       vi.stubEnv("MDD_DISABLE_DIRECT_PIPE", "");
     }
-  }, 60_000);
+  }, 90_000);
 });
