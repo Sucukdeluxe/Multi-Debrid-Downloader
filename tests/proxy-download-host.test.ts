@@ -812,13 +812,13 @@ describe("proxy-download-host off-main-thread worker", () => {
     expect(getProcessingBudget().downloadWrites.limit).toBe(2);
     expect(getProxyWorkerDiskPacingState()).toEqual({
       activeExtractions: 1,
-      maxWriteBps: 150 * 1024 * 1024,
+      maxWriteBps: 100 * 1024 * 1024,
       downloadWritesLimit: 2
     });
     await expect.poll(() => getProxyWorkerTransferSnapshot().downloadWrites.limit, { timeout: 3000 }).toBe(2);
     await expect.poll(() => getProxyWorkerTransferSnapshot().diskPacing, { timeout: 3000 }).toEqual({
       activeExtractions: 1,
-      maxWriteBps: 150 * 1024 * 1024
+      maxWriteBps: 100 * 1024 * 1024
     });
 
     const abortController = new AbortController();
@@ -832,7 +832,7 @@ describe("proxy-download-host off-main-thread worker", () => {
     expect(getProcessingBudget().downloadWrites.limit).toBe(3);
     expect(getProxyWorkerDiskPacingState()).toEqual({
       activeExtractions: 0,
-      maxWriteBps: 150 * 1024 * 1024,
+      maxWriteBps: 100 * 1024 * 1024,
       downloadWritesLimit: 3
     });
     await expect.poll(() => getProxyWorkerDiskPacingState(), { timeout: 3000 }).toEqual({

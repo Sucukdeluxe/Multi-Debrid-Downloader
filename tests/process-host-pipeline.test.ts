@@ -184,3 +184,165 @@ it("aborts a large backpressured pipeline cleanly without deadlock", async () =>
   expect(sourceCode !== 0 || targetCode !== 0).toBe(true);
   expect(transfer.delivered).toBeLessThan(total);
 }, 30_000);
+
+it("coalesces many 16 KB source chunks into larger pipe writes while keeping byte integrity", async () => {
+  const chunkCount = 128;
+  const chunkSize = 16 * 1024;
+  const total = chunkCount * chunkSize;
+  const pipeline = spawnHostedPipeline(
+    script(`
+      let sent = 0;
+      const chunk = Buffer.alloc(${chunkSize}, 0x5a);
+      const next = () => {
+        if (sent >= ${chunkCount}) return;
+        sent += 1;
+        process.stdout.write(chunk, () => setImmediate(next));
+      };
+      next();
+    `),
+    script(`
+      let reads = 0;
+      let bytes = 0;
+      let maxChunk = 0;
+      process.stdin.on("data", block => {
+        reads += 1;
+        bytes += block.length;
+        if (block.length > maxChunk) maxChunk = block.length;
+      });
+      process.stdin.on("end", () => process.stdout.write(JSON.stringify({ reads, bytes, maxChunk })));
+    `),
+    { highWaterMark: 1024 * 1024 }
+  );
+  const source = watch(pipeline.source);
+  const target = watch(pipeline.target);
+  expect(await source.closed).toBe(0);
+  expect(await target.closed).toBe(0);
+  const transfer = await pipeline.transfer;
+  const stats = JSON.parse(target.seen.stdout) as { reads: number; bytes: number; maxChunk: number };
+  expect(transfer).toMatchObject({ bytes: total, delivered: total });
+  expect(stats.bytes).toBe(total);
+  expect(stats.reads).toBeLessThan(chunkCount / 2);
+  expect(stats.maxChunk).toBeGreaterThanOrEqual(65536);
+}, 30_000);
+
+it("transfers 16 MB with 100% SHA-256 integrity over a direct OS pipe when enabled with no head/tail tap", async () => {
+  const total = 16 * 1024 * 1024 + 137;
+  const expectedHash = crypto.createHash("sha256");
+  const chunkBuf = Buffer.allocUnsafe(65536);
+  for (let offset = 0; offset < total; offset += chunkBuf.length) {
+    const size = Math.min(chunkBuf.length, total - offset);
+    for (let i = 0; i < size; i += 1) chunkBuf[i] = (offset + i) % 251;
+    expectedHash.update(chunkBuf.subarray(0, size));
+  }
+  const digest = expectedHash.digest("hex");
+
+  const pipeline = spawnHostedPipeline(
+    writeBytes(total, 0),
+    script(`
+      const crypto = require("node:crypto");
+      const hash = crypto.createHash("sha256");
+      let count = 0;
+      process.stdin.on("data", block => { count += block.length; hash.update(block); });
+      process.stdin.on("end", () => process.stdout.write(count + ":" + hash.digest("hex")));
+    `),
+    { directPipe: true }
+  );
+  const source = watch(pipeline.source);
+  const target = watch(pipeline.target);
+  expect(await source.closed).toBe(0);
+  expect(await target.closed).toBe(0);
+  const transfer = await pipeline.transfer;
+  expect(transfer.directPipe).toBe(true);
+  expect(target.seen.stdout).toBe(`${total}:${digest}`);
+}, 30_000);
+
+it("propagates broken pipe to producer when direct-pipe consumer exits 0 early", async () => {
+  const pipeline = spawnHostedPipeline(
+    script(`
+      const total = ${16 * 1024 * 1024}; let sent = 0;
+      process.stdout.on("error", err => { process.stderr.write(String(err.code || "ERR")); process.exit(9); });
+      const chunk = Buffer.alloc(16384, 0x42);
+      const next = () => {
+        if (sent >= total) return;
+        sent += chunk.length;
+        process.stdout.write(chunk, next);
+      };
+      next();
+    `),
+    script("process.stdin.once('data', () => process.exit(0))"),
+    { directPipe: true }
+  );
+  const source = watch(pipeline.source);
+  const target = watch(pipeline.target);
+  expect(await target.closed).toBe(0);
+  expect(await source.closed).not.toBe(0);
+  const transfer = await pipeline.transfer;
+  expect(transfer.directPipe).toBe(true);
+}, 30_000);
+
+it("aborts a direct OS pipe cleanly without deadlock", async () => {
+  const pipeline = spawnHostedPipeline(
+    script("setInterval(() => process.stdout.write(Buffer.alloc(32768)), 5)"),
+    script(`
+      let announced = false;
+      process.stdin.on("data", () => {
+        if (!announced) { announced = true; process.stdout.write("READY\\n"); }
+      });
+    `),
+    { directPipe: true }
+  );
+  let ready!: () => void;
+  const started = new Promise<void>(resolve => { ready = resolve; });
+  pipeline.target.stdout.on("data", chunk => { if (String(chunk).includes("READY")) ready(); });
+  const source = watch(pipeline.source);
+  const target = watch(pipeline.target);
+  await started;
+  const abortedAt = Date.now();
+  pipeline.source.kill();
+  pipeline.target.kill();
+  const [sourceCode, targetCode, transfer] = await Promise.all([source.closed, target.closed, pipeline.transfer]);
+  expect(Date.now() - abortedAt).toBeLessThan(5000);
+  expect(sourceCode !== 0 || targetCode !== 0).toBe(true);
+  expect(transfer.directPipe).toBe(true);
+}, 30_000);
+
+it("falls back to the Node coalescing pipe when tailBytes > 0 or MDD_DISABLE_DIRECT_PIPE=1", async () => {
+  const total = 256 * 1024;
+  const withTail = spawnHostedPipeline(
+    writeBytes(total, 0),
+    script("let n = 0; process.stdin.on('data', b => { n += b.length; }); process.stdin.on('end', () => process.stdout.write(String(n)));"),
+    { directPipe: true, tailBytes: 4096 }
+  );
+  const s1 = watch(withTail.source);
+  const t1 = watch(withTail.target);
+  expect(await s1.closed).toBe(0);
+  expect(await t1.closed).toBe(0);
+  const tr1 = await withTail.transfer;
+  expect(tr1.directPipe).toBe(false);
+  expect(tr1.bytes).toBe(total);
+  expect(tr1.delivered).toBe(total);
+  expect(tr1.tail.equals(pattern(total - 4096, 4096))).toBe(true);
+  expect(t1.seen.stdout).toBe(String(total));
+
+  const previous = process.env.MDD_DISABLE_DIRECT_PIPE;
+  process.env.MDD_DISABLE_DIRECT_PIPE = "1";
+  try {
+    const disabled = spawnHostedPipeline(
+      writeBytes(total, 0),
+      script("let n = 0; process.stdin.on('data', b => { n += b.length; }); process.stdin.on('end', () => process.stdout.write(String(n)));"),
+      { directPipe: true }
+    );
+    const s2 = watch(disabled.source);
+    const t2 = watch(disabled.target);
+    expect(await s2.closed).toBe(0);
+    expect(await t2.closed).toBe(0);
+    const tr2 = await disabled.transfer;
+    expect(tr2.directPipe).toBe(false);
+    expect(tr2.bytes).toBe(total);
+    expect(tr2.delivered).toBe(total);
+    expect(t2.seen.stdout).toBe(String(total));
+  } finally {
+    if (previous === undefined) delete process.env.MDD_DISABLE_DIRECT_PIPE;
+    else process.env.MDD_DISABLE_DIRECT_PIPE = previous;
+  }
+}, 30_000);

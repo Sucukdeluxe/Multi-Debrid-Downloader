@@ -228,8 +228,8 @@ describe("lag and performance optimizations", () => {
     expect(parseSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("caps extractor OS priority below normal and divides threads across active extractors", () => {
-    expect(extractOsPriority("high")).toBe(os.constants.priority.PRIORITY_BELOW_NORMAL);
+  it("keeps high extractor OS priority at normal and divides threads across active extractors", () => {
+    expect(extractOsPriority("high")).toBe(os.constants.priority.PRIORITY_NORMAL);
     expect(extractOsPriority("middle")).toBe(os.constants.priority.PRIORITY_BELOW_NORMAL);
     expect(extractOsPriority(undefined)).toBe(os.constants.priority.PRIORITY_BELOW_NORMAL);
     expect(extractOsPriority("low")).toBe(os.constants.priority.PRIORITY_LOW);

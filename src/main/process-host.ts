@@ -6,15 +6,15 @@ import { releaseRunningTool, trackRunningTool, type ToolPriorityRequest } from "
 import type { WinIoPriority } from "./win-io-priority";
 
 type SerializedError = { message: string; code?: string | number; errno?: number; syscall?: string; path?: string; killed?: boolean; signal?: string };
-type HostMessage = { type: string; id: number; pid?: number; data?: string; code?: number | null; signal?: NodeJS.Signals | null; error?: SerializedError | null; stdout?: string; stderr?: string; bytes?: number; delivered?: number; head?: Uint8Array; tail?: Uint8Array };
+type HostMessage = { type: string; id: number; pid?: number; data?: string; code?: number | null; signal?: NodeJS.Signals | null; error?: SerializedError | null; stdout?: string; stderr?: string; bytes?: number; delivered?: number; head?: Uint8Array; tail?: Uint8Array; directPipe?: boolean };
 
-export type HostedSpawnOptions = { windowsHide?: boolean; stdio?: "pipe" | "ignore" | Array<"pipe" | "ignore">; cwd?: string; env?: NodeJS.ProcessEnv; cpuPriority?: string; ioPriority?: WinIoPriority; pagePriority?: number };
-export type HostedExecOptions = { windowsHide?: boolean; timeout?: number; maxBuffer?: number; encoding?: BufferEncoding; cwd?: string; signal?: AbortSignal; cpuPriority?: string; ioPriority?: WinIoPriority; pagePriority?: number };
+export type HostedSpawnOptions = { windowsHide?: boolean; stdio?: "pipe" | "ignore" | Array<"pipe" | "ignore">; cwd?: string; env?: NodeJS.ProcessEnv; cpuPriority?: string; ioPriority?: WinIoPriority; pagePriority?: number; affinityMask?: number };
+export type HostedExecOptions = { windowsHide?: boolean; timeout?: number; maxBuffer?: number; encoding?: BufferEncoding; cwd?: string; signal?: AbortSignal; cpuPriority?: string; ioPriority?: WinIoPriority; pagePriority?: number; affinityMask?: number };
 export type HostedExecCallback = (error: (Error & { code?: string | number | null; killed?: boolean; signal?: string | null }) | null, stdout: string, stderr: string) => void;
 
-export type HostedPipelineCommand = { command: string; args: string[]; cpuPriority?: string; ioPriority?: WinIoPriority; pagePriority?: number };
-export type HostedPipelineOptions = { headBytes?: number; tailBytes?: number; stopSourceWithTarget?: boolean; highWaterMark?: number };
-export type HostedPipelineTransfer = { bytes: number; delivered: number; head: Buffer; tail: Buffer };
+export type HostedPipelineCommand = { command: string; args: string[]; cpuPriority?: string; ioPriority?: WinIoPriority; pagePriority?: number; affinityMask?: number };
+export type HostedPipelineOptions = { headBytes?: number; tailBytes?: number; stopSourceWithTarget?: boolean; highWaterMark?: number; directPipe?: boolean };
+export type HostedPipelineTransfer = { bytes: number; delivered: number; head: Buffer; tail: Buffer; directPipe?: boolean };
 export type HostedPipeline = { source: HostedChildProcess; target: HostedChildProcess; transfer: Promise<HostedPipelineTransfer> };
 
 export interface HostedChildProcess extends EventEmitter {
@@ -63,7 +63,7 @@ let sequence = 0;
 const children = new Map<number, WorkerChild>();
 const execs = new Map<number, { callback: HostedExecCallback; priority: ToolPriorityRequest; pid?: number }>();
 const transfers = new Map<number, (transfer: HostedPipelineTransfer) => void>();
-const emptyTransfer = (): HostedPipelineTransfer => ({ bytes: 0, delivered: 0, head: Buffer.alloc(0), tail: Buffer.alloc(0) });
+const emptyTransfer = (): HostedPipelineTransfer => ({ bytes: 0, delivered: 0, head: Buffer.alloc(0), tail: Buffer.alloc(0), directPipe: false });
 
 function restoreError(error: SerializedError): Error & { code?: string | number; killed?: boolean; signal?: string } {
   return Object.assign(new Error(error.message), { code: error.code, errno: error.errno, syscall: error.syscall, path: error.path, killed: error.killed, signal: error.signal });
@@ -118,7 +118,8 @@ function dispatch(message: HostMessage): void {
       bytes: message.bytes || 0,
       delivered: message.delivered || 0,
       head: Buffer.from(message.head || []),
-      tail: Buffer.from(message.tail || [])
+      tail: Buffer.from(message.tail || []),
+      directPipe: message.directPipe === true
     });
     return;
   }
@@ -162,8 +163,8 @@ export function processHostEnabled(): boolean {
 }
 
 export function spawnHosted(command: string, args: string[], options: HostedSpawnOptions = {}): HostedChildProcess {
-  const { cpuPriority, ioPriority, pagePriority, ...spawnOptions } = options;
-  const priority: ToolPriorityRequest = { cpuPriority, ioPriority, pagePriority };
+  const { cpuPriority, ioPriority, pagePriority, affinityMask, ...spawnOptions } = options;
+  const priority: ToolPriorityRequest = { cpuPriority, ioPriority, pagePriority, affinityMask };
   if (!processHostEnabled()) {
     const child = spawn(command, args, spawnOptions);
     trackRunningTool(child.pid, priority);
@@ -185,8 +186,8 @@ export function spawnHostedPipeline(source: HostedPipelineCommand, target: Hoste
   const id = ++sequence;
   const sourceId = ++sequence;
   const targetId = ++sequence;
-  const hostedChild = (childId: number, { cpuPriority, ioPriority, pagePriority }: HostedPipelineCommand): WorkerChild =>
-    new WorkerChild(childId, send, { cpuPriority, ioPriority, pagePriority });
+  const hostedChild = (childId: number, { cpuPriority, ioPriority, pagePriority, affinityMask }: HostedPipelineCommand): WorkerChild =>
+    new WorkerChild(childId, send, { cpuPriority, ioPriority, pagePriority, affinityMask });
   const sourceChild = hostedChild(sourceId, source);
   const targetChild = hostedChild(targetId, target);
   children.set(sourceId, sourceChild);
@@ -202,14 +203,15 @@ export function spawnHostedPipeline(source: HostedPipelineCommand, target: Hoste
     headBytes: options.headBytes ?? 0,
     tailBytes: options.tailBytes ?? 0,
     stopSourceWithTarget: options.stopSourceWithTarget === true,
-    highWaterMark: options.highWaterMark
+    highWaterMark: options.highWaterMark,
+    directPipe: options.directPipe === true && process.env.MDD_DISABLE_DIRECT_PIPE !== "1"
   });
   return { source: sourceChild, target: targetChild, transfer };
 }
 
 export function execFileHosted(file: string, args: string[], options: HostedExecOptions, callback: HostedExecCallback): void {
-  const { signal, cpuPriority, ioPriority, pagePriority, ...execOptions } = options;
-  const priority: ToolPriorityRequest = { cpuPriority, ioPriority, pagePriority };
+  const { signal, cpuPriority, ioPriority, pagePriority, affinityMask, ...execOptions } = options;
+  const priority: ToolPriorityRequest = { cpuPriority, ioPriority, pagePriority, affinityMask };
   if (signal?.aborted) {
     queueMicrotask(() => callback(Object.assign(new Error("aborted"), { code: "ABORT_ERR", killed: true }), "", ""));
     return;

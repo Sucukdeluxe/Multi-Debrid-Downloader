@@ -3,7 +3,7 @@ import path from "node:path";
 import { Worker } from "node:worker_threads";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openWorkerDownload, shutdownDownloadWorkers } from "../src/main/download-worker-host";
-import { noteHeldFileWrite, resetHeldFileWrites, shouldWriteThrough } from "../src/main/held-file-writes";
+import { HELD_WRITE_TTL_MS, noteHeldFileWrite, resetHeldFileWrites, shouldWriteThrough } from "../src/main/held-file-writes";
 import { openSingleProxyWorkerDownload, shutdownProxyDownloadWorker } from "../src/main/proxy-download-host";
 import { createContent, KIB, LoopbackDownloads, MIB, sha256, sha256File, streamOptions } from "./support/loopback-downloads";
 
@@ -79,10 +79,44 @@ describe("downloads while Windows holds back file writes", () => {
     expect(cached.flags.at(-1)! & WRITE_THROUGH).toBe(0);
   });
 
-  it("starts with normal writes and remembers a held one for the next files", () => {
-    expect(shouldWriteThrough()).toBe(false);
-    noteHeldFileWrite();
-    expect(shouldWriteThrough()).toBe(true);
+  it("starts with normal writes, remembers a held one for 90 seconds, and decays back to cached writes", () => {
+    expect(HELD_WRITE_TTL_MS).toBe(90_000);
+    expect(shouldWriteThrough(10_000)).toBe(false);
+    noteHeldFileWrite(10_000);
+    expect(shouldWriteThrough(10_000)).toBe(true);
+    expect(shouldWriteThrough(99_999)).toBe(true);
+    expect(shouldWriteThrough(100_000)).toBe(false);
+    noteHeldFileWrite(120_000);
+    noteHeldFileWrite(150_000);
+    expect(shouldWriteThrough(239_999)).toBe(true);
+    expect(shouldWriteThrough(240_000)).toBe(false);
+  });
+
+  it("ignores transient diskBusy without writesHeld and only enables direct writes on real writesHeld", async () => {
+    const content = createContent(8 * MIB, 9);
+    const url = await loopback.createFileServer(content, { bytesPerSecond: 16 * MIB, chunkBytes: 256 * KIB });
+    const directory = await loopback.createDirectory();
+    const source = fs.readFileSync(path.resolve(__dirname, "../resources/download-stream-worker.cjs"), "utf8");
+    const prefix = `{ const slowFs = require("node:fs"); const write = slowFs.write; slowFs.write = (...values) => { setTimeout(() => write(...values), 150); }; }\n`;
+    fs.writeFileSync(path.join(directory, "download-stream-worker.cjs"), prefix + source, "utf8");
+    const runtime = process as NodeJS.Process & { resourcesPath?: string };
+    const previousPath = runtime.resourcesPath;
+    runtime.resourcesPath = directory;
+    const progress: Array<{ diskBusy: boolean }> = [];
+    try {
+      const target = path.join(directory, "busy-not-held.bin");
+      const handle = await openWorkerDownload({ url, headers: {}, connectTimeoutMs: 5_000 });
+      await handle.streamToFile(streamOptions(target, content.length, {
+        diskBusyStatusThresholdMs: 25,
+        progressIntervalMs: 50,
+        onProgress: (entry) => progress.push({ diskBusy: entry.diskBusy })
+      }));
+      expect(await sha256File(target)).toBe(sha256(content));
+      expect(progress.some((entry) => entry.diskBusy)).toBe(true);
+      expect(shouldWriteThrough()).toBe(false);
+    } finally {
+      runtime.resourcesPath = previousPath;
+    }
   });
 
   it.each([false, true])("stores new, preallocated and resumed files completely (direct writes: %s)", async (direct) => {

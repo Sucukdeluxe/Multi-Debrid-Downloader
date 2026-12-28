@@ -109,13 +109,19 @@ describe("disk write budget", () => {
     expect([...context.shares.values()]).toEqual([0, 0, 0]);
   });
 
-  it("starts at 150 MiB/s, rises by about ten percent per second while the disk is fast and stops at the ceiling", () => {
+  it("starts at 100 MiB/s, rises by about ten percent per second while the disk is fast and stops at the ceiling", () => {
     const context = createBudget();
     context.register("proxy");
-    expect(context.budget.setCap("adaptive")).toBe(150 * MIB);
+    expect(ADAPTIVE_WRITE_CAP).toMatchObject({
+      startBps: 100 * MIB,
+      floorBps: 50 * MIB,
+      ceilingBps: 200 * MIB,
+      highLatencyMs: 25
+    });
+    expect(context.budget.setCap("adaptive")).toBe(100 * MIB);
     simulate(context, { proxy: { wantedBps: 500 * MIB, latencyMs: 2 } }, 3.5);
-    expect(context.budget.getCapBps()).toBeGreaterThan(190 * MIB);
-    expect(context.budget.getCapBps()).toBeLessThan(225 * MIB);
+    expect(context.budget.getCapBps()).toBeGreaterThan(125 * MIB);
+    expect(context.budget.getCapBps()).toBeLessThan(150 * MIB);
     simulate(context, { proxy: { wantedBps: 500 * MIB, latencyMs: 2 } }, 30);
     expect(context.budget.getCapBps()).toBe(ADAPTIVE_WRITE_CAP.ceilingBps);
     expect(context.shares.get("proxy")).toBe(ADAPTIVE_WRITE_CAP.ceilingBps);
@@ -126,17 +132,17 @@ describe("disk write budget", () => {
     context.register("proxy");
     context.budget.setCap("adaptive");
     simulate(context, { proxy: { wantedBps: 40 * MIB, latencyMs: 1 } }, 10);
-    expect(context.budget.getCapBps()).toBe(150 * MIB);
-    simulate(context, { proxy: { wantedBps: 500 * MIB, latencyMs: 20 } }, 10);
-    expect(context.budget.getCapBps()).toBe(150 * MIB);
+    expect(context.budget.getCapBps()).toBe(100 * MIB);
+    simulate(context, { proxy: { wantedBps: 500 * MIB, latencyMs: 18 } }, 10);
+    expect(context.budget.getCapBps()).toBe(100 * MIB);
   });
 
-  it("cuts the cap when the disk is slow, keeps the floor and starts the next extraction with the learned value", () => {
+  it("cuts the cap when latency reaches 25 ms, keeps the 50 MiB/s floor and starts the next extraction with the learned value", () => {
     const context = createBudget();
     context.register("proxy");
     context.budget.setCap("adaptive");
-    simulate(context, { proxy: { wantedBps: 500 * MIB, latencyMs: 120 } }, 2.5);
-    expect(context.budget.getCapBps()).toBeLessThan(150 * MIB);
+    simulate(context, { proxy: { wantedBps: 500 * MIB, latencyMs: 25 } }, 2.5);
+    expect(context.budget.getCapBps()).toBeLessThan(100 * MIB);
     simulate(context, { proxy: { wantedBps: 500 * MIB, latencyMs: 120 } }, 20);
     expect(context.budget.getCapBps()).toBe(ADAPTIVE_WRITE_CAP.floorBps);
     context.budget.setCap(0);
@@ -144,7 +150,7 @@ describe("disk write budget", () => {
     expect(context.budget.setCap("adaptive")).toBe(ADAPTIVE_WRITE_CAP.floorBps);
     context.budget.setCap(0);
     context.clock.nowMs += 900_000;
-    expect(context.budget.setCap("adaptive")).toBe(150 * MIB);
+    expect(context.budget.setCap("adaptive")).toBe(100 * MIB);
   });
 
   it("keeps a fixed cap whatever the latency is and ignores latency samples from before the pacing", () => {
@@ -155,7 +161,7 @@ describe("disk write budget", () => {
     simulate(context, { proxy: { wantedBps: 500 * MIB, latencyMs: 500 } }, 5);
     expect(context.budget.getCapBps()).toBe(100 * MIB);
     context.budget.setCap("adaptive");
-    expect(context.budget.getSnapshot()).toMatchObject({ mode: "adaptive", capBps: 150 * MIB, diskLatencyMs: null, waitingWriters: 1 });
+    expect(context.budget.getSnapshot()).toMatchObject({ mode: "adaptive", capBps: 100 * MIB, diskLatencyMs: null, waitingWriters: 1 });
   });
 
   it("lets an idle writer grow to its even share within three seconds", () => {

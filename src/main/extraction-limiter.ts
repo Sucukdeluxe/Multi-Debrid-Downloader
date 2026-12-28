@@ -49,9 +49,11 @@ export class ExtractionLimiter {
       const waiter: Waiter = {
         signal,
         abort: () => {
+          const before = this.waiters.length;
           this.waiters = this.waiters.filter(entry => entry !== waiter);
+          const removed = this.waiters.length !== before;
           reject(new Error(this.abortMessage));
-          if (this.drain()) this.notify();
+          if (this.drain() || removed) this.notify();
         },
         grant: () => {
           this.active++;

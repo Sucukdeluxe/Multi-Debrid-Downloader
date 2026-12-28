@@ -740,7 +740,7 @@ function handleWorkerMessage(instance: WorkerProcessInstance, raw: unknown): voi
   }
 
   if (msg.type === "single-progress") {
-    if (msg.writesHeld || msg.diskBusy) noteHeldFileWrite();
+    if (msg.writesHeld) noteHeldFileWrite();
     single.onProgress?.({
       written: Number(msg.written || 0),
       diskWritten: Number(msg.diskWritten ?? msg.written ?? 0),

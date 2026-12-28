@@ -1,15 +1,16 @@
 export const HELD_WRITE_THRESHOLD_MS = 500;
+export const HELD_WRITE_TTL_MS = 90_000;
 
-let cachedWritesHeld = false;
+let heldUntilMs = 0;
 
-export function noteHeldFileWrite(): void {
-  cachedWritesHeld = true;
+export function noteHeldFileWrite(now = Date.now()): void {
+  heldUntilMs = Math.max(heldUntilMs, now + HELD_WRITE_TTL_MS);
 }
 
-export function shouldWriteThrough(): boolean {
-  return cachedWritesHeld;
+export function shouldWriteThrough(now = Date.now()): boolean {
+  return now < heldUntilMs;
 }
 
 export function resetHeldFileWrites(): void {
-  cachedWritesHeld = false;
+  heldUntilMs = 0;
 }

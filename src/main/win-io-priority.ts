@@ -1,4 +1,5 @@
 import childProcess, { type ChildProcess } from "node:child_process";
+import os from "node:os";
 import path from "node:path";
 
 export type WinIoPriority = "very_low" | "low" | "normal";
@@ -6,6 +7,7 @@ export type WinIoPriority = "very_low" | "low" | "normal";
 export interface WinIoPriorityOptions {
   ioPriority?: WinIoPriority;
   pagePriority?: number;
+  affinityMask?: number;
 }
 
 interface PendingRequest {
@@ -13,6 +15,7 @@ interface PendingRequest {
   pid: number;
   ioValue: number;
   pageValue: number;
+  affinityValue: number;
   retriesLeft: number;
   resolve: (ok: boolean) => void;
 }
@@ -29,6 +32,8 @@ const HELPER_SCRIPT = [
   "public static extern int NtSetInformationProcess(System.IntPtr h, int infoClass, ref int info, int length);",
   '[DllImport("kernel32.dll", SetLastError = true)]',
   "public static extern bool SetProcessInformation(System.IntPtr h, int infoClass, ref int info, int length);",
+  '[DllImport("kernel32.dll", SetLastError = true)]',
+  "public static extern bool SetProcessAffinityMask(System.IntPtr h, System.UIntPtr mask);",
   "'@",
   '[Console]::Out.WriteLine("READY")',
   "[Console]::Out.Flush()",
@@ -41,9 +46,11 @@ const HELPER_SCRIPT = [
   "  $pidVal = 0",
   "  $ioVal = -1",
   "  $pageVal = -1",
+  "  $affVal = [uint64]0",
   "  [void][int]::TryParse($parts[1], [ref]$pidVal)",
   "  [void][int]::TryParse($parts[2], [ref]$ioVal)",
   "  [void][int]::TryParse($parts[3], [ref]$pageVal)",
+  "  if ($parts.Length -ge 5) { [void][uint64]::TryParse($parts[4], [ref]$affVal) }",
   "  $ok = $false",
   "  if ($pidVal -gt 0) {",
   "    $h = [Mdd.IoPrio]::OpenProcess(0x0200, $false, $pidVal)",
@@ -56,6 +63,9 @@ const HELPER_SCRIPT = [
   "      if ($pageVal -ge 1) {",
   "        $pageRef = $pageVal",
   "        if (-not [Mdd.IoPrio]::SetProcessInformation($h, 0, [ref]$pageRef, 4)) { $ok = $false }",
+  "      }",
+  "      if ($affVal -gt 0) {",
+  "        if (-not [Mdd.IoPrio]::SetProcessAffinityMask($h, [System.UIntPtr]::new($affVal))) { $ok = $false }",
   "      }",
   "      [void][Mdd.IoPrio]::CloseHandle($h)",
   "    }",
@@ -80,6 +90,7 @@ let exitHookRegistered = false;
 
 const queuedBeforeReady: PendingRequest[] = [];
 const inflight = new Map<number, PendingRequest>();
+const activeAffinitySlots = new Set<number>();
 
 function powershellExecutable(): string {
   return path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -96,6 +107,40 @@ function encodePagePriority(value: number | undefined): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return -1;
   const rounded = Math.trunc(value);
   return rounded >= 1 && rounded <= 5 ? rounded : -1;
+}
+
+function encodeAffinityMask(value: number | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return 0;
+  const rounded = Math.trunc(value);
+  return rounded >= 1 && rounded <= 0x7fffffff ? rounded : 0;
+}
+
+export function selectSingleCoreAffinityMask(slot: number, cpuCount = os.cpus().length): number | undefined {
+  if (process.env.MDD_DISABLE_WIN_AFFINITY === "1") return undefined;
+  const numericCpus = Number(cpuCount);
+  if (!Number.isFinite(numericCpus) || numericCpus < 2) return undefined;
+  const usable = Math.min(30, Math.floor(numericCpus));
+  const step = usable >= 4 ? 2 : 1;
+  const slots = Math.max(1, Math.ceil(usable / step));
+  const normalized = ((Math.trunc(Number(slot) || 0) % slots) + slots) % slots;
+  return 1 << (normalized * step);
+}
+
+export function acquireAffinitySlot(cpuCount = os.cpus().length): { slot: number; mask: number | undefined; release: () => void } {
+  let slot = 0;
+  while (activeAffinitySlots.has(slot)) slot += 1;
+  activeAffinitySlots.add(slot);
+  let released = false;
+  const mask = process.platform === "win32" ? selectSingleCoreAffinityMask(slot, cpuCount) : undefined;
+  return {
+    slot,
+    mask,
+    release: () => {
+      if (released) return;
+      released = true;
+      activeAffinitySlots.delete(slot);
+    }
+  };
 }
 
 type RefableHandle = { ref?: () => void; unref?: () => void };
@@ -123,7 +168,7 @@ function sendRequestToHelper(request: PendingRequest): boolean {
   inflight.set(request.id, request);
   syncHelperRefState();
   try {
-    helper.stdin.write(`${request.id} ${request.pid} ${request.ioValue} ${request.pageValue}\n`);
+    helper.stdin.write(`${request.id} ${request.pid} ${request.ioValue} ${request.pageValue} ${request.affinityValue}\n`);
     return true;
   } catch {
     inflight.delete(request.id);
@@ -269,7 +314,8 @@ export function applyProcessIoAndPagePriority(pid: number, opts: WinIoPriorityOp
   }
   const ioValue = encodeIoPriority(opts.ioPriority);
   const pageValue = encodePagePriority(opts.pagePriority);
-  if (ioValue < 0 && pageValue < 1) {
+  const affinityValue = encodeAffinityMask(opts.affinityMask);
+  if (ioValue < 0 && pageValue < 1 && affinityValue <= 0) {
     return Promise.resolve(false);
   }
   if (!ensureHelper()) {
@@ -281,6 +327,7 @@ export function applyProcessIoAndPagePriority(pid: number, opts: WinIoPriorityOp
       pid: numericPid,
       ioValue,
       pageValue,
+      affinityValue,
       retriesLeft: 1,
       resolve
     };

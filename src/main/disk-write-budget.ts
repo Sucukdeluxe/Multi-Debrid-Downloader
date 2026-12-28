@@ -14,13 +14,13 @@ const SHARE_RAISE_THRESHOLD = 0.05;
 const LEARNED_CAP_LIFETIME_MS = 600_000;
 
 export const ADAPTIVE_WRITE_CAP = {
-  startBps: 150 * MIB,
-  floorBps: 120 * MIB,
-  ceilingBps: 300 * MIB,
+  startBps: 100 * MIB,
+  floorBps: 50 * MIB,
+  ceilingBps: 200 * MIB,
   raisePerSecond: 1.1,
   cutFactor: 0.9,
   lowLatencyMs: 10,
-  highLatencyMs: 40
+  highLatencyMs: 25
 } as const;
 
 export interface WriteCapDemand {

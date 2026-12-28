@@ -37,7 +37,9 @@ export class ArchiveFollowUp {
   public readonly finished: Promise<void>;
   private finish: () => void = () => {};
   private activeRuns = 0;
-  private audioWaits = false;
+  private audioActive = false;
+  private audioSlotAcquired = false;
+  private audioRequested = false;
   private ended = false;
   private readonly files: CoalescedStep;
   private readonly move: CoalescedStep;
@@ -61,13 +63,30 @@ export class ArchiveFollowUp {
   }
 
   private startAudio(): void {
-    if (this.audioWaits) return;
-    this.audioWaits = true;
+    if (this.audioActive) {
+      if (this.audioSlotAcquired) this.audioRequested = true;
+      return;
+    }
+    this.audioActive = true;
+    this.audioRequested = true;
     this.track(async () => {
       try {
-        await this.steps.cleanAudio(() => { this.audioWaits = false; }, () => this.move.request());
+        while (this.audioRequested) {
+          this.audioRequested = false;
+          this.audioSlotAcquired = false;
+          try {
+            await this.steps.cleanAudio(
+              () => { this.audioSlotAcquired = true; },
+              () => this.move.request()
+            );
+          } catch (error) {
+            this.steps.onError(error);
+          }
+        }
       } finally {
-        this.audioWaits = false;
+        this.audioActive = false;
+        this.audioSlotAcquired = false;
+        this.audioRequested = false;
         this.move.request();
       }
     });

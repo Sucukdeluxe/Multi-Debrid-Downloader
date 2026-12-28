@@ -153,7 +153,7 @@ function handleWorkerMessage(slot: WorkerSlot, msg: WorkerMessage): void {
   }
 
   if (msg.type === "progress") {
-    if (msg.writesHeld || msg.diskBusy) noteHeldFileWrite();
+    if (msg.writesHeld) noteHeldFileWrite();
     session.onProgress?.({
       written: Number(msg.written || 0),
       diskWritten: Number(msg.diskWritten ?? msg.written ?? 0),

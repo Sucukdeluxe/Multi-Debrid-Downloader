@@ -71,16 +71,24 @@ describe("work after an extracted archive", () => {
     expect(moves).toBe(3);
   });
 
-  it("waits only once for an audio place and asks again for archives that arrive during the cleanup", async () => {
+  it("waits only once for an audio place and runs a sequential follow-up pass for archives arriving during cleanup", async () => {
     const places = [gate(), gate()];
     const cleanups = [gate(), gate()];
     let asked = 0;
+    let active = 0;
+    let maxConcurrent = 0;
     const cleanAudio = vi.fn(async (slotAcquired: () => void) => {
       const index = asked;
       asked += 1;
-      await places[index].wait;
-      slotAcquired();
-      await cleanups[index].wait;
+      active += 1;
+      maxConcurrent = Math.max(maxConcurrent, active);
+      try {
+        await places[index].wait;
+        slotAcquired();
+        await cleanups[index].wait;
+      } finally {
+        active -= 1;
+      }
     });
     const followUp = new ArchiveFollowUp({
       prepareFiles: async () => ({ needsAudioSlot: true }),
@@ -96,11 +104,19 @@ describe("work after an extracted archive", () => {
     places[0].open();
     await settle();
     followUp.request();
+    followUp.request();
+    await settle();
+    expect(cleanAudio).toHaveBeenCalledTimes(1);
+    expect(maxConcurrent).toBe(1);
+    cleanups[0].open();
     await settle();
     expect(cleanAudio).toHaveBeenCalledTimes(2);
+    expect(maxConcurrent).toBe(1);
     places[1].open();
-    cleanups.forEach((entry) => entry.open());
+    cleanups[1].open();
     await followUp.finished;
+    expect(cleanAudio).toHaveBeenCalledTimes(2);
+    expect(maxConcurrent).toBe(1);
   });
 
   it("reports an error and still ends", async () => {
@@ -114,5 +130,34 @@ describe("work after an extracted archive", () => {
     followUp.request();
     await followUp.finished;
     expect(onError).toHaveBeenCalledTimes(1);
+  });
+
+  it("still runs a queued follow-up audio pass when the first cleanAudio pass throws after acquiring its slot", async () => {
+    const firstCleanup = gate();
+    const onError = vi.fn();
+    let calls = 0;
+    const cleanAudio = vi.fn(async (slotAcquired: () => void) => {
+      calls += 1;
+      slotAcquired();
+      if (calls === 1) {
+        await firstCleanup.wait;
+        throw new Error("transient_clean_audio_failure");
+      }
+    });
+    const followUp = new ArchiveFollowUp({
+      prepareFiles: async () => ({ needsAudioSlot: true }),
+      moveFiles: async () => {},
+      cleanAudio,
+      onError
+    });
+    followUp.request();
+    await settle();
+    followUp.request();
+    await settle();
+    expect(cleanAudio).toHaveBeenCalledTimes(1);
+    firstCleanup.open();
+    await followUp.finished;
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(cleanAudio).toHaveBeenCalledTimes(2);
   });
 });

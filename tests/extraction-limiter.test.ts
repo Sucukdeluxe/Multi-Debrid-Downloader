@@ -35,4 +35,23 @@ describe("global extraction admission", () => {
     try { throw new Error("extract failed"); } catch {} finally { next(); }
     expect(limiter.snapshot()).toMatchObject({ active: 0, waiting: 0 });
   });
+
+  it("notifies onChange when a waiting task aborts while all slots remain full", async () => {
+    const limiter = new ExtractionLimiter();
+    const release = await limiter.acquire(1);
+    const controllers = Array.from({ length: 4 }, () => new AbortController());
+    const waiters = controllers.map(controller => limiter.acquire(1, controller.signal));
+    const events: Array<{ active: number; waiting: number; limit: number }> = [];
+    const unsubscribe = limiter.onChange(snapshot => events.push(snapshot));
+    try {
+      controllers[0].abort();
+      await expect(waiters[0]).rejects.toThrow("aborted:extract");
+      expect(events).toEqual([{ active: 1, waiting: 3, limit: 1 }]);
+    } finally {
+      unsubscribe();
+      for (const controller of controllers.slice(1)) controller.abort();
+      await Promise.allSettled(waiters.slice(1));
+      release();
+    }
+  });
 });
