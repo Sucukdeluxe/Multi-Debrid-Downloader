@@ -463,7 +463,7 @@ describe("DDownload live DOM v2, srv flapping, filename preservation, HTML guard
         });
       }
       return new Response(
-        `<html><title>My Account - DDownload</title><a href="/logout">Logout</a><div class="st-row-t st-plan-now"><span class="ma-ultra-pill">Ultra</span><small>Active until <b>27 December 2026</b></small></div></html>`,
+        `<html><title>My Account - DDownload</title><a href="/logout">Logout</a><div class="st-row-t st-plan-now"><span class="ma-ultra-pill">Ultra</span><small>Active until <b>27 December 2029</b></small></div></html>`,
         { status: 200, headers: { "content-type": "text/html", "set-cookie": "srv=good_node; Path=/" } }
       );
     }));
