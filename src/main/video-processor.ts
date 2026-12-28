@@ -4,6 +4,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawnHosted } from "./process-host";
 import { normalizeToolCpuPriority } from "./tool-priority";
+import { acquireAffinitySlot } from "./win-io-priority";
 import { rmWithRetry } from "./fs-retry";
 import { warmFilePageCache } from "./file-cache-warmup";
 
@@ -296,9 +297,9 @@ function killChildTree(child: { pid?: number; kill: () => void }): void {
 export function runVideoProcess(
   command: string,
   args: string[],
-  opts: { signal?: AbortSignal; timeoutMs?: number; cpuPriority?: string } = {}
+  opts: { signal?: AbortSignal; timeoutMs?: number; cpuPriority?: string; affinityMask?: number } = {}
 ): Promise<VideoSpawnResult> {
-  const { signal, timeoutMs, cpuPriority } = opts;
+  const { signal, timeoutMs, cpuPriority, affinityMask } = opts;
   if (signal?.aborted) {
     return Promise.resolve({ ok: false, aborted: true, timedOut: false, missing: false, exitCode: null, stdout: "", stderr: "" });
   }
@@ -310,7 +311,7 @@ export function runVideoProcess(
     let aborted = false;
     let timeoutId: NodeJS.Timeout | null = null;
 
-    const child = spawnHosted(command, args, { windowsHide: true, cpuPriority: normalizeToolCpuPriority(cpuPriority) });
+    const child = spawnHosted(command, args, { windowsHide: true, cpuPriority: normalizeToolCpuPriority(cpuPriority), affinityMask });
 
     const onAbort = (): void => {
       aborted = true;
@@ -535,11 +536,17 @@ async function processVideoFileWithSlot(filePath: string, opts: ProcessVideoOpti
   }
 
   const remuxTimeoutMs = computeRemuxTimeoutMs(originalStat.size);
-  const remux = await run(
-    tooling.ffmpeg,
-    buildFfmpegRemuxArgs({ input: filePath, output: tempPath, audioRelIndex: decision.audioRelIndex, keepSubs: false }),
-    { signal: opts.signal, timeoutMs: remuxTimeoutMs, cpuPriority: opts.cpuPriority }
-  );
+  const affinity = acquireAffinitySlot();
+  let remux: VideoSpawnResult;
+  try {
+    remux = await run(
+      tooling.ffmpeg,
+      buildFfmpegRemuxArgs({ input: filePath, output: tempPath, audioRelIndex: decision.audioRelIndex, keepSubs: false }),
+      { signal: opts.signal, timeoutMs: remuxTimeoutMs, cpuPriority: opts.cpuPriority, affinityMask: affinity.mask }
+    );
+  } finally {
+    affinity.release();
+  }
   if (remux.aborted) {
     await rmWithRetry(tempPath, { force: true }).catch(() => {});
     return { action: "aborted", reason: "aborted" };

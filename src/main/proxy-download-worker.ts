@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
+import os from "node:os";
 import path from "node:path";
 import type { IncomingMessage } from "node:http";
 import { HttpsProxyAgent } from "https-proxy-agent";
@@ -1685,6 +1686,15 @@ if (parentPort) {
   process.on("disconnect", () => {
     void performShutdown();
   });
+}
+
+if (process.platform === "win32") {
+  try {
+    if (os.getPriority(0) > os.constants.priority.PRIORITY_NORMAL) {
+      os.setPriority(0, os.constants.priority.PRIORITY_NORMAL);
+    }
+  } catch {
+  }
 }
 
 postToHost({ type: "ready", pid: process.pid });

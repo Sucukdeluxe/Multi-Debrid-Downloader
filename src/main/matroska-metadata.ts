@@ -125,7 +125,7 @@ function readHead(buffer: Buffer): Head | null {
   return head;
 }
 
-export type MatroskaStreamPlan = { ok: true; tailBytes: number } | { ok: false; reason: string };
+export type MatroskaStreamPlan = { ok: true; tailBytes: number } | { ok: false; reason: string; code?: "trailing_metadata" };
 
 export function planMatroskaStream(sourceHead: Buffer, fileBytes: number): MatroskaStreamPlan {
   try {
@@ -140,11 +140,11 @@ export function planMatroskaStream(sourceHead: Buffer, fileBytes: number): Matro
       if (id === ID.tags) {
         tailBytes = Math.max(tailBytes, fileBytes - offset);
       } else if (id === ID.chapters || id === ID.seekHead || id === ID.info || id === ID.tracks) {
-        return { ok: false, reason: "Kapitel oder Verzeichnis stehen am Ende der Videodatei" };
+        return { ok: false, reason: "Kapitel oder Verzeichnis stehen am Ende der Videodatei", code: "trailing_metadata" };
       }
     }
     if (tailBytes < 0 || tailBytes > MATROSKA_MAX_TAIL_BYTES) {
-      return { ok: false, reason: "Angaben am Ende der Videodatei sind nicht zwischenspeicherbar" };
+      return { ok: false, reason: "Angaben am Ende der Videodatei sind nicht zwischenspeicherbar", code: "trailing_metadata" };
     }
     return { ok: true, tailBytes };
   } catch (error) {

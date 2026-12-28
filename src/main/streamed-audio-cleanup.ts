@@ -5,6 +5,7 @@ import { SAMPLE_DIR_NAMES, SAMPLE_TOKEN_RE, SAMPLE_VIDEO_EXTENSIONS } from "./co
 import { toWindowsLongPathIfNeeded } from "./fs-retry";
 import { planMatroskaStream, readKeptTracksDuration, restoreTrailingMatroskaTags } from "./matroska-metadata";
 import { execFileHosted, spawnHostedPipeline, type HostedChildProcess, type HostedPipelineCommand, type HostedPipelineOptions, type HostedPipelineTransfer } from "./process-host";
+import { acquireAffinitySlot } from "./win-io-priority";
 import {
   buildFfmpegRemuxArgs,
   hasDualLangMarker,
@@ -20,6 +21,7 @@ import {
 
 const PROBE_HEAD_BYTES = 8 * 1024 * 1024;
 const STREAM_PIPELINE_HIGH_WATER_MARK = 1024 * 1024;
+const DIRECT_PIPE_PROGRESS_POLL_MS = 350;
 const STEP_BASE_TIMEOUT_MS = 60_000;
 const STEP_TIMEOUT_PER_GIB_MS = 15_000;
 const STEP_MAX_TIMEOUT_MS = 600_000;
@@ -29,10 +31,38 @@ const LIST_MAX_BYTES = 16 * 1024 * 1024;
 const CLOSE_GRACE_MS = 10_000;
 const OUTPUT_TEXT_LIMIT = 16 * 1024;
 
+export const STREAMED_SKIP_CACHE_THRESHOLD = 2;
+
+export class StreamedAudioSkipCache {
+  private reason: string | null = null;
+  private consecutive = 0;
+
+  public getCachedReason(): string | null {
+    return this.consecutive >= STREAMED_SKIP_CACHE_THRESHOLD ? this.reason : null;
+  }
+
+  public recordTrailingMetadataSkip(reason: string): void {
+    if (this.consecutive >= STREAMED_SKIP_CACHE_THRESHOLD && this.reason === reason) return;
+    if (this.reason === reason) {
+      this.consecutive += 1;
+    } else {
+      this.reason = reason;
+      this.consecutive = 1;
+    }
+  }
+
+  public resetStreak(): void {
+    if (this.consecutive >= STREAMED_SKIP_CACHE_THRESHOLD) return;
+    this.reason = null;
+    this.consecutive = 0;
+  }
+}
+
 export interface RarListingEntry {
   name: string;
   size: number;
   modifiedAt: Date | null;
+  compressionMethod?: number;
 }
 
 export interface CleanedVideo {
@@ -49,6 +79,7 @@ export interface AudioCleanupDuringExtraction {
   mode: GermanAudioMode;
   resolveFinalName: (relativePath: string, size: number) => string | null;
   onCleaned: (video: CleanedVideo) => void;
+  skipCache?: StreamedAudioSkipCache;
 }
 
 export type StreamedExtractionOutcome = "success" | "crc_error" | "error" | "aborted" | "timeout";
@@ -69,6 +100,7 @@ export interface StreamedExtractionRequest {
   existingOutputSize?: (relativePath: string) => Promise<number | null>;
   terminate: (child: HostedChildProcess) => void;
   onExtractorOutput: (text: string) => void;
+  onProgressPercent?: (percent: number) => void;
   onPhase?: (phase: "audio_tracks" | "extracting" | "verify_output") => void;
   onLog: (level: "INFO" | "WARN", message: string) => void;
   beginAttempt: (password: string) => (outcome: StreamedExtractionOutcome) => void;
@@ -95,11 +127,16 @@ export function parseRarListing(text: string): RarListingEntry[] {
     values = [];
     const size = details.find(value => /^\d+$/.test(value));
     if (!name || size === undefined || entries.has(name)) return;
-    entries.set(name, {
+    const entry: RarListingEntry = {
       name,
       size: Number(size),
       modifiedAt: details.map(parseModifiedAt).find(Boolean) ?? null
-    });
+    };
+    const methodMatch = details.map(value => value.match(/(?:^|\s)-m([0-5])(?:\s|$)/i)).find(Boolean);
+    if (methodMatch) {
+      entry.compressionMethod = Number(methodMatch[1]);
+    }
+    entries.set(name, entry);
   };
   for (const line of text.split(/\r?\n/)) {
     const detail = line.match(/^\s+[^:]+: (.*)$/);
@@ -230,7 +267,7 @@ async function runPipeline(
     const finished = Promise.all([sourceExit, targetExit, pipeline.transfer]);
     const result = await Promise.race([finished, graceExpired.then(() => null)]);
     if (request.signal?.aborted) throw new Error("aborted:extract");
-    const [sourceCode, targetCode, transfer] = result ?? [null, null, { bytes: 0, delivered: 0, head: Buffer.alloc(0), tail: Buffer.alloc(0) }];
+    const [sourceCode, targetCode, transfer] = result ?? [null, null, { bytes: 0, delivered: 0, head: Buffer.alloc(0), tail: Buffer.alloc(0), directPipe: false }];
     return { sourceCode, targetCode, timedOut, transfer, ...text };
   } finally {
     clearTimeout(timer);
@@ -288,10 +325,11 @@ type StreamSelection = {
   head: Buffer;
 };
 
-function printArguments(request: StreamedExtractionRequest, password: string, name: string): HostedPipelineCommand {
+function printArguments(request: StreamedExtractionRequest, password: string, name: string, affinityMask?: number): HostedPipelineCommand {
   return {
     command: request.command,
     cpuPriority: request.cpuPriority,
+    affinityMask,
     args: ["p", "-ierr", "-scFr", "-cfg-", passwordSwitch(password), "-y", ...request.switches, "-@", "--", request.archivePath, name]
   };
 }
@@ -305,6 +343,10 @@ async function selectStream(request: StreamedExtractionRequest, ffprobe: string,
     request.onLog("INFO", `Tonspur-Bereinigung beim Entpacken nicht nötig: archive=${path.basename(request.archivePath)}, Grund=${reason}, ${describeTimings(timings)}`);
     return null;
   };
+  const cachedSkipReason = request.cleanup.skipCache?.getCachedReason();
+  if (cachedSkipReason) {
+    return keepPreviousWay(`${cachedSkipReason} (Paket-Cache)`);
+  }
   let entries: RarListingEntry[] | null = null;
   for (const password of request.passwords) {
     if (!entries) {
@@ -343,9 +385,20 @@ async function selectStream(request: StreamedExtractionRequest, ffprobe: string,
       continue;
     }
     const decision = pickAudioTrack(streams, request.cleanup.mode, looksLikeGermanRelease(finalName));
-    if (decision.action !== "remux") return nothingToClean(decision.reason);
+    if (decision.action !== "remux") {
+      request.cleanup.skipCache?.resetStreak();
+      return nothingToClean(decision.reason);
+    }
     const plan = planMatroskaStream(probe.transfer.head, video.size);
-    if (!plan.ok) return keepPreviousWay(plan.reason);
+    if (!plan.ok) {
+      if (plan.code === "trailing_metadata") {
+        request.cleanup.skipCache?.recordTrailingMetadataSkip(plan.reason);
+      } else {
+        request.cleanup.skipCache?.resetStreak();
+      }
+      return keepPreviousWay(plan.reason);
+    }
+    request.cleanup.skipCache?.resetStreak();
     return {
       password, entries, video,
       audioRelIndex: decision.audioRelIndex,
@@ -388,11 +441,38 @@ export async function extractVideoWithSingleAudioTrack(request: StreamedExtracti
     }
 
     const temporaryPath = path.join(request.outputDir, `~rd${process.pid.toString(36)}${crypto.randomBytes(3).toString("hex")}.mkv`);
-    const run = await measureStep(timings, "streamMs", () => runPipeline(request, printArguments(request, password, video.name), {
-      command: tooling.ffmpeg,
-      cpuPriority: request.cpuPriority,
-      args: ["-v", "error", ...buildFfmpegRemuxArgs({ input: "pipe:0", output: temporaryPath, audioRelIndex: selection.audioRelIndex, reproducible: true })]
-    }, { tailBytes: selection.tailBytes, highWaterMark: STREAM_PIPELINE_HIGH_WATER_MARK }, request.timeoutMs, request.onExtractorOutput));
+    const affinity = acquireAffinitySlot();
+    const isStoredArchive = video.compressionMethod === 0;
+    const useDirectPipe = selection.tailBytes === 0 && Number.isFinite(selection.seconds) && selection.seconds > 0;
+    let progressTimer: NodeJS.Timeout | null = null;
+    let progressPolling = false;
+    if (useDirectPipe && video.size > 0 && request.onProgressPercent) {
+      const reportProgress = request.onProgressPercent;
+      const tempLongPath = toWindowsLongPathIfNeeded(temporaryPath);
+      progressTimer = setInterval(() => {
+        if (progressPolling) return;
+        progressPolling = true;
+        void fs.stat(tempLongPath).then((stat) => {
+          const percent = Math.min(99, Math.floor((stat.size / video.size) * 100));
+          if (percent > 0) reportProgress(percent);
+        }, () => {}).finally(() => {
+          progressPolling = false;
+        });
+      }, DIRECT_PIPE_PROGRESS_POLL_MS);
+      progressTimer.unref?.();
+    }
+    let run: PipelineRun;
+    try {
+      run = await measureStep(timings, "streamMs", () => runPipeline(request, printArguments(request, password, video.name, isStoredArchive ? affinity.mask : undefined), {
+        command: tooling.ffmpeg,
+        cpuPriority: request.cpuPriority,
+        affinityMask: affinity.mask,
+        args: ["-v", "error", ...buildFfmpegRemuxArgs({ input: "pipe:0", output: temporaryPath, audioRelIndex: selection.audioRelIndex, reproducible: true })]
+      }, { tailBytes: selection.tailBytes, highWaterMark: STREAM_PIPELINE_HIGH_WATER_MARK, directPipe: useDirectPipe }, request.timeoutMs, request.onExtractorOutput));
+    } finally {
+      if (progressTimer) clearInterval(progressTimer);
+      affinity.release();
+    }
     if (run.timedOut) {
       outcome = "timeout";
       return failed("Zeitüberschreitung");
@@ -402,7 +482,12 @@ export async function extractVideoWithSingleAudioTrack(request: StreamedExtracti
       if (run.sourceCode === 3) outcome = "crc_error";
       return failed(`Entpacker Code ${String(run.sourceCode)} ${lastMessage(run.sourceError)}`);
     }
-    if (run.transfer.bytes !== video.size || run.transfer.delivered !== video.size) {
+    if (run.transfer.directPipe) {
+      const staged = await fs.stat(toWindowsLongPathIfNeeded(temporaryPath)).catch(() => null);
+      if (!staged || staged.size <= 0) {
+        return failed("bereinigte Ausgabe ist leer");
+      }
+    } else if (run.transfer.bytes !== video.size || run.transfer.delivered !== video.size) {
       return failed(`${run.transfer.delivered} von ${video.size} Bytes verarbeitet`);
     }
     request.onPhase?.("verify_output");
@@ -421,7 +506,7 @@ export async function extractVideoWithSingleAudioTrack(request: StreamedExtracti
     }
     const stat = await fs.stat(toWindowsLongPathIfNeeded(outputPath), { bigint: true });
     outcome = "success";
-    request.onLog("INFO", `Tonspur beim Entpacken bereinigt: archive=${archiveName}, Datei=${path.basename(video.name)}, Spur=${selection.audioRelIndex}, Spuren=${selection.audioLanguages.join(",")}, Archivinhalt=${video.size}, geschrieben=${stat.size}, ${describeTimings(timings)}`);
+    request.onLog("INFO", `Tonspur beim Entpacken bereinigt: archive=${archiveName}, Datei=${path.basename(video.name)}, Spur=${selection.audioRelIndex}, Spuren=${selection.audioLanguages.join(",")}, Archivinhalt=${video.size}, geschrieben=${stat.size}, directPipe=${run.transfer.directPipe === true}, ${describeTimings(timings)}`);
     return {
       password,
       outputPath,

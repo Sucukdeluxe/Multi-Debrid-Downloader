@@ -23,11 +23,28 @@ export function toolCpuBudgetPercent(priority?: string): number {
   return CPU_BUDGET_PERCENT[normalizeToolCpuPriority(priority)];
 }
 
-export function toolOsPriority(priority?: string, downloads: DownloadsWritingState = getDownloadsWritingState()): number {
+export function toolOsPriority(priority?: string, _downloads: DownloadsWritingState = getDownloadsWritingState()): number {
   const level = normalizeToolCpuPriority(priority);
   if (level === "low") return os.constants.priority.PRIORITY_LOW;
-  if (level === "high" && downloads === "idle") return os.constants.priority.PRIORITY_NORMAL;
+  if (level === "high") return os.constants.priority.PRIORITY_NORMAL;
   return os.constants.priority.PRIORITY_BELOW_NORMAL;
+}
+
+export function resolveToolDiskPriority(request: ToolPriorityRequest): WinIoPriorityOptions {
+  if (request.ioPriority !== undefined || request.pagePriority !== undefined) {
+    return {
+      ioPriority: request.ioPriority,
+      pagePriority: request.pagePriority,
+      affinityMask: request.affinityMask
+    };
+  }
+  if (request.cpuPriority !== undefined) {
+    const level = normalizeToolCpuPriority(request.cpuPriority);
+    return level === "low"
+      ? { ioPriority: "low", pagePriority: 2, affinityMask: request.affinityMask }
+      : { ioPriority: "normal", pagePriority: 5, affinityMask: request.affinityMask };
+  }
+  return request.affinityMask !== undefined ? { affinityMask: request.affinityMask } : {};
 }
 
 function applyCpuPriority(pid: number, tool: RunningTool): void {
@@ -41,14 +58,15 @@ function applyCpuPriority(pid: number, tool: RunningTool): void {
   }
 }
 
-function applyDiskPriority(pid: number, { ioPriority, pagePriority }: ToolPriorityRequest): void {
-  if (ioPriority === undefined && pagePriority === undefined) return;
-  void applyProcessIoAndPagePriority(pid, { ioPriority, pagePriority });
+function applyDiskPriority(pid: number, request: ToolPriorityRequest): void {
+  const resolved = resolveToolDiskPriority(request);
+  if (resolved.ioPriority === undefined && resolved.pagePriority === undefined && resolved.affinityMask === undefined) return;
+  void applyProcessIoAndPagePriority(pid, resolved);
 }
 
 export function trackRunningTool(pid: number | undefined, request: ToolPriorityRequest): void {
   if (!pid || pid <= 0 || runningTools.has(pid)) return;
-  if (request.cpuPriority === undefined && request.ioPriority === undefined && request.pagePriority === undefined) return;
+  if (request.cpuPriority === undefined && request.ioPriority === undefined && request.pagePriority === undefined && request.affinityMask === undefined) return;
   const tool: RunningTool = { request, osPriority: null };
   runningTools.set(pid, tool);
   applyCpuPriority(pid, tool);
@@ -62,8 +80,31 @@ export function releaseRunningTool(pid: number | undefined): void {
 export function changeRunningToolCpuPriority(pid: number | undefined, cpuPriority: string): void {
   const tool = pid ? runningTools.get(pid) : undefined;
   if (!pid || !tool) return;
+  const prevDisk = resolveToolDiskPriority(tool.request);
   tool.request = { ...tool.request, cpuPriority };
   applyCpuPriority(pid, tool);
+  if (tool.request.ioPriority === undefined && tool.request.pagePriority === undefined) {
+    const nextDisk = resolveToolDiskPriority(tool.request);
+    if (prevDisk.ioPriority !== nextDisk.ioPriority || prevDisk.pagePriority !== nextDisk.pagePriority) {
+      applyDiskPriority(pid, tool.request);
+    }
+  }
+}
+
+export async function healProcessPriority(pid: number = process.pid): Promise<{ cpuHealed: boolean; diskHealed: boolean }> {
+  if (process.platform !== "win32" || !Number.isInteger(pid) || pid <= 0) {
+    return { cpuHealed: false, diskHealed: false };
+  }
+  let cpuHealed = false;
+  try {
+    if (os.getPriority(pid) > os.constants.priority.PRIORITY_NORMAL) {
+      os.setPriority(pid, os.constants.priority.PRIORITY_NORMAL);
+      cpuHealed = true;
+    }
+  } catch {
+  }
+  const diskHealed = await applyProcessIoAndPagePriority(pid, { ioPriority: "normal", pagePriority: 5 });
+  return { cpuHealed, diskHealed };
 }
 
 export function runningToolCount(): number {

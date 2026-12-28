@@ -157,7 +157,7 @@ import { forgetVerifiedExtractionOutput, forgetVerifiedExtractionOutputs, isExtr
 import { classifyDiskError } from "./fs-error";
 import { listBlockingPaths, retryFsOp, rmdirWithRetry, rmWithRetry, toWindowsLongPathIfNeeded, unlinkWithRetry } from "./fs-retry";
 import { ExtractionLimiter } from "./extraction-limiter";
-import type { AudioCleanupDuringExtraction, CleanedVideo } from "./streamed-audio-cleanup";
+import { StreamedAudioSkipCache, type AudioCleanupDuringExtraction, type CleanedVideo } from "./streamed-audio-cleanup";
 import { processVideoFile, resolveVideoTooling, stripDualLangMarker, hasDualLangMarker, isRemuxableVideoFile, type GermanAudioMode, type VideoProcessResult } from "./video-processor";
 import { logger } from "./logger";
 import { getRecentRotationEvents, runWithRotationItemSink, setRotationEventListener } from "./account-rotation-log";
@@ -391,19 +391,9 @@ const LARGE_BINARY_FILE_RE = /\.(?:part\d+\.rar|rar|r\d{2,3}|zip(?:\.\d+)?|7z(?:
 
 const KNOWN_SMALL_FILE_RE = /\.(?:sfv|nfo|nzb|md5|sha1|sha256|crc|txt|url|lnk|srr)$/i;
 
-const BONUS_DIR_NORMALIZED_PATTERNS = [
-  "extras", "extra", "bonus", "featurettes", "featurette",
-  "specials", "specialfeatures",
-  "behindthescenes", "deletedscenes", "deletedscene",
-  "makingof", "outtakes", "trailers", "interviews", "documentaries",
-  "alternateending", "gagreel"
-];
+const BONUS_DIR_RE = /(?:^|[._\-\s]|\d)(?:extras?|bonus(?:es)?|featurettes?|specials|special[._\-\s]?features?|behind[._\-\s]?the[._\-\s]?scenes|deleted[._\-\s]?scenes?|making[._\-\s]?of|outtakes?|trailers?|interviews?|documentaries|alternate[._\-\s]?ending|gag[._\-\s]?reel)(?:[._\-\s]|$)/i;
 
 const BONUS_FILENAME_RE = /(?:^|[._\-\s])(?:making[._\-\s]?of|behind[._\-\s]?the[._\-\s]?scenes|deleted[._\-\s]?scene|alternate[._\-\s]?ending|gag[._\-\s]?reel|featurette|outtakes?|bloopers?|interview|extended[._\-\s]?scene|exclusive[._\-\s]?scene|inside[._\-\s]?e\d+|making[._\-\s]?of[._\-\s]?e\d+)(?:[._\-\s]|$)/i;
-
-function normalizeBonusSegment(segment: string): string {
-  return String(segment || "").toLowerCase().replace(/[._\-\s]+/g, "");
-}
 
 function isInsideBonusDir(filePath: string, packageDir: string): boolean {
   if (!filePath || !packageDir) return false;
@@ -414,10 +404,8 @@ function isInsideBonusDir(filePath: string, packageDir: string): boolean {
     const resolvedCurrent = path.resolve(current);
     if (resolvedCurrent === root) return false;
     if (!isPathInsideDir(current, packageDir)) return false;
-    const normalized = normalizeBonusSegment(path.basename(current));
-    for (const pattern of BONUS_DIR_NORMALIZED_PATTERNS) {
-      if (normalized.includes(pattern)) return true;
-    }
+    const dirName = path.basename(current);
+    if (!extractEpisodeToken(dirName) && BONUS_DIR_RE.test(dirName)) return true;
     const parent = path.dirname(current);
     if (!parent || parent === current) break;
     current = parent;
@@ -2646,6 +2634,7 @@ export class DownloadManager extends EventEmitter {
   private archiveFollowUps = new Map<string, { pkg: PackageEntry; controller: AbortController; work: ArchiveFollowUp }>();
 
   private audioAttemptsByPackage = new Map<string, Set<string>>();
+  private streamedAudioSkipCaches = new Map<string, StreamedAudioSkipCache>();
 
   private libraryTransfers = new LibraryTransfers({
     enqueue: (packageId, operation) => this.chainPackageFileOp(packageId, operation)
@@ -5667,6 +5656,7 @@ export class DownloadManager extends EventEmitter {
     this.packageDiskRetryAfterByPackage.clear();
     this.failedAudioStripPathsByPackage.clear();
     this.audioAttemptsByPackage.clear();
+    this.streamedAudioSkipCaches.clear();
     this.archiveFollowUps.clear();
     this.providerFailures.clear();
     this.packagePostProcessQueue = Promise.resolve();
@@ -8054,9 +8044,19 @@ export class DownloadManager extends EventEmitter {
     if (!this.settings.keepGermanAudioOnly || !pkg.extractDir) {
       return undefined;
     }
+    let skipCache = this.streamedAudioSkipCaches.get(pkg.id);
+    if (!skipCache) {
+      skipCache = new StreamedAudioSkipCache();
+      this.streamedAudioSkipCaches.set(pkg.id, skipCache);
+      for (const oldest of this.streamedAudioSkipCaches.keys()) {
+        if (this.streamedAudioSkipCaches.size <= 500) break;
+        this.streamedAudioSkipCaches.delete(oldest);
+      }
+    }
     return {
       mode: this.settings.germanAudioMode === "first" ? "first" : "tag",
       resolveFinalName: (relativePath, size) => this.predictAudioStripFileName(pkg, relativePath, size),
+      skipCache,
       onCleaned: (video) => {
         this.audioCleanedDuringExtraction.set(audioCleanupKey(video), video);
         for (const oldest of this.audioCleanedDuringExtraction.keys()) {
@@ -9897,6 +9897,7 @@ export class DownloadManager extends EventEmitter {
     this.runCompletedPackages.delete(packageId);
     this.failedAudioStripPathsByPackage.delete(packageId);
     this.audioAttemptsByPackage.delete(packageId);
+    this.streamedAudioSkipCaches.delete(packageId);
 
     pkg.status = "queued";
     pkg.cancelled = false;
@@ -10003,6 +10004,7 @@ export class DownloadManager extends EventEmitter {
       this.historyRecordedPackages.delete(pkgId);
       this.failedAudioStripPathsByPackage.delete(pkgId);
       this.audioAttemptsByPackage.delete(pkgId);
+      this.streamedAudioSkipCaches.delete(pkgId);
 
       const pkg = this.session.packages[pkgId];
       if (pkg) {
@@ -14832,6 +14834,7 @@ export class DownloadManager extends EventEmitter {
     this.runCompletedPackages.delete(packageId);
     this.failedAudioStripPathsByPackage.delete(packageId);
     this.audioAttemptsByPackage.delete(packageId);
+    this.streamedAudioSkipCaches.delete(packageId);
     if (!this.finalizedPackageResults.has(this.packageResultKey(packageId, resultGeneration))) {
       this.runPackageIds.delete(packageId);
       this.releaseRunsFromPackage(packageId);

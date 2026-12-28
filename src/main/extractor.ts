@@ -21,7 +21,7 @@ import { isSystemError, RAR_VOLUME_NAME_RE, RarRepairScope, type RarRepair, type
 import { describeRarSet, hasFailedRepair } from "./rar-repair-memory";
 import { checkRarVolumeCrc } from "./rar-volume-integrity";
 import { crc32Buffer } from "./integrity";
-import { describeSkippedAudioCleanup, extractVideoWithSingleAudioTrack, type AudioCleanupDuringExtraction } from "./streamed-audio-cleanup";
+import { describeSkippedAudioCleanup, extractVideoWithSingleAudioTrack, StreamedAudioSkipCache, type AudioCleanupDuringExtraction } from "./streamed-audio-cleanup";
 import { ArchiveProgress, createProgressParser, mapBatchPercent, NestedProgressGroup, type ArchiveProgressState, type NestedArchive } from "./extraction-progress";
 import { rmdirWithRetry, rmWithRetry, toWindowsLongPathIfNeeded } from "./fs-retry";
 
@@ -4990,6 +4990,7 @@ async function runPackageExtraction(options: ExtractOptions, slots: ExtractionRu
     if (options.audioCleanup) emitExtractLog(options.onLog, "INFO", describeSkippedAudioCleanup(archivePath, reason));
     return null;
   };
+  const localAudioSkipCache = options.audioCleanup ? (options.audioCleanup.skipCache ?? new StreamedAudioSkipCache()) : undefined;
   const extractWithAudioCleanup = async (
     archivePath: string,
     stagingDir: string,
@@ -4999,7 +5000,9 @@ async function runPackageExtraction(options: ExtractOptions, slots: ExtractionRu
     progress: ArchiveProgress
   ): Promise<string | null> => {
     if (!options.audioCleanup) return null;
-    const audioCleanup = options.audioCleanup;
+    const audioCleanup: AudioCleanupDuringExtraction = options.audioCleanup.skipCache
+      ? options.audioCleanup
+      : { ...options.audioCleanup, skipCache: localAudioSkipCache };
     const notUsed = (reason: string): null => logUnusedAudioCleanup(archivePath, reason);
     if (!isRarArchivePath(archivePath)) return notUsed("kein RAR-Archiv");
     if (packageNeedsFlatMode) return notUsed("flacher Entpackmodus");
@@ -5009,6 +5012,12 @@ async function runPackageExtraction(options: ExtractOptions, slots: ExtractionRu
       return notUsed(`Rar.exe oder UnRAR.exe nicht gefunden, Entpacker=${path.basename(command)}`);
     }
     const parsePercent = createProgressParser();
+    let maxPercent = -1;
+    const reportPercent = (percent: number): void => {
+      if (!Number.isFinite(percent) || percent <= maxPercent) return;
+      maxPercent = percent;
+      progress.report(percent);
+    };
     const streamed = await extractVideoWithSingleAudioTrack({
       command,
       switches: externalExtractorSupportsPerfFlags && shouldUseExtractorPerformanceFlags()
@@ -5030,8 +5039,9 @@ async function runPackageExtraction(options: ExtractOptions, slots: ExtractionRu
       terminate: killProcessTree,
       onExtractorOutput: (text) => {
         const percent = parsePercent(text);
-        if (percent !== null) progress.report(percent);
+        if (percent !== null) reportPercent(percent);
       },
+      onProgressPercent: reportPercent,
       onPhase: (phase) => progress.enter(phase),
       onLog: (level, message) => emitExtractLog(options.onLog, level, message),
       beginAttempt: (password) => {

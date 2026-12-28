@@ -7,7 +7,13 @@ import { extractPackageArchives, type ExtractOptions } from "../src/main/extract
 import { streamedCleanupStepTimeoutMs, type CleanedVideo } from "../src/main/streamed-audio-cleanup";
 import { createArchive, createMovie, describeMovie, mediaToolsAvailable } from "./support/dual-audio-archive";
 
-const faults = vi.hoisted(() => ({ hangingListing: false, verifyTimeouts: 0, verifyRuns: 0, streams: 0 }));
+const faults = vi.hoisted(() => ({
+  hangingListing: false,
+  verifyTimeouts: 0,
+  verifyRuns: 0,
+  streams: 0,
+  streamAffinities: [] as Array<{ source?: number; target?: number }>
+}));
 
 vi.mock("../src/main/video-processor", async (importActual) => {
   const actual = await importActual<typeof import("../src/main/video-processor")>();
@@ -30,7 +36,10 @@ vi.mock("../src/main/process-host", async (importActual) => {
       ? actual.execFileHosted(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], options, callback)
       : actual.execFileHosted(file, args, options, callback)) as typeof actual.execFileHosted,
     spawnHostedPipeline: ((source, target, options) => {
-      if (target.args.includes("-map")) faults.streams += 1;
+      if (target.args.includes("-map")) {
+        faults.streams += 1;
+        faults.streamAffinities.push({ source: source.affinityMask, target: target.affinityMask });
+      }
       return actual.spawnHostedPipeline(source, target, options);
     }) as typeof actual.spawnHostedPipeline
   };
@@ -60,6 +69,7 @@ afterAll(() => {
 
 beforeEach(() => {
   Object.assign(faults, { hangingListing: false, verifyTimeouts: 0, verifyRuns: 0, streams: 0 });
+  faults.streamAffinities.length = 0;
 });
 
 afterEach(() => {
@@ -107,7 +117,7 @@ describe.skipIf(!mediaToolsAvailable)("use of the audio cleanup while extracting
     expect(audioTracks(path.join(dirs.targetDir, MOVIE))).toBe(1);
     expect(audioTracks(path.join(dirs.targetDir, sample))).toBe(2);
     expect(attempt.summaries()).toEqual([
-      expect.stringMatching(/^Tonspur beim Entpacken bereinigt: archive=film\.rar, .*listMs=\d+, probeMs=\d+, streamMs=\d+, verifyMs=\d+$/)
+      expect.stringMatching(/^Tonspur beim Entpacken bereinigt: archive=film\.rar, .*directPipe=true, listMs=\d+, probeMs=\d+, streamMs=\d+, verifyMs=\d+$/)
     ]);
   }, 60_000);
 
@@ -167,5 +177,23 @@ describe.skipIf(!mediaToolsAvailable)("use of the audio cleanup while extracting
     expect(attempt.summaries().filter(line => line.includes("archive=b.zip"))).toEqual([
       "Tonspur-Bereinigung beim Entpacken nicht genutzt: archive=b.zip, Grund=kein RAR-Archiv"
     ]);
+  }, 60_000);
+
+  it("pins both Rar p and ffmpeg to the same core for -m0 store archives, and only ffmpeg for compressed -m3 archives", async () => {
+    const storeDirs = workspace();
+    createArchive(path.join(storeDirs.packageDir, "store.rar"), shared, [MOVIE], ["-m0"]);
+    expect(await run(storeDirs).result).toMatchObject({ extracted: 1, failed: 0 });
+
+    const compDirs = workspace();
+    createArchive(path.join(compDirs.packageDir, "comp.rar"), shared, [MOVIE], ["-m3"]);
+    expect(await run(compDirs).result).toMatchObject({ extracted: 1, failed: 0 });
+
+    expect(faults.streamAffinities).toHaveLength(2);
+    if (process.platform === "win32" && os.cpus().length >= 2) {
+      expect(faults.streamAffinities[0].target).toBeGreaterThan(0);
+      expect(faults.streamAffinities[0].source).toBe(faults.streamAffinities[0].target);
+      expect(faults.streamAffinities[1].target).toBeGreaterThan(0);
+      expect(faults.streamAffinities[1].source).toBeUndefined();
+    }
   }, 60_000);
 });

@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { extractPackageArchives, type ExtractOptions } from "../src/main/extractor";
 import { isVerifiedExtractionOutput } from "../src/main/extraction-output";
-import { parseRarListing, type AudioCleanupDuringExtraction, type CleanedVideo } from "../src/main/streamed-audio-cleanup";
+import { parseRarListing, StreamedAudioSkipCache, type AudioCleanupDuringExtraction, type CleanedVideo } from "../src/main/streamed-audio-cleanup";
 import { processVideoFile } from "../src/main/video-processor";
 import { createArchive, createMovie, describeMovie, mediaToolsAvailable, packetHash } from "./support/dual-audio-archive";
 
@@ -97,6 +97,31 @@ it("reads names, sizes and times from localized archive listings", () => {
     { name: "Ordner\\Film: Teil.mkv", size: 154801622, modifiedAt: new Date(2026, 11, 23, 4, 27, 56, 865) },
     { name: "info.nfo", size: 9, modifiedAt: null }
   ]);
+});
+
+it("reads RAR compression methods (-m0 vs -m3) across German and English listings", () => {
+  const listing = [
+    "        Name: store.mkv", "         Art: Datei", "       Größe: 1000", " Gepackt mit: RAR 5.0(v50) -m0 -md=128k", "",
+    "        Name: comp.mkv", "        Type: File", "        Size: 1000", " Compression: RAR 5.0(v50) -m3 -md=128k", ""
+  ].join("\r\n");
+  expect(parseRarListing(listing)).toEqual([
+    { name: "store.mkv", size: 1000, modifiedAt: null, compressionMethod: 0 },
+    { name: "comp.mkv", size: 1000, modifiedAt: null, compressionMethod: 3 }
+  ]);
+});
+
+it("arms StreamedAudioSkipCache only after 2 consecutive identical trailing-metadata skips", () => {
+  const cache = new StreamedAudioSkipCache();
+  expect(cache.getCachedReason()).toBeNull();
+  cache.recordTrailingMetadataSkip("Kapitel oder Verzeichnis stehen am Ende der Videodatei");
+  expect(cache.getCachedReason()).toBeNull();
+  cache.resetStreak();
+  cache.recordTrailingMetadataSkip("Kapitel oder Verzeichnis stehen am Ende der Videodatei");
+  expect(cache.getCachedReason()).toBeNull();
+  cache.recordTrailingMetadataSkip("Angaben am Ende der Videodatei sind nicht zwischenspeicherbar");
+  expect(cache.getCachedReason()).toBeNull();
+  cache.recordTrailingMetadataSkip("Angaben am Ende der Videodatei sind nicht zwischenspeicherbar");
+  expect(cache.getCachedReason()).toBe("Angaben am Ende der Videodatei sind nicht zwischenspeicherbar");
 });
 
 describe.skipIf(!mediaToolsAvailable)("audio cleanup while extracting", () => {
@@ -366,5 +391,61 @@ describe.skipIf(!mediaToolsAvailable)("audio cleanup while extracting", () => {
     expect(await attempt.result).toMatchObject({ extracted: 1, failed: 0 });
     expect(cleaned).toEqual([]);
     expect(audioLanguages(path.join(dirs.targetDir, MOVIE))).toEqual(["eng", "ger"]);
+  }, 60_000);
+
+  it("caches trailing-metadata skips per package after 2 consecutive skips so remaining episodes skip listing and probing", async () => {
+    const dirs = workspace();
+    const src = path.join(shared, "chapters-at-end");
+    for (const ep of ["ep01.rar", "ep02.rar", "ep03.rar"]) {
+      createArchive(path.join(dirs.packageDir, ep), src, [MOVIE], ["-m0"]);
+    }
+    const skipCache = new StreamedAudioSkipCache();
+    const attempt = run(dirs, {
+      maxParallel: 1,
+      audioCleanup: { mode: "tag", resolveFinalName: () => MOVIE, onCleaned: () => {}, skipCache }
+    });
+    expect(await attempt.result).toMatchObject({ extracted: 3, failed: 0 });
+    const skipLines = attempt.log.filter(line => line.includes("Tonspur-Bereinigung beim Entpacken nicht genutzt"));
+    expect(skipLines).toHaveLength(3);
+    expect(skipLines[0]).not.toContain("(Paket-Cache)");
+    expect(skipLines[1]).not.toContain("(Paket-Cache)");
+    expect(skipLines[2]).toContain("(Paket-Cache)");
+    expect(skipLines[2]).toContain("listMs=0, probeMs=0, streamMs=0, verifyMs=0");
+  }, 60_000);
+
+  it("uses directPipe=true when tailBytes === 0, directPipe=false when tailBytes > 0, and reports live progress", async () => {
+    const directDirs = workspace();
+    createArchive(path.join(directDirs.packageDir, "direct.rar"), path.join(shared, "ffmpeg"), [MOVIE], ["-m0"]);
+    const percents: number[] = [];
+    const directRun = run(directDirs, {
+      onProgress: (update) => {
+        if (typeof update.archivePercent === "number" && update.archivePercent > 0) {
+          percents.push(update.archivePercent);
+        }
+      }
+    });
+    expect(await directRun.result).toMatchObject({ extracted: 1, failed: 0 });
+    expect(directRun.cleaned).toHaveLength(1);
+    expect(directRun.log.some(line => line.includes("Tonspur beim Entpacken bereinigt") && line.includes("directPipe=true"))).toBe(true);
+    expect(percents.length).toBeGreaterThan(0);
+
+    const tailDirs = workspace();
+    createArchive(path.join(tailDirs.packageDir, "tail.rar"), path.join(shared, "tags-at-end"), [MOVIE], ["-m0"]);
+    const tailRun = run(tailDirs);
+    expect(await tailRun.result).toMatchObject({ extracted: 1, failed: 0 });
+    expect(tailRun.cleaned).toHaveLength(1);
+    expect(tailRun.log.some(line => line.includes("Tonspur beim Entpacken bereinigt") && line.includes("directPipe=false"))).toBe(true);
+
+    vi.stubEnv("MDD_DISABLE_DIRECT_PIPE", "1");
+    try {
+      const disabledDirs = workspace();
+      createArchive(path.join(disabledDirs.packageDir, "disabled.rar"), path.join(shared, "ffmpeg"), [MOVIE], ["-m0"]);
+      const disabledRun = run(disabledDirs);
+      expect(await disabledRun.result).toMatchObject({ extracted: 1, failed: 0 });
+      expect(disabledRun.cleaned).toHaveLength(1);
+      expect(disabledRun.log.some(line => line.includes("Tonspur beim Entpacken bereinigt") && line.includes("directPipe=false"))).toBe(true);
+    } finally {
+      vi.stubEnv("MDD_DISABLE_DIRECT_PIPE", "");
+    }
   }, 60_000);
 });

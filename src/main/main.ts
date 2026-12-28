@@ -12,8 +12,9 @@ import { APP_NAME } from "./constants";
 import { extractHttpLinksFromText } from "./utils";
 import { cleanupStaleSubstDrives, shutdownDaemon } from "./extractor";
 import { shutdownWinIoPriorityHelper } from "./win-io-priority";
-import { shutdownProxyDownloadWorker } from "./proxy-download-host";
+import { registerProxyWorkerPidHook, shutdownProxyDownloadWorker } from "./proxy-download-host";
 import { pinProcessWorkingSet } from "./working-set";
+import { healProcessPriority } from "./tool-priority";
 import { revealHistoryEntry } from "./history-reveal";
 import { DEV_SERVER_URL } from "./dev-server-url";
 import { resolveAppIconPath } from "./app-icon";
@@ -1390,6 +1391,12 @@ app.whenReady().then(async () => {
   controller = new AppController();
   runtimePerformance.start((sample, short) => logger.warn(formatMainThreadStall(sample, runtimePerformance.snapshot().blockingOperations, short)));
   installBlockingIoMonitor(runtimePerformance);
+  void healProcessPriority(process.pid).then(({ cpuHealed }) => {
+    if (cpuHealed) logger.info(`Prozesspriorität auf Normal korrigiert (pid=${process.pid})`);
+  }).catch(() => {});
+  registerProxyWorkerPidHook((pid) => {
+    void healProcessPriority(pid).catch(() => {});
+  });
   void pinProcessWorkingSet(process.pid).catch((error) => {
     logger.warn(`Working-Set-Pinning übersprungen: ${String(error)}`);
   });

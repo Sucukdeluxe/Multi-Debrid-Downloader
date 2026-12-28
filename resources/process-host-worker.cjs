@@ -5,7 +5,9 @@ const stream = require('node:stream');
 const DEFAULT_PIPE_HIGH_WATER_MARK = 1024 * 1024;
 const MIN_PIPE_HIGH_WATER_MARK = 64 * 1024;
 const MAX_PIPE_HIGH_WATER_MARK = 4 * 1024 * 1024;
-const DEFAULT_CORK_BATCH_BYTES = 512 * 1024;
+const DEFAULT_COALESCE_BATCH_BYTES = 512 * 1024;
+const STREAM_COALESCE_FLUSH_MS = 4;
+const PROBE_COALESCE_FLUSH_MS = 1;
 
 if (typeof stream.setDefaultHighWaterMark === 'function') {
   stream.setDefaultHighWaterMark(false, DEFAULT_PIPE_HIGH_WATER_MARK);
@@ -43,7 +45,34 @@ function spawn({ id, command, args, options, rawStdout = false }) {
   });
 }
 
-function pipeline({ id, sourceId, targetId, source, target, headBytes, tailBytes, stopSourceWithTarget, highWaterMark }) {
+function pipeline({ id, sourceId, targetId, source, target, headBytes, tailBytes, stopSourceWithTarget, highWaterMark, directPipe }) {
+  const useDirectPipe = directPipe === true
+    && process.env.MDD_DISABLE_DIRECT_PIPE !== '1'
+    && headBytes === 0
+    && tailBytes === 0
+    && !stopSourceWithTarget;
+  if (useDirectPipe) {
+    spawn({ id: sourceId, command: source.command, args: source.args, options: { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }, rawStdout: true });
+    const producer = children.get(sourceId);
+    let reported = false;
+    const reportDirect = () => {
+      if (reported) return;
+      reported = true;
+      post({ type: 'pipeline', id, bytes: 0, delivered: 0, head: new Uint8Array(0), tail: new Uint8Array(0), directPipe: true });
+    };
+    if (!producer?.stdout) {
+      spawn({ id: targetId, command: target.command, args: target.args, options: { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] } });
+      reportDirect();
+      return;
+    }
+    producer.stdout.on('error', () => {});
+    spawn({ id: targetId, command: target.command, args: target.args, options: { windowsHide: true, stdio: [producer.stdout, 'pipe', 'pipe'] } });
+    try {
+      producer.stdout.destroy();
+    } catch {}
+    producer.on('close', reportDirect);
+    return;
+  }
   const hwm = normalizeHighWaterMark(highWaterMark);
   const previousHwm = typeof stream.getDefaultHighWaterMark === 'function' ? stream.getDefaultHighWaterMark(false) : DEFAULT_PIPE_HIGH_WATER_MARK;
   if (typeof stream.setDefaultHighWaterMark === 'function' && hwm !== previousHwm) {
@@ -59,7 +88,10 @@ function pipeline({ id, sourceId, targetId, source, target, headBytes, tailBytes
   }
   const producer = children.get(sourceId);
   const consumer = children.get(targetId);
-  const batchBytes = Math.max(MIN_PIPE_HIGH_WATER_MARK, Math.min(DEFAULT_CORK_BATCH_BYTES, Math.floor(hwm / 2)));
+  const batchBytes = stopSourceWithTarget
+    ? MIN_PIPE_HIGH_WATER_MARK
+    : Math.max(MIN_PIPE_HIGH_WATER_MARK, Math.min(DEFAULT_COALESCE_BATCH_BYTES, Math.floor(hwm / 2)));
+  const flushDelayMs = stopSourceWithTarget ? PROBE_COALESCE_FLUSH_MS : STREAM_COALESCE_FLUSH_MS;
   const head = [];
   const tail = [];
   let headSize = 0;
@@ -68,30 +100,47 @@ function pipeline({ id, sourceId, targetId, source, target, headBytes, tailBytes
   let delivered = 0;
   let accepting = Boolean(consumer?.stdin);
   let reported = false;
-  let corked = false;
-  let corkedBytes = 0;
-  let flushHandle = null;
+  let backpressured = false;
+  let pending = [];
+  let pendingBytes = 0;
+  let flushTimer = null;
 
-  const flushCork = () => {
-    if (flushHandle !== null) {
-      clearImmediate(flushHandle);
-      flushHandle = null;
+  const clearFlushTimer = () => {
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
     }
-    if (!corked) return;
-    corked = false;
-    corkedBytes = 0;
-    try {
-      if (consumer?.stdin && !consumer.stdin.destroyed) {
-        consumer.stdin.uncork();
-      }
-    } catch {}
+  };
+
+  const flushPending = () => {
+    clearFlushTimer();
+    if (!accepting || pendingBytes === 0) {
+      pending.length = 0;
+      pendingBytes = 0;
+      return true;
+    }
+    if (!consumer?.stdin || consumer.stdin.destroyed) {
+      pending.length = 0;
+      pendingBytes = 0;
+      return false;
+    }
+    const payload = pending.length === 1 ? pending[0] : Buffer.concat(pending, pendingBytes);
+    pending.length = 0;
+    pendingBytes = 0;
+    delivered += payload.length;
+    const ok = consumer.stdin.write(payload);
+    if (!ok) {
+      backpressured = true;
+      producer.stdout.pause();
+    }
+    return ok;
   };
 
   const report = () => {
     if (reported) return;
     reported = true;
     const joinedTail = Buffer.concat(tail);
-    post({ type: 'pipeline', id, bytes, delivered, head: new Uint8Array(Buffer.concat(head)), tail: new Uint8Array(joinedTail.subarray(Math.max(0, joinedTail.length - tailBytes))) });
+    post({ type: 'pipeline', id, bytes, delivered, head: new Uint8Array(Buffer.concat(head)), tail: new Uint8Array(joinedTail.subarray(Math.max(0, joinedTail.length - tailBytes))), directPipe: false });
   };
   if (!producer?.stdout) {
     consumer?.stdin?.end();
@@ -101,7 +150,10 @@ function pipeline({ id, sourceId, targetId, source, target, headBytes, tailBytes
   const stopDelivery = () => {
     if (!accepting) return;
     accepting = false;
-    flushCork();
+    backpressured = false;
+    clearFlushTimer();
+    pending.length = 0;
+    pendingBytes = 0;
     if (stopSourceWithTarget) producer.kill();
     producer.stdout.resume();
   };
@@ -118,28 +170,23 @@ function pipeline({ id, sourceId, targetId, source, target, headBytes, tailBytes
       while (tailSize - tail[0].length >= tailBytes) tailSize -= tail.shift().length;
     }
     if (!accepting) return;
-    delivered += chunk.length;
-    if (!corked) {
-      corked = true;
-      consumer.stdin.cork();
-    }
-    const ok = consumer.stdin.write(chunk);
-    corkedBytes += chunk.length;
-    if (!ok) {
-      producer.stdout.pause();
-      flushCork();
-    } else if (corkedBytes >= batchBytes) {
-      flushCork();
-    } else if (flushHandle === null) {
-      flushHandle = setImmediate(flushCork);
+    pending.push(chunk);
+    pendingBytes += chunk.length;
+    if (backpressured) return;
+    if (pendingBytes >= batchBytes || (stopSourceWithTarget && delivered === 0)) {
+      flushPending();
+    } else if (flushTimer === null) {
+      flushTimer = setTimeout(flushPending, flushDelayMs);
     }
   });
   producer.stdout.on('end', () => {
-    flushCork();
-    if (accepting) consumer.stdin.end();
+    flushPending();
+    if (accepting && consumer?.stdin && !consumer.stdin.destroyed) consumer.stdin.end();
   });
   producer.stdout.on('error', () => {
-    flushCork();
+    clearFlushTimer();
+    pending.length = 0;
+    pendingBytes = 0;
   });
   producer.on('close', report);
   if (!consumer?.stdin) {
@@ -147,7 +194,10 @@ function pipeline({ id, sourceId, targetId, source, target, headBytes, tailBytes
     return;
   }
   consumer.stdin.on('drain', () => {
-    if (accepting) producer.stdout.resume();
+    if (!accepting) return;
+    backpressured = false;
+    if (pendingBytes > 0 && !flushPending()) return;
+    producer.stdout.resume();
   });
   consumer.stdin.on('error', stopDelivery);
   consumer.on('error', stopDelivery);
