@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import AdmZip from "adm-zip";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DownloadManager, buildAutoRenameBaseNameFromFoldersWithOptions, extractArchiveNameFromExtractorLogMessage, getAuthoritativeRealDebridTotal, getDiskWriteWaitReason, resolveArchiveItemsFromList, resolveOfflineArchiveItemsFromList, resolveUnrestrictTimeoutBudgetMs, runWithLimitedConcurrency } from "../src/main/download-manager";
+import { DownloadManager, buildAutoRenameBaseName, buildAutoRenameBaseNameFromFoldersWithOptions, decideAutoRenameBaseName, extractArchiveNameFromExtractorLogMessage, getAuthoritativeRealDebridTotal, getDiskWriteWaitReason, resolveArchiveItemsFromList, resolveOfflineArchiveItemsFromList, resolveUnrestrictTimeoutBudgetMs, runWithLimitedConcurrency } from "../src/main/download-manager";
 import { planDownloadCompletion, validateDownloadedFileCompletion } from "../src/main/download-completion";
 import { DiskReservationCoordinator } from "../src/main/disk-space";
 import { recordVerifiedExtractionOutput } from "../src/main/extraction-output";
@@ -1284,6 +1284,36 @@ describe("auto rename base selection", () => {
       "A.Million.Little.Things.S01E10.German.DL.Dubbed.720p.WEB.h264-GDR",
       { forceEpisodeForSeasonFolder: true }
     )).toBe("A.Million.Little.Things.S01E10.GERMAN.DUBBED.720p.WEB.h264-GDR");
+  });
+
+  it("ignores obfuscated episode subfolders like grp-show-s01e05-720p instead of downgrading clean release names", () => {
+    const pkgFolder = "Sample.Show.S01.GERMAN.720p.HDTV.x264-GRP";
+    const clean = "Sample.Show.S01E05.GERMAN.720p.HDTV.x264-GRP";
+    for (const sub of ["grp-show-s01e05-720p", "grp-show.s01e05-720p"]) {
+      expect(buildAutoRenameBaseName(sub, clean)).toBeNull();
+      expect(decideAutoRenameBaseName([sub, pkgFolder], `${clean}.mkv`, clean, sub, pkgFolder)).toEqual({
+        kind: "rename",
+        baseName: clean,
+        note: undefined
+      });
+      expect(decideAutoRenameBaseName([sub, pkgFolder], `${sub}.mkv`, sub, sub, pkgFolder)).toEqual({
+        kind: "rename",
+        baseName: clean,
+        note: undefined
+      });
+    }
+  });
+
+  it("skips renaming when a clean scene release would be downgraded to a plain or less-detailed groupless folder", () => {
+    const clean = "Sample.Show.S01E05.GERMAN.720p.HDTV.x264-GRP";
+    expect(decideAutoRenameBaseName(["Sample Show S01"], `${clean}.mkv`, clean, "Sample Show S01", "Sample Show S01")).toMatchObject({
+      kind: "skip",
+      reason: "source-better"
+    });
+    expect(decideAutoRenameBaseName(["grp-show-s01e05-720p-hdtv"], `${clean}.mkv`, clean, "grp-show-s01e05-720p-hdtv", "grp-show-s01e05-720p-hdtv")).toMatchObject({
+      kind: "skip",
+      reason: "source-better"
+    });
   });
 });
 

@@ -1612,10 +1612,10 @@ export function hasMeaningfulSeriesPrefix(name: string): boolean {
   return alphaChars >= 3;
 }
 
-export function looksLikeObfuscatedSceneFileName(name: string): boolean {
+function countSceneReleaseMarkers(name: string): number {
   const text = String(name || "").toLowerCase();
   if (!text) {
-    return true;
+    return 0;
   }
   let markers = 0;
   if (/(?:^|[._\-\s])(?:480|540|576|720|1080|1440|2160|4320)p(?:[._\-\s]|$)/.test(text)) markers += 1;
@@ -1623,7 +1623,15 @@ export function looksLikeObfuscatedSceneFileName(name: string): boolean {
   if (/(?:^|[._\-\s])(?:bluray|brrip|bdrip|webrip|web-?dl|web|hdtv|dvdrip|amazonhd|amzn|nflx|nf|hulu|dsnp)(?:[._\-\s]|$)/.test(text)) markers += 1;
   if (/(?:^|[._\-\s])(?:x264|x265|h264|h265|hevc|xvid|divx|avc)(?:[._\-\s]|$)/.test(text)) markers += 1;
   if (/(?:^|[._\-\s])(?:ac3|aac|dd5\.?1|dd51|dts|eac3|atmos|truehd|flac)(?:[._\-\s]|$)/.test(text)) markers += 1;
-  if (markers >= 2) {
+  return markers;
+}
+
+export function looksLikeObfuscatedSceneFileName(name: string): boolean {
+  const text = String(name || "").toLowerCase();
+  if (!text) {
+    return true;
+  }
+  if (countSceneReleaseMarkers(text) >= 2) {
     return false;
   }
   const dotCount = (text.match(/\./g) || []).length;
@@ -1992,7 +2000,8 @@ export function buildAutoRenameBaseName(folderName: string, sourceFileName: stri
   const isLegacy4sf4sjFolder = SCENE_RELEASE_FOLDER_RE.test(normalizedFolderName);
   const isSceneGroupFolder = hasSceneGroupSuffix(normalizedFolderName);
   const isCompleteEpisodeFolder = Boolean(extractEpisodeToken(normalizedFolderName))
-    && (SCENE_RESOLUTION_MARKER_RE.test(normalizedFolderName) || SCENE_CODEC_MARKER_RE.test(normalizedFolderName));
+    && (SCENE_RESOLUTION_MARKER_RE.test(normalizedFolderName) || SCENE_CODEC_MARKER_RE.test(normalizedFolderName))
+    && !looksLikeObfuscatedSceneFileName(normalizedFolderName);
   if (!isLegacy4sf4sjFolder && !isSceneGroupFolder && !isCompleteEpisodeFolder) {
     return null;
   }
@@ -2141,7 +2150,19 @@ export function decideAutoRenameBaseName(
     const sourceHasSeriesPrefix = hasMeaningfulSeriesPrefix(sourceBaseName);
     const targetHasSeriesPrefix = hasMeaningfulSeriesPrefix(targetBaseName);
     const targetIsMuchShorter = targetBaseName.length * 2 < sourceBaseName.length;
-    if (sourceHasEpisode && targetHasEpisode && sourceHasSeriesPrefix && !targetHasSeriesPrefix && targetIsMuchShorter) {
+    const sourceIsCleanRelease = !looksLikeObfuscatedSceneFileName(sourceBaseName);
+    const targetIsObfuscated = looksLikeObfuscatedSceneFileName(targetBaseName);
+    const targetDropsGroupAndMetadata = hasSceneGroupSuffix(sourceBaseName)
+      && !hasSceneGroupSuffix(targetBaseName)
+      && countSceneReleaseMarkers(targetBaseName) < countSceneReleaseMarkers(sourceBaseName);
+    if (
+      sourceHasEpisode
+      && targetHasEpisode
+      && (
+        (sourceHasSeriesPrefix && !targetHasSeriesPrefix && targetIsMuchShorter)
+        || (sourceIsCleanRelease && (targetIsObfuscated || targetDropsGroupAndMetadata))
+      )
+    ) {
       return { kind: "skip", reason: "source-better", targetBaseName };
     }
   }
