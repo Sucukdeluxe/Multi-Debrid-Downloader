@@ -1,9 +1,10 @@
 import http from "node:http";
 import https from "node:https";
 import type { Session } from "electron";
-import { Agent, buildConnector, getGlobalDispatcher, Pool, ProxyAgent, setGlobalDispatcher, type Dispatcher } from "undici";
+import { Agent, buildConnector, fetch as undiciFetch, getGlobalDispatcher, Pool, ProxyAgent, setGlobalDispatcher, type Dispatcher, type RequestInit as UndiciRequestInit } from "undici";
+import { getRealDebridAccounts, isRealDebridApiAccountId, type RealDebridAccountSettings } from "../shared/real-debrid-accounts";
 import type { AppSettings, NetworkProxyProbe } from "../shared/types";
-import { selectFixedProxy, type ProxyEndpoint } from "./proxy-segmented-download";
+import { listFixedProxies, selectFixedProxy, type ProxyEndpoint } from "./proxy-segmented-download";
 import { setNetworkErrorContext } from "./utils";
 import { logger } from "./logger";
 
@@ -33,6 +34,7 @@ const configuredSessions = new WeakMap<object, string>();
 const knownSessions = new Set<Session>();
 let currentConfiguration: ProxyConfiguration = { status: "disabled", fingerprint: "disabled" };
 let installedDispatcher: Dispatcher | null = null;
+const accountProxyDispatchers = new Map<string, ProxyAgent>();
 let currentProbe: NetworkProxyProbe | null = null;
 let probeGeneration = 0;
 const probeListeners = new Set<(probe: NetworkProxyProbe | null) => void>();
@@ -175,11 +177,136 @@ export function createAddressDispatcher(address: string, matchesHost: (hostname:
     : new Agent({ factory });
 }
 
+function closeAccountProxyDispatchers(): void {
+  for (const dispatcher of accountProxyDispatchers.values()) {
+    void dispatcher.close().catch(() => {});
+  }
+  accountProxyDispatchers.clear();
+}
+
+function subnetPrefix(hostname: string): string {
+  const parts = hostname.trim().toLowerCase().split(".");
+  return parts.length === 4 ? `${parts[0]}.${parts[1]}.${parts[2]}` : hostname.trim().toLowerCase();
+}
+
+export type RealDebridProxyRoutingSettings = Pick<
+  AppSettings,
+  "proxyDownloadEnabled" | "proxyListPath" | "proxyApiProxyIndex" | "proxySingleIp" | "realDebridAccountProxyIndices"
+> & RealDebridAccountSettings;
+
+export function resolveRealDebridAccountProxyIndex(
+  settings: RealDebridProxyRoutingSettings,
+  accountId?: string | null
+): number {
+  const baseIndex = Math.max(1, Math.min(100000, Math.floor(Number(settings.proxyApiProxyIndex) || 1)));
+  const normalizedId = String(accountId || "").trim();
+  if (!settings.proxyDownloadEnabled || !settings.proxySingleIp || !normalizedId || !isRealDebridApiAccountId(normalizedId)) {
+    return baseIndex;
+  }
+  const proxies = listFixedProxies(settings.proxyListPath);
+  if (proxies.length <= 1) {
+    return baseIndex;
+  }
+  const safeBase = baseIndex <= proxies.length ? baseIndex : 1;
+  const apiAccounts = getRealDebridAccounts(settings).filter((account) => account.kind === "api");
+  const pinnedMap = settings.realDebridAccountProxyIndices || {};
+  const assigned = new Map<string, number>();
+  const usedIndices = new Set<number>();
+  const usedHosts = new Set<string>();
+  const usedSubnets = new Set<string>();
+  const claim = (id: string, index: number): void => {
+    assigned.set(id, index);
+    usedIndices.add(index);
+    const proxy = proxies[index - 1];
+    if (proxy) {
+      usedHosts.add(proxy.hostname.toLowerCase());
+      usedSubnets.add(subnetPrefix(proxy.hostname));
+    }
+  };
+
+  for (const account of apiAccounts) {
+    const rawPinned = Math.floor(Number(pinnedMap[account.id]) || 0);
+    if (rawPinned >= 1 && rawPinned <= proxies.length) {
+      claim(account.id, rawPinned);
+    }
+  }
+  if (!assigned.has(normalizedId)) {
+    const rawPinned = Math.floor(Number(pinnedMap[normalizedId]) || 0);
+    if (rawPinned >= 1 && rawPinned <= proxies.length) {
+      return rawPinned;
+    }
+  }
+
+  const pickDistinct = (preferSubnet: boolean): number | null => {
+    for (let offset = 1; offset < proxies.length; offset += 1) {
+      const candidateIndex = ((safeBase - 1 + offset) % proxies.length) + 1;
+      if (usedIndices.has(candidateIndex)) continue;
+      const proxy = proxies[candidateIndex - 1];
+      if (!proxy) continue;
+      const host = proxy.hostname.toLowerCase();
+      if (usedHosts.has(host)) continue;
+      if (preferSubnet && usedSubnets.has(subnetPrefix(host))) continue;
+      return candidateIndex;
+    }
+    return null;
+  };
+
+  for (let i = 0; i < apiAccounts.length; i += 1) {
+    const account = apiAccounts[i];
+    if (assigned.has(account.id)) continue;
+    if (i === 0 && !usedIndices.has(safeBase)) {
+      claim(account.id, safeBase);
+      continue;
+    }
+    const chosen = pickDistinct(true) ?? pickDistinct(false) ?? safeBase;
+    claim(account.id, chosen);
+  }
+
+  return assigned.get(normalizedId) ?? safeBase;
+}
+
+export function getNetworkProxyDispatcherForIndex(
+  settings: Pick<AppSettings, "proxyDownloadEnabled" | "proxyListPath" | "proxyApiProxyIndex">,
+  requestedIndex: number
+): Dispatcher | null {
+  if (!settings.proxyDownloadEnabled) return null;
+  const selected = selectFixedProxy(settings.proxyListPath, requestedIndex);
+  if (selected.status !== "ok") {
+    return blockedDispatcher(selected.status);
+  }
+  if (
+    currentConfiguration.status === "active"
+    && selected.proxy.url === currentConfiguration.proxy.url
+    && selected.proxy.authorization === currentConfiguration.proxy.authorization
+  ) {
+    return null;
+  }
+  const key = `${selected.proxy.url}\0${selected.proxy.authorization}`;
+  let dispatcher = accountProxyDispatchers.get(key);
+  if (!dispatcher) {
+    dispatcher = new ProxyAgent(proxyAgentOptions(selected.proxy));
+    accountProxyDispatchers.set(key, dispatcher);
+  }
+  return dispatcher;
+}
+
+export async function fetchWithOptionalDispatcher(
+  url: string,
+  init: RequestInit,
+  dispatcher?: Dispatcher | null
+): Promise<Response> {
+  if (!dispatcher) {
+    return fetch(url, init);
+  }
+  return (await undiciFetch(url, { ...(init as unknown as UndiciRequestInit), dispatcher })) as unknown as Response;
+}
+
 export function configureNetworkProxy(settings: Pick<AppSettings, "proxyDownloadEnabled" | "proxyListPath" | "proxyApiProxyIndex">): NetworkProxyState {
   if (!settings.proxyDownloadEnabled) {
     if (currentConfiguration.status !== "disabled") {
       currentConfiguration = { status: "disabled", fingerprint: "disabled" };
       installDispatcher(null);
+      closeAccountProxyDispatchers();
       refreshKnownElectronSessions();
       probeGeneration += 1;
       publishProbe(null);
@@ -193,6 +320,7 @@ export function configureNetworkProxy(settings: Pick<AppSettings, "proxyDownload
     if (currentConfiguration.fingerprint !== fingerprint) {
       currentConfiguration = { status: "blocked", reason: selected.status, fingerprint };
       installDispatcher(blockedDispatcher(selected.status));
+      closeAccountProxyDispatchers();
       refreshKnownElectronSessions();
       probeGeneration += 1;
       publishProbe(null);
@@ -276,10 +404,13 @@ export async function shutdownNetworkProxy(): Promise<void> {
   installedDispatcher = null;
   currentConfiguration = { status: "disabled", fingerprint: "disabled" };
   setGlobalDispatcher(originalDispatcher);
+  const perAccount = Array.from(accountProxyDispatchers.values());
+  accountProxyDispatchers.clear();
   knownSessions.clear();
   probeGeneration += 1;
   currentProbe = null;
-  if (active && active !== originalDispatcher) {
-    await active.close().catch(() => {});
-  }
+  await Promise.all([
+    ...(active && active !== originalDispatcher ? [active.close().catch(() => {})] : []),
+    ...perAccount.map((dispatcher) => dispatcher.close().catch(() => {}))
+  ]);
 }

@@ -1,3 +1,4 @@
+import type { Dispatcher } from "undici";
 import type { AccountCheckScope, AppSettings, DebridAccountStatus, DebridProvider } from "../shared/types";
 import { getMegaDebridAccountsForMode, getMegaDebridDisabledAccountIdsForMode, parseMegaDebridAccounts, type MegaDebridAccountEntry } from "../shared/mega-debrid-accounts";
 import { parseDebridLinkApiKeys, type DebridLinkApiKeyEntry } from "../shared/debrid-link-keys";
@@ -5,6 +6,7 @@ import { getRealDebridAccounts, type RealDebridAccountEntry } from "../shared/re
 import { DEEPBRID_ACCOUNT_ID, DeepbridApiError, DeepbridClient } from "./deepbrid";
 import { DDOWNLOAD_ACCOUNT_ID, DDOWNLOAD_BASE_URL, DDOWNLOAD_LOGIN_URL, parseBareDdownloadXfssValue, parseDdownloadCookieInput, probeDdownloadCookieHeader } from "./ddownload-web";
 import { logger } from "./logger";
+import { getNetworkProxyDispatcherForIndex, resolveRealDebridAccountProxyIndex } from "./network-proxy";
 import { compactErrorText } from "./utils";
 import { fetchAccountCheck, isAccountTransportFailure } from "./account-check-request";
 
@@ -80,7 +82,9 @@ export async function checkRealDebridAccount(
   accountOrSettings: RealDebridAccountEntry | AppSettings,
   signal?: AbortSignal,
   now = Date.now(),
-  probeWebSession?: RealDebridSessionProbe
+  probeWebSession?: RealDebridSessionProbe,
+  dispatcher?: Dispatcher | null,
+  userApiUrl = REAL_DEBRID_USER_API
 ): Promise<DebridAccountStatus> {
   const isAccount = typeof (accountOrSettings as RealDebridAccountEntry).kind === "string";
   const account = isAccount
@@ -138,12 +142,12 @@ export async function checkRealDebridAccount(
   }
 
   try {
-    const { response, text } = await fetchAccountCheck(REAL_DEBRID_USER_API, {
+    const { response, text } = await fetchAccountCheck(userApiUrl, {
       headers: {
         Authorization: `Bearer ${token}`,
         "User-Agent": CHECK_USER_AGENT
       }
-    }, signal);
+    }, signal, dispatcher);
     const payload = parseJsonSafe(text);
     if (!response.ok || !payload) {
       if (response.status === 401 || response.status === 403) {
@@ -515,7 +519,10 @@ export async function checkAllDebridAccounts(
       now,
       account.kind === "web" && probeRealDebridWebSession
         ? (probeSignal) => probeRealDebridWebSession(account.id, probeSignal)
-        : undefined
+        : undefined,
+      account.kind === "api"
+        ? getNetworkProxyDispatcherForIndex(settings, resolveRealDebridAccountProxyIndex(settings, account.id))
+        : null
     )),
     ...megaAccounts.map((account) => () => checkMegaDebridAccount(account, signal, now)),
     ...debridLinkKeys.map((key) => () => checkDebridLinkKey(key, signal, now)),

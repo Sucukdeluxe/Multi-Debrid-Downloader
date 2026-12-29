@@ -1,3 +1,4 @@
+import type { Dispatcher } from "undici";
 import { parseDebridLinkApiKeys } from "../shared/debrid-link-keys";
 import { orderAccountsByRule } from "../shared/account-usage-rules";
 import { getMegaDebridAccountsForMode, mergeMegaDebridCredentialPools, parseMegaDebridAccounts, type MegaDebridAccountEntry, type MegaDebridAccountMode } from "../shared/mega-debrid-accounts";
@@ -16,6 +17,7 @@ import { pruneRealDebridDownloadRejections, refusesRealDebridDownload, resetReal
 import { logAccountRotation } from "./account-rotation-log";
 import { traceConversionPhase } from "./conversion-trace";
 import { RealDebridApiError, RealDebridClient, UnrestrictedLink } from "./realdebrid";
+import { fetchWithOptionalDispatcher, getNetworkProxyDispatcherForIndex, resolveRealDebridAccountProxyIndex } from "./network-proxy";
 import { resolveDirectHttpDownload, shouldTryDirectHttpFallback } from "./direct-http-fallback";
 import { MEGA_DEBRID_NO_SERVER_RE } from "./mega-web-fallback";
 import { isMegaFileUrl, resolveMegaFilename } from "./mega-public-api";
@@ -653,6 +655,7 @@ function cloneSettings(settings: AppSettings): AppSettings {
     realDebridAccountDailyLimitBytes: { ...(settings.realDebridAccountDailyLimitBytes || {}) },
     realDebridAccountDailyUsageBytes: { ...(settings.realDebridAccountDailyUsageBytes || {}) },
     realDebridAccountTotalUsageBytes: { ...(settings.realDebridAccountTotalUsageBytes || {}) },
+    realDebridAccountProxyIndices: { ...(settings.realDebridAccountProxyIndices || {}) },
     megaDebridDisabledAccountIds: [...(settings.megaDebridDisabledAccountIds || [])],
     megaDebridApiDisabledAccountIds: [...(settings.megaDebridApiDisabledAccountIds || [])],
     megaDebridWebDisabledAccountIds: [...(settings.megaDebridWebDisabledAccountIds || [])],
@@ -1024,13 +1027,13 @@ function isRealDebridFairUsageError(error: unknown): boolean {
   return /fair[ _-]?usage/i.test(compactErrorText(error));
 }
 
-async function checkRealDebridDownloadLink(directUrl: string, signal?: AbortSignal): Promise<number> {
+async function checkRealDebridDownloadLink(directUrl: string, signal?: AbortSignal, dispatcher?: Dispatcher | null): Promise<number> {
   try {
-    const response = await fetch(directUrl, {
+    const response = await fetchWithOptionalDispatcher(directUrl, {
       method: "GET",
       headers: { Range: "bytes=0-1", "User-Agent": DEBRID_USER_AGENT },
       signal: withTimeoutSignal(signal, REAL_DEBRID_LINK_CHECK_TIMEOUT_MS)
-    });
+    }, dispatcher);
     try {
       await response.body?.cancel();
     } catch {
@@ -5414,6 +5417,7 @@ export class DebridService {
       const accountStartedAt = Date.now();
       try {
         const result = await this.unrestrictWithRealDebridFairUsageRetry(
+          settings,
           account,
           link,
           fairUsage,
@@ -5544,6 +5548,7 @@ export class DebridService {
   }
 
   private async unrestrictWithRealDebridFairUsageRetry(
+    settings: AppSettings,
     account: RealDebridAccountEntry,
     link: string,
     fairUsage: { attempts: number },
@@ -5552,24 +5557,30 @@ export class DebridService {
     signal?: AbortSignal
   ): Promise<UnrestrictedLink> {
     const requestLink = canonicalRealDebridLink(link);
+    const proxyIndex = account.kind === "api"
+      ? resolveRealDebridAccountProxyIndex(settings, account.id)
+      : settings.proxyApiProxyIndex;
+    const dispatcher = account.kind === "api"
+      ? getNetworkProxyDispatcherForIndex(settings, proxyIndex)
+      : null;
     let accountAttempts = 0;
     while (true) {
       const timeoutSignal = AbortSignal.timeout(getRealDebridAccountAttemptTimeoutMs());
       const accountSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
       try {
         const result = account.kind === "api"
-          ? await new RealDebridClient(account.token).unrestrictLink(requestLink, accountSignal)
+          ? await new RealDebridClient(account.token, dispatcher).unrestrictLink(requestLink, accountSignal)
           : await this.options.realDebridWebUnrestrict?.(account.id, requestLink, accountSignal);
         if (!result) {
           throw new Error("Real-Debrid-Web-Fallback nicht verfügbar");
         }
         if (fairUsage.attempts > 0) {
-          const linkStatus = await checkRealDebridDownloadLink(result.directUrl, signal);
+          const linkStatus = await checkRealDebridDownloadLink(result.directUrl, signal, dispatcher);
           if (!isUsableRealDebridLinkStatus(linkStatus) && !isInconclusiveRealDebridLinkCheckStatus(linkStatus)) {
             throw new RealDebridUnlockedLinkError(linkStatus);
           }
         }
-        return result;
+        return { ...result, sourceProxyIndex: proxyIndex };
       } catch (error) {
         if (signal?.aborted || !isRealDebridFairUsageError(error)) {
           throw error;

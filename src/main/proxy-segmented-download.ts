@@ -99,9 +99,9 @@ const SINGLE_PROXY_PEER_MIN_ACTIVE_MS = 1_000;
 const SINGLE_PROXY_PEER_MIN_COUNT = 3;
 const SINGLE_PROXY_SLOW_PEER_SHARE = 0.25;
 const SINGLE_PROXY_RECENT_RATES = 8;
-const SINGLE_PROXY_MIN_SEGMENT_BYTES = 96 * 1024 * 1024;
-const SINGLE_PROXY_SPLIT_MIN_REMAINING_BYTES = 64 * 1024 * 1024;
-const SINGLE_PROXY_SPLIT_MIN_SLICE_BYTES = 32 * 1024 * 1024;
+const SINGLE_PROXY_MIN_SEGMENT_BYTES = 24 * 1024 * 1024;
+const SINGLE_PROXY_SPLIT_MIN_REMAINING_BYTES = 24 * 1024 * 1024;
+const SINGLE_PROXY_SPLIT_MIN_SLICE_BYTES = 12 * 1024 * 1024;
 const SINGLE_PROXY_KEEP_MIN_BYTES = 1024 * 1024;
 const CONNECT_GATE_BURST = 40;
 const CONNECT_GATE_PER_SECOND = 4;
@@ -408,11 +408,13 @@ interface ProxyPerformance {
   samples: number;
 }
 
-function overloadKey(target: URL): string {
-  return target.origin;
+function overloadKey(target: URL, singleProxy?: Pick<ProxyEndpoint, "hostname" | "port"> | null): string {
+  return singleProxy ? `${target.origin}\0${singleProxy.hostname.toLowerCase()}:${singleProxy.port}` : target.origin;
 }
 
 function overloadOrigin(key: string): string {
+  const nul = key.indexOf("\0");
+  if (nul >= 0) key = key.slice(0, nul);
   const schemeEnd = key.indexOf("://");
   if (schemeEnd > 0) {
     const slashAfterHost = key.indexOf("/", schemeEnd + 3);
@@ -1351,6 +1353,25 @@ export type FixedProxySelection =
   | { status: "ok"; proxy: ProxyEndpoint; selectedIndex: number; proxyCount: number }
   | { status: "proxy_file_unavailable" | "no_valid_proxies" | "proxy_index_unavailable" };
 
+export function listFixedProxies(proxyListPath: string): ProxyEndpoint[] {
+  const filePath = String(proxyListPath || "").trim();
+  if (!filePath) return [];
+  try {
+    const normalizedPath = path.resolve(filePath);
+    const stat = fs.statSync(normalizedPath);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_PROXY_FILE_BYTES) return [];
+    const cached = proxyFileCache.get(normalizedPath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.proxies;
+    }
+    const proxies = parseUniqueProxyEndpoints(fs.readFileSync(normalizedPath, "utf8"));
+    proxyFileCache.set(normalizedPath, { mtimeMs: stat.mtimeMs, size: stat.size, proxies });
+    return proxies;
+  } catch {
+    return [];
+  }
+}
+
 export function selectFixedProxy(proxyListPath: string, requestedIndex: number): FixedProxySelection {
   const filePath = String(proxyListPath || "").trim();
   if (!filePath) return { status: "proxy_file_unavailable" };
@@ -1658,7 +1679,8 @@ async function probeRangeSupport(
   onTrafficBytes?: (bytes: number) => void,
   placeholderTotal?: number,
   withOriginBackoffWait?: DiskOperation,
-  singleProxy = false
+  singleProxy = false,
+  originKey = overloadKey(target)
 ): Promise<
   { status: "ok"; totalBytes: number }
   | { status: "unsupported" }
@@ -1673,7 +1695,7 @@ async function probeRangeSupport(
   let lastErrorCode: string | undefined;
   let placeholderSeen = false;
   let placeholderProbes = 0;
-  const origin = overloadKey(target);
+  const origin = originKey;
   const probingSince = Date.now();
   for (let index = 0; index < attempts + placeholderProbes && originFailures < options.proxyAttempts; index += 1) {
     let opened: RangeResponse | null = null;
@@ -1718,7 +1740,7 @@ async function probeRangeSupport(
         lease = null;
         if (linkError) return { status: "origin_error", httpStatus: status, linkError };
         if (status === 429 || status === 503) {
-          sharedProxyCoordinator.reportOriginStatus(status, overloadKey(target), requestStartedAt);
+          sharedProxyCoordinator.reportOriginStatus(status, origin, requestStartedAt);
         }
         if ((status === 429 || status === 503) && originFailures < options.proxyAttempts && !signal.aborted) {
           const jitterDelayMs = 200 + Math.floor(Math.random() * 400);
@@ -2341,7 +2363,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
   if (loaded.status === "empty") {
     return { status: "fallback", reason: "no_valid_proxies" };
   }
-  const poolKey = `${path.resolve(proxyPath)}${options.singleProxy ? "\0single" : ""}`;
+  const poolKeyBase = path.resolve(proxyPath);
   const requestedConnections = normalizeProxyConnectionLimit(options.connections);
   const totalConnectionLimit = normalizeProxyConnectionLimit(options.totalConnectionLimit ?? requestedConnections, requestedConnections);
   sharedProxyCoordinator.setConnectionLimit(totalConnectionLimit);
@@ -2351,6 +2373,9 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
     return { status: "fallback", reason: "proxy_unavailable" };
   }
   const reservedProxyKey = reservedProxy ? proxyEndpointKey(reservedProxy) : "";
+  const poolKey = options.singleProxy && reservedProxy
+    ? `${poolKeyBase}\0single\0${reservedProxy.hostname.toLowerCase()}:${reservedProxy.port}`
+    : `${poolKeyBase}${options.singleProxy ? "\0single" : ""}`;
   const segmentProxies = options.singleProxy && reservedProxy
     ? getSingleProxyLanes(reservedProxy, totalConnectionLimit * SINGLE_PROXY_LANES_PER_CONNECTION)
     : reservedProxyKey
@@ -2368,7 +2393,8 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
   }
 
   const groupId = String(options.downloadId || options.targetPath || randomUUID());
-  const unregisterGroup = sharedProxyCoordinator.registerGroup(groupId, overloadKey(target));
+  const originKey = overloadKey(target, options.singleProxy ? reservedProxy : null);
+  const unregisterGroup = sharedProxyCoordinator.registerGroup(groupId, originKey);
   const releaseConnections = sharedProxyConnections.retain(totalConnectionLimit);
   try {
   const normalized = {
@@ -2392,7 +2418,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
   if (knownTotalBytes && knownTotalBytes > 0) {
     targetTotalBytes = knownTotalBytes;
   } else {
-    const probe = await probeRangeSupport(target, poolKey, groupId, segmentProxies, options.signal, normalized, options.onTrafficBytes, placeholderTotal, withOriginBackoffWait, Boolean(options.singleProxy));
+    const probe = await probeRangeSupport(target, poolKey, groupId, segmentProxies, options.signal, normalized, options.onTrafficBytes, placeholderTotal, withOriginBackoffWait, Boolean(options.singleProxy), originKey);
     if (probe.status === "unsupported") {
       return { status: "fallback", reason: "range_unsupported" };
     }
@@ -2518,7 +2544,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
 
     const tryStealTailSlice = (): Segment | null => {
       if (!allowTailSplit || isThrottled() || activeTransfers.size === 0) return null;
-      if (sharedProxyCoordinator.isOriginThrottled(overloadKey(target))) return null;
+      if (sharedProxyCoordinator.isOriginThrottled(originKey)) return null;
       const nowPerf = performance.now();
       let best: ActiveSegmentTransfer | null = null;
       let bestSplitStart = 0;
@@ -2578,7 +2604,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
         for (const key of otherRepresentationProxies) excluded.add(key);
         const preferFastOnly = isTailSegment || slowSegmentAborts > 0;
         const acquireLease = () => runtimePerformance.measure("proxy.wait", () => sharedProxyCoordinator.acquire(poolKey, groupId, segmentProxies, excluded, signal, preferFastOnly));
-        let lease = await (options.singleProxy && sharedProxyCoordinator.isConnectPaused(overloadKey(target)) ? withOriginBackoffWait(acquireLease) : acquireLease());
+        let lease = await (options.singleProxy && sharedProxyCoordinator.isConnectPaused(originKey) ? withOriginBackoffWait(acquireLease) : acquireLease());
         if (!lease) {
           break;
         }
@@ -2630,7 +2656,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
             activeTransfer,
             slowGuard,
             options.singleProxy ? () => {
-              sharedProxyCoordinator.reportConnected(overloadKey(target));
+              sharedProxyCoordinator.reportConnected(originKey);
             } : undefined,
             acceptTotal
           );
@@ -2729,7 +2755,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
             && !isDiskError(error)
             && activeTransfer.suspendedMs >= THROTTLED_DROP_MIN_WAIT_MS
             && activeTransfer.suspendedMs > (Date.now() - startedAt) * THROTTLED_TRANSFER_SHARE;
-          if (refusedConnection) sharedProxyCoordinator.reportConnectionRefused(overloadKey(target));
+          if (refusedConnection) sharedProxyCoordinator.reportConnectionRefused(originKey);
           lease?.release({ succeeded: originError || representationChanged || droppedWhileThrottled || refusedConnection || signal.aborted, reason: proxyFailureCode(error) });
           lease = null;
           if (options.singleProxy && !normalized.verifyDiskReadback && !signal.aborted && !isDiskError(error) && !(error instanceof SegmentValidationError)) {
@@ -2759,7 +2785,7 @@ async function downloadWithProxySegmentsOnce(options: ProxySegmentedDownloadOpti
           }
           if (originError && error.linkError) throw error;
           if (originError) {
-            sharedProxyCoordinator.reportOriginStatus(error.statusCode, overloadKey(target), startedAt);
+            sharedProxyCoordinator.reportOriginStatus(error.statusCode, originKey, startedAt);
             const now = Date.now();
             if ((error.statusCode === 503 || error.statusCode === 429 || error.statusCode === 502 || error.statusCode === 504) && !options.signal.aborted) {
               throttledSince ||= now;

@@ -98,7 +98,7 @@ import {
 import { PacedShareWindow, sharedDiskWritePacer } from "./disk-write-pacer";
 import { isSameSpeedLimit, resolveEffectiveSpeedLimit, TransferSpeedAllocation } from "./transfer-speed-allocation";
 import { downloadWorkerEnabled, openWorkerDownload, shutdownDownloadWorkers, type WorkerDownloadHandle } from "./download-worker-host";
-import { getNetworkProxyState } from "./network-proxy";
+import { fetchWithOptionalDispatcher, getNetworkProxyDispatcherForIndex, getNetworkProxyState, resolveRealDebridAccountProxyIndex } from "./network-proxy";
 import { DIRECT_HTTP_USER_AGENT } from "./direct-http-fallback";
 import { formatSpeed, speedLimitBytesPerSecond } from "../shared/speed-format";
 import { downloadErrorStatus, extractErrorReason, itemStatusText, resolveItemStatus, resolvePackageActivity } from "../shared/status-format";
@@ -17769,6 +17769,9 @@ export class DownloadManager extends EventEmitter {
         await sleep(250);
       }
 
+      const effectiveProxyIndex = item.provider === "realdebrid"
+        ? resolveRealDebridAccountProxyIndex(this.settings, item.providerAccountId)
+        : this.settings.proxyApiProxyIndex;
       if (!bypassProxySegments && !proxyAttempted && attempt === 1 && existingBytes === 0 && this.settings.proxyDownloadEnabled) {
         proxyAttempted = true;
         const proxyReasonLabels: Record<ProxyFallbackReason, string> = {
@@ -17790,6 +17793,7 @@ export class DownloadManager extends EventEmitter {
         logAttemptEvent("INFO", "Proxy-Segmentdownload startet", {
           attempt,
           totalConnectionLimit: this.settings.proxyConnectionsPerDownload,
+          proxyIndex: effectiveProxyIndex,
           proxyListConfigured: Boolean(this.settings.proxyListPath)
         });
         let limitWindowBytes = 0;
@@ -17828,7 +17832,7 @@ export class DownloadManager extends EventEmitter {
           totalConnectionLimit: this.settings.proxyConnectionsPerDownload,
           downloadId: active.itemId,
           announcedTotalBytes: announcedTotalBytes || undefined,
-          reservedProxyIndex: this.settings.proxyApiProxyIndex,
+          reservedProxyIndex: effectiveProxyIndex,
           singleProxy: this.settings.proxySingleIp,
           signal: active.abortController.signal,
           skipTlsVerify,
@@ -18041,7 +18045,7 @@ export class DownloadManager extends EventEmitter {
               url: directUrl,
               headers,
               proxyListPath: this.settings.proxyListPath,
-              proxyIndex: this.settings.proxyApiProxyIndex,
+              proxyIndex: effectiveProxyIndex,
               downloadId: active.itemId,
               skipTlsVerify,
               connectTimeoutMs,
@@ -18074,11 +18078,11 @@ export class DownloadManager extends EventEmitter {
               connectAbortController.abort("connect_timeout");
             }, connectTimeoutMs);
           }
-          response = await fetch(directUrl, {
+          response = await fetchWithOptionalDispatcher(directUrl, {
             method: "GET",
             headers,
             signal: AbortSignal.any([active.abortController.signal, connectAbortController.signal])
-          });
+          }, getNetworkProxyDispatcherForIndex(this.settings, effectiveProxyIndex));
         }
       } catch (error) {
         if (workerHandle) {

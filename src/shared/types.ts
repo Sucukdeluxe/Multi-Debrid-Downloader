@@ -190,6 +190,7 @@ export interface AppSettings extends DailyStartSettings, ProxyDownloadSettings {
   realDebridAccountDailyLimitBytes: Record<string, number>;
   realDebridAccountDailyUsageBytes: Record<string, number>;
   realDebridAccountTotalUsageBytes: Record<string, number>;
+  realDebridAccountProxyIndices: Record<string, number>;
   megaLogin: string;
   megaPassword: string;
   megaCredentials: string;
@@ -347,6 +348,7 @@ export interface RendererSettings extends DailyStartSettings, ProxyDownloadSetti
   realDebridAccountDailyLimitBytes: Record<string, number>;
   realDebridAccountDailyUsageBytes: Record<string, number>;
   realDebridAccountTotalUsageBytes: Record<string, number>;
+  realDebridAccountProxyIndices: Record<string, number>;
   megaDebridApiEnabled: boolean;
   megaDebridWebEnabled: boolean;
   megaDebridPreferApi: boolean;

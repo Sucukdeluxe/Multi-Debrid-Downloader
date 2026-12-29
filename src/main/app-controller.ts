@@ -39,6 +39,7 @@ import { importDlcContainers } from "./container";
 import { APP_VERSION, ONLINE_BACKUP_API_URL } from "./constants";
 import { DownloadManager } from "./download-manager";
 import { fetchAllDebridHostInfo, fetchDebridLinkHostLimits } from "./debrid";
+import { getNetworkProxyDispatcherForIndex, resolveRealDebridAccountProxyIndex } from "./network-proxy";
 import { checkAllDebridAccounts, checkDebridLinkKey, checkDeepbridAccount, checkDdownloadAccount, checkMegaDebridAccount, checkRealDebridAccount, retainConfiguredRealDebridStatuses } from "./account-check";
 import { parseMegaDebridAccounts } from "../shared/mega-debrid-accounts";
 import { getMegaDebridAccountsForMode } from "../shared/mega-debrid-accounts";
@@ -898,7 +899,11 @@ export class AppController {
     if (command.action !== "delete" && applied.response.accountId && command.kind === "realdebrid-api") {
       const account = getRealDebridAccounts(applied.settings).find((entry) => entry.id === applied.response.accountId && entry.kind === "api");
       if (!account) throw new Error("Account-Payload ist ungültig");
-      checkedStatus = await checkRealDebridAccount(account, signal);
+      const dispatcher = getNetworkProxyDispatcherForIndex(
+        applied.settings,
+        resolveRealDebridAccountProxyIndex(applied.settings, account.id)
+      );
+      checkedStatus = await checkRealDebridAccount(account, signal, Date.now(), undefined, dispatcher);
     }
     if (command.action !== "delete" && applied.response.accountId && command.kind === "deepbrid-api") {
       checkedStatus = await checkDeepbridAccount(applied.settings.deepbridApiKey, signal);
@@ -985,12 +990,16 @@ export class AppController {
         }
         : getRealDebridAccounts(this.settings).find((entry) => entry.id === input.accountId && entry.kind === (useWebLogin ? "web" : "api"));
       if (!account) throw new Error("Account-Payload ist ungültig");
+      const dispatcher = account.kind === "api"
+        ? getNetworkProxyDispatcherForIndex(this.settings, resolveRealDebridAccountProxyIndex(this.settings, account.id))
+        : null;
       const status = sanitizeDebridAccountStatus(
         await checkRealDebridAccount(
           account,
           signal,
           Date.now(),
-          useWebLogin ? (signal) => this.getRealDebridWebFallback(account.id).probeLoginState(signal) : undefined
+          useWebLogin ? (signal) => this.getRealDebridWebFallback(account.id).probeLoginState(signal) : undefined,
+          dispatcher
         ),
         redactions
       );

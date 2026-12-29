@@ -53,6 +53,7 @@ export function defaultSettings(): AppSettings {
     realDebridAccountDailyLimitBytes: {},
     realDebridAccountDailyUsageBytes: {},
     realDebridAccountTotalUsageBytes: {},
+    realDebridAccountProxyIndices: {},
     megaLogin: "",
     megaPassword: "",
     megaCredentials: "",
