@@ -237,6 +237,7 @@ function migrateRealDebridMetadata(settings: AppSettings, oldId: string, newId: 
     realDebridAccountDailyLimitBytes: migrateLimit(settings.realDebridAccountDailyLimitBytes, oldId, newId, limit),
     realDebridAccountDailyUsageBytes: idChanged ? withoutKeys(settings.realDebridAccountDailyUsageBytes, oldId, newId) : { ...settings.realDebridAccountDailyUsageBytes },
     realDebridAccountTotalUsageBytes: idChanged ? withoutKeys(settings.realDebridAccountTotalUsageBytes, oldId, newId) : { ...settings.realDebridAccountTotalUsageBytes },
+    realDebridAccountProxyIndices: idChanged ? withoutKeys(settings.realDebridAccountProxyIndices, oldId, newId) : { ...settings.realDebridAccountProxyIndices },
     debridAccountStatuses: idChanged ? withoutKeys(settings.debridAccountStatuses, oldId, newId) : { ...settings.debridAccountStatuses }
   };
 }
@@ -301,6 +302,7 @@ function deleteRealDebrid(settings: AppSettings, command: Extract<AccountCommand
     realDebridAccountDailyLimitBytes: withoutKeys(settings.realDebridAccountDailyLimitBytes, account.id),
     realDebridAccountDailyUsageBytes: withoutKeys(settings.realDebridAccountDailyUsageBytes, account.id),
     realDebridAccountTotalUsageBytes: withoutKeys(settings.realDebridAccountTotalUsageBytes, account.id),
+    realDebridAccountProxyIndices: withoutKeys(settings.realDebridAccountProxyIndices, account.id),
     debridAccountStatuses: withoutKeys(settings.debridAccountStatuses, account.id)
   });
   return { settings: next, response: { accountId: getRealDebridAccounts(next)[0]?.id || null } };

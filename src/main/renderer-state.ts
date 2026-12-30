@@ -178,6 +178,7 @@ export function createRendererSettings(
     realDebridAccountDailyLimitBytes: { ...settings.realDebridAccountDailyLimitBytes },
     realDebridAccountDailyUsageBytes: { ...settings.realDebridAccountDailyUsageBytes },
     realDebridAccountTotalUsageBytes: { ...settings.realDebridAccountTotalUsageBytes },
+    realDebridAccountProxyIndices: { ...settings.realDebridAccountProxyIndices },
     megaDebridApiEnabled: settings.megaDebridApiEnabled,
     megaDebridWebEnabled: settings.megaDebridWebEnabled,
     megaDebridPreferApi: settings.megaDebridPreferApi,

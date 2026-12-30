@@ -257,6 +257,26 @@ function normalizeDisabledProviders(raw: unknown): DebridProvider[] {
   return result;
 }
 
+function normalizeNamedProxyIndexMap(raw: unknown, allowedKeys: readonly string[]): Record<string, number> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
+  const allowed = new Set(allowedKeys);
+  const result: Record<string, number> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const normalizedKey = String(key || "").trim();
+    if (!normalizedKey || !allowed.has(normalizedKey)) {
+      continue;
+    }
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric) || numeric < 1) {
+      continue;
+    }
+    result[normalizedKey] = clampNumber(numeric, 1, 1, 100000);
+  }
+  return result;
+}
+
 function normalizeProviderByteMap(
   raw: unknown,
   megaDebridPreferApi: boolean,
@@ -562,6 +582,7 @@ export function normalizeSettings(settings: AppSettings): AppSettings {
       ? normalizeNamedByteMap(settings.realDebridAccountDailyUsageBytes, realDebridAccountIds)
       : {},
     realDebridAccountTotalUsageBytes: normalizeNamedByteMap(settings.realDebridAccountTotalUsageBytes, realDebridAccountIds),
+    realDebridAccountProxyIndices: normalizeNamedProxyIndexMap(settings.realDebridAccountProxyIndices, realDebridAccountIds),
     megaLogin,
     megaPassword,
     megaCredentials,

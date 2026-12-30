@@ -63,6 +63,7 @@ function createSettings(): AppSettings {
     realDebridAccountDailyLimitBytes: {},
     realDebridAccountDailyUsageBytes: {},
     realDebridAccountTotalUsageBytes: {},
+    realDebridAccountProxyIndices: {},
     megaLogin,
     megaPassword: "visual-password",
     language: "de",

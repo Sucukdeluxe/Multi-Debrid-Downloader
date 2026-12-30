@@ -1,3 +1,6 @@
+import type { Dispatcher } from "undici";
+import { fetchWithOptionalDispatcher } from "./network-proxy";
+
 const CHECK_TIMEOUT_MS = 20_000;
 const CHECK_ATTEMPTS = 3;
 const TRANSPORT_FAILURE = /proxy|fetch failed|failed to fetch|unable to fetch|network|econn|enotfound|eai_again|etimedout|und_err|socket hang up|tunneling socket|timeout|HTTP 407|connection (?:closed|refused|reset|timed out)/i;
@@ -35,7 +38,8 @@ async function waitForRetry(delay: number, signal: AbortSignal): Promise<void> {
 export async function fetchAccountCheck(
   url: string,
   init: RequestInit,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  dispatcher?: Dispatcher | null
 ): Promise<{ response: Response; text: string }> {
   const timeout = AbortSignal.timeout(CHECK_TIMEOUT_MS);
   const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -44,7 +48,7 @@ export async function fetchAccountCheck(
     requestSignal.throwIfAborted();
     let delay = 400 * 2 ** (attempt - 1);
     try {
-      const response = await fetch(url, { ...init, signal: requestSignal });
+      const response = await fetchWithOptionalDispatcher(url, { ...init, signal: requestSignal }, dispatcher);
       const text = await response.text();
       if (attempt >= CHECK_ATTEMPTS || !(response.status === 408 || response.status === 429 || response.status >= 500)) {
         return { response, text };

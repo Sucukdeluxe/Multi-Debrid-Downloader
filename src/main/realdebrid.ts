@@ -1,4 +1,6 @@
+import type { Dispatcher } from "undici";
 import { API_BASE_URL, APP_VERSION, REQUEST_RETRIES } from "./constants";
+import { fetchWithOptionalDispatcher } from "./network-proxy";
 import { compactErrorText, isProxyConnectionFailureText, sleep } from "./utils";
 
 const DEBRID_USER_AGENT = `MDD-Node-Downloader/${APP_VERSION}`;
@@ -13,6 +15,7 @@ export interface UnrestrictedLink {
   sourceLabel?: string;
   sourceAccountId?: string;
   sourceAccountLabel?: string;
+  sourceProxyIndex?: number;
   unlockedFromFairUse?: boolean;
 }
 
@@ -183,9 +186,13 @@ export class RealDebridApiError extends Error {
 
 export class RealDebridClient {
   private token: string;
+  private dispatcher: Dispatcher | null;
+  private apiBaseUrl: string;
 
-  public constructor(token: string) {
+  public constructor(token: string, dispatcher: Dispatcher | null = null, apiBaseUrl = API_BASE_URL) {
     this.token = token;
+    this.dispatcher = dispatcher;
+    this.apiBaseUrl = apiBaseUrl;
   }
 
   public async unrestrictLink(link: string, signal?: AbortSignal): Promise<UnrestrictedLink> {
@@ -193,7 +200,7 @@ export class RealDebridClient {
     for (let attempt = 1; attempt <= REQUEST_RETRIES; attempt += 1) {
       try {
         const body = new URLSearchParams({ link });
-        const response = await fetch(`${API_BASE_URL}/unrestrict/link`, {
+        const response = await fetchWithOptionalDispatcher(`${this.apiBaseUrl}/unrestrict/link`, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${this.token}`,
@@ -202,7 +209,7 @@ export class RealDebridClient {
           },
           body,
           signal: withTimeoutSignal(signal, 30000)
-        });
+        }, this.dispatcher);
 
         const text = await response.text();
         const contentType = String(response.headers.get("content-type") || "");
