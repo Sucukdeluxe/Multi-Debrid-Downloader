@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import AdmZip from "adm-zip";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DownloadManager, buildAutoRenameBaseName, buildAutoRenameBaseNameFromFoldersWithOptions, decideAutoRenameBaseName, extractArchiveNameFromExtractorLogMessage, getAuthoritativeRealDebridTotal, getDiskWriteWaitReason, resolveArchiveItemsFromList, resolveOfflineArchiveItemsFromList, resolveUnrestrictTimeoutBudgetMs, runWithLimitedConcurrency } from "../src/main/download-manager";
+import { DownloadManager, applyEpisodeTokenToFolderName, buildAutoRenameBaseName, buildAutoRenameBaseNameFromFoldersWithOptions, decideAutoRenameBaseName, extractArchiveNameFromExtractorLogMessage, extractEpisodeToken, getAuthoritativeRealDebridTotal, getDiskWriteWaitReason, resolveArchiveItemsFromList, resolveOfflineArchiveItemsFromList, resolveUnrestrictTimeoutBudgetMs, runWithLimitedConcurrency } from "../src/main/download-manager";
 import { planDownloadCompletion, validateDownloadedFileCompletion } from "../src/main/download-completion";
 import { DiskReservationCoordinator } from "../src/main/disk-space";
 import { recordVerifiedExtractionOutput } from "../src/main/extraction-output";
@@ -1313,6 +1313,33 @@ describe("auto rename base selection", () => {
     expect(decideAutoRenameBaseName(["grp-show-s01e05-720p-hdtv"], `${clean}.mkv`, clean, "grp-show-s01e05-720p-hdtv", "grp-show-s01e05-720p-hdtv")).toMatchObject({
       kind: "skip",
       reason: "source-better"
+    });
+  });
+
+  it("normalizes separated Sxx.Exx tokens without duplicating the episode suffix", () => {
+    const sub = "Neue.Geschichten.von.Pumuckl.S02.E01.German.720p.BluRay.x264-iNTENTiON";
+    const pkg = "Neue.Geschichten.von.Pumuckl.S02.German.720p.BluRay.x264-iNTENTiON";
+    const src = "neue.geschichten.von.pumuckl.s02.e01.german.720p.bluray.x264-intention";
+    const expected = "Neue.Geschichten.von.Pumuckl.S02E01.German.720p.BluRay.x264-iNTENTiON";
+
+    expect(extractEpisodeToken(`${src}.mkv`)).toBe("S02E01");
+    expect(extractEpisodeToken("Show.S02_E04.720p.WEB-GRP.mkv")).toBe("S02E04");
+    expect(extractEpisodeToken("Show.S02-E07.720p.WEB-GRP.mkv")).toBe("S02E07");
+    expect(extractEpisodeToken("Show.S02.E01.E02.720p.WEB-GRP.mkv")).toBe("S02E01E02");
+    expect(extractEpisodeToken("Show.S02.Extended.720p.WEB-GRP.mkv")).toBeNull();
+
+    expect(applyEpisodeTokenToFolderName(sub, "S02E01")).toBe(expected);
+    expect(applyEpisodeTokenToFolderName("Show.S02_E04.720p-GRP", "S02E04")).toBe("Show.S02E04.720p-GRP");
+    expect(applyEpisodeTokenToFolderName("Show.S02-E07.720p-GRP", "S02E07")).toBe("Show.S02E07.720p-GRP");
+    expect(applyEpisodeTokenToFolderName("Show.S02.Ep03.720p-GRP", "S02E03")).toBe("Show.S02E03.720p-GRP");
+    expect(applyEpisodeTokenToFolderName("Show.S02.E01-E02.720p-GRP", "S02E01")).toBe("Show.S02E01.720p-GRP");
+    expect(applyEpisodeTokenToFolderName(pkg, "S02E01")).toBe(expected);
+
+    expect(buildAutoRenameBaseName(sub, `${src}.mkv`)).toBe(expected);
+    expect(decideAutoRenameBaseName([sub, pkg], `${src}.mkv`, src, sub, pkg)).toEqual({
+      kind: "rename",
+      baseName: expected,
+      note: undefined
     });
   });
 });

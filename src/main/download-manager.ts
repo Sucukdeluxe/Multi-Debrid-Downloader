@@ -1596,7 +1596,7 @@ function verifyHeadline(v: RenameVerification): string {
 
 const SCENE_RELEASE_FOLDER_RE = /-(?:4sf|4sj)$/i;
 const SCENE_GROUP_SUFFIX_RE = /-(?=[A-Za-z0-9]{2,}$)(?=[A-Za-z0-9]*[A-Z])[A-Za-z0-9]+$/;
-const SCENE_EPISODE_RE = /(?:^|[._\-\s])s(\d{1,2})e(\d{1,3})(?:e(\d{1,3}))?(?!\d)/i;
+const SCENE_EPISODE_RE = /(?:^|[._\-\s])s(\d{1,2})[._\-\s]?e(?:p(?:isode)?)?[._\-\s]?(\d{1,3})(?:[._\s]?e(\d{1,3}))?(?!\d)/i;
 const SCENE_EPISODE_JOINED_RE = /s(\d{1,2})e(\d{1,3})(?:e(\d{1,3}))?(?!\d)/i;
 const SCENE_EPISODE_TYPO_SS_RE = /(?:^|[._\-\s])s(\d{1,2})s(\d{1,3})(?!\d)/i;
 const SCENE_SEASON_ONLY_RE = /(^|[._\-\s])s\d{1,2}(?=[._\-\s]|$)/i;
@@ -1939,7 +1939,7 @@ export function applyEpisodeTokenToFolderName(folderName: string, episodeToken: 
     return episodeToken;
   }
 
-  const episodeRe = /(^|[._\-\s])s\d{1,2}e\d{1,3}(?:e\d{1,3})?(?:[-]e?\d{1,3})?(?=[._\-\s]|$)/i;
+  const episodeRe = /(^|[._\-\s])s\d{1,2}[._\-\s]?e(?:p(?:isode)?)?[._\-\s]?\d{1,3}(?:[._\s]?e\d{1,3})?(?:[-]e?\d{1,3})?(?=[._\-\s]|$)/i;
   if (episodeRe.test(trimmed)) {
     return trimmed.replace(episodeRe, `$1${episodeToken}`);
   }
@@ -2016,7 +2016,7 @@ export function buildAutoRenameBaseName(folderName: string, sourceFileName: stri
     : normalizedFolderName;
 
   if (!isLegacy4sf4sjFolder && (isSceneGroupFolder || isCompleteEpisodeFolder)) {
-    const episodeRangeRe = /(^|[._\-\s])s\d{1,2}e\d{1,3}[-]e?\d{1,3}(?=[._\-\s]|$)/i;
+    const episodeRangeRe = /(^|[._\-\s])s\d{1,2}(?:[._\-\s]e(?:p(?:isode)?)?[._\-\s]?\d{1,3}|e(?:p(?:isode)?)?[._\-\s]\d{1,3}|e\d{1,3}(?:[._\s]e\d{1,3}|[-]e?\d{1,3}))(?=[._\-\s]|$)/i;
     if (episodeRangeRe.test(normalizedFolderName)) {
       next = applyEpisodeTokenToFolderName(normalizedFolderName, episodeToken);
     }
